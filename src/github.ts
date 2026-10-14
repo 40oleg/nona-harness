@@ -58,10 +58,10 @@ export async function markFailed(issue: Issue, reason: string): Promise<void> {
   await comment(issue, `🤖 nona could not solve this.\n\n\`\`\`\n${reason.slice(0, 3000)}\n\`\`\``);
 }
 
-/** Put the issue back in the queue (e.g. harness was stopped mid-run). */
-export async function release(issue: Issue): Promise<void> {
+/** Put the issue back in the queue (harness stopped, credits or limits ran out). */
+export async function release(issue: Issue, note?: string): Promise<void> {
   await gh("issue", "edit", String(issue.number), "-R", config.repo, "--remove-label", labels.wip);
-  await comment(issue, "🤖 nona was stopped before finishing; the issue is back in the queue.");
+  if (note) await comment(issue, note);
 }
 
 export async function comment(issue: Issue, body: string): Promise<void> {
@@ -72,12 +72,12 @@ export async function defaultBranch(): Promise<string> {
   return gh("repo", "view", config.repo, "--json", "defaultBranchRef", "-q", ".defaultBranchRef.name");
 }
 
-export async function openPR(issue: Issue, branch: string, base: string, summary: string): Promise<string> {
-  const body = `Closes #${issue.number}\n\n${summary}`.slice(0, 60000);
+export async function openPR(issue: Issue, branch: string, base: string, body: string, draft = false): Promise<string> {
   return gh(
     "pr", "create", "-R", config.repo,
     "--head", branch, "--base", base,
     "--title", `[nona] ${issue.title}`,
-    "--body", body,
+    "--body", `Closes #${issue.number}\n\n${body}`.slice(0, 60000),
+    ...(draft ? ["--draft"] : []),
   );
 }

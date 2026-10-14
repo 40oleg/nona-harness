@@ -53,16 +53,29 @@ export function removeWorkspace(ws: Workspace): Promise<void> {
   });
 }
 
-/** Commit anything the agent left uncommitted. Returns true if the branch has commits beyond base. */
-export async function finalize(ws: Workspace, message: string): Promise<boolean> {
+/** Commit anything the agent left uncommitted. Returns true if something was committed. */
+export async function commitAll(ws: Workspace, message: string): Promise<boolean> {
   const status = await git(ws.dir, "status", "--porcelain");
-  if (status) {
-    await git(ws.dir, "add", "-A");
-    await git(ws.dir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
-      "commit", "-m", message);
-  }
-  const ahead = await git(ws.dir, "rev-list", "--count", `origin/${ws.base}..HEAD`);
-  return Number(ahead) > 0;
+  if (!status) return false;
+  await git(ws.dir, "add", "-A");
+  await git(ws.dir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
+    "commit", "-m", message);
+  return true;
+}
+
+/** Number of commits on the branch beyond base. */
+export async function commitsAhead(ws: Workspace): Promise<number> {
+  return Number(await git(ws.dir, "rev-list", "--count", `origin/${ws.base}..HEAD`));
+}
+
+/** Drop uncommitted changes (e.g. files a read-only reviewer produced while running tests). */
+export async function discardChanges(ws: Workspace): Promise<void> {
+  await git(ws.dir, "reset", "--hard", "HEAD");
+  await git(ws.dir, "clean", "-fd");
+}
+
+export async function diffStat(ws: Workspace): Promise<string> {
+  return git(ws.dir, "diff", "--stat", `origin/${ws.base}...HEAD`);
 }
 
 export async function push(ws: Workspace): Promise<void> {

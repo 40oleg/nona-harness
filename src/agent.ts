@@ -1,75 +1,206 @@
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { config } from "./config.js";
-import type { Issue } from "./github.js";
+import { addCost, fmtDuration, touch, type IssueLog } from "./log.js";
+
+/**
+ * api          — Agent SDK, billed to ANTHROPIC_API_KEY (Console credits).
+ * subscription — `claude -p` CLI with the local claude.ai login (Pro/Max limits), no API key.
+ */
+export type AuthMode = "api" | "subscription";
 
 export interface AgentResult {
   ok: boolean;
-  summary: string;
+  /** Final assistant text (or the error text). */
+  text: string;
   costUsd: number;
   turns: number;
+  /** billing: API credits ran out. rate_limit: usage limit hit. */
+  stop?: "billing" | "rate_limit";
+  /** Raw error kind reported by the agent (rate_limit, model_not_found, …). */
+  error?: string;
+  /** When the rate limit resets (ms since epoch), if known. */
+  resetsAt?: number;
+  timedOut?: boolean;
 }
 
-function buildPrompt(issue: Issue): string {
-  return [
-    `You are working in a git checkout of ${config.repo}. Resolve GitHub issue #${issue.number}.`,
-    "",
-    `Title: ${issue.title}`,
-    "",
-    "Body:",
-    issue.body || "(empty)",
-    "",
-    "Rules:",
-    "- Make the smallest change that fully resolves the issue.",
-    "- Run the project's tests / linters if they exist and make them pass.",
-    "- Commit your work on the current branch with clear messages. Do NOT push and do NOT open a PR — the harness does that.",
-    "- If the issue is unclear or impossible, make no changes and explain why.",
-    "- Finish with a short summary of what you changed (it becomes the PR description).",
-  ].join("\n");
+export interface RunOptions {
+  issue: number;
+  log: IssueLog;
+  /** Short label for logs, e.g. "plan", "impl 2/3", "review". */
+  label: string;
+  prompt: string;
+  cwd: string;
+  model: string;
+  mode: AuthMode;
+  /** Planner / reviewer: no file-editing tools. */
+  readOnly?: boolean;
+  maxTurns?: number;
+  signal: AbortSignal;
 }
 
-export async function solveIssue(issue: Issue, cwd: string, signal?: AbortSignal): Promise<AgentResult> {
-  const abortController = new AbortController();
-  signal?.addEventListener("abort", () => abortController.abort(), { once: true });
+const BILLING_TEXT = /credit balance is too low|insufficient credits|billing_error/i;
+const READ_ONLY_DENY = ["Edit", "Write", "NotebookEdit"];
 
-  const tag = `#${issue.number}`;
-  let summary = "";
-  let ok = false;
-  let costUsd = 0;
-  let turns = 0;
+function oneLine(s: unknown, max = 110): string {
+  const t = String(s ?? "").replace(/\s+/g, " ").trim();
+  return t.length > max ? t.slice(0, max) + "…" : t;
+}
 
+function describeTool(block: any): string {
+  const i = block.input ?? {};
+  const detail = i.command ?? i.file_path ?? i.path ?? i.pattern ?? i.url ?? i.description ?? i.prompt ?? "";
+  return detail ? `${block.name}: ${oneLine(detail)}` : block.name;
+}
+
+/** Folds the stream of SDK / stream-json messages (same shape in both modes) into a result. */
+class Tracker {
+  r: AgentResult = { ok: false, text: "", costUsd: 0, turns: 0 };
+  constructor(private o: RunOptions) {}
+
+  private event(desc: string, toConsole = true): void {
+    touch(this.o.issue, `${this.o.label}: ${desc}`);
+    if (toConsole) this.o.log.info(`${this.o.label} · ${desc}`);
+  }
+
+  feed(msg: any): void {
+    if (msg.type === "assistant") {
+      if (msg.error) {
+        this.r.error = msg.error;
+        if (msg.error === "billing_error") this.r.stop = "billing";
+        if (msg.error === "rate_limit") this.r.stop ??= "rate_limit";
+        this.event(`agent error: ${msg.error}`);
+      }
+      for (const block of msg.message?.content ?? []) {
+        if (block.type === "tool_use") this.event(describeTool(block));
+        else if (block.type === "text" && block.text?.trim()) this.event(`💬 ${oneLine(block.text, 140)}`);
+      }
+    } else if (msg.type === "user") {
+      this.event("tool result", false); // keeps the heartbeat fresh without flooding the console
+    } else if (msg.type === "rate_limit_event") {
+      const info = msg.rate_limit_info ?? {};
+      if (info.status === "rejected") {
+        this.r.stop ??= "rate_limit";
+        this.r.error ??= "rate_limit";
+        if (info.resetsAt) this.r.resetsAt = info.resetsAt * 1000;
+        this.event(`rate limit rejected (${info.rateLimitType ?? "?"})`);
+      } else if (info.status === "allowed_warning") {
+        this.event(`rate limit warning (${info.rateLimitType ?? "?"})`);
+      }
+    } else if (msg.type === "result") {
+      this.r.costUsd = msg.total_cost_usd ?? 0;
+      this.r.turns = msg.num_turns ?? 0;
+      if (msg.subtype === "success" && !msg.is_error) {
+        this.r.ok = true;
+        this.r.text = msg.result ?? "";
+      } else {
+        this.r.text = msg.subtype === "success" ? msg.result ?? "" : `Agent stopped: ${msg.subtype}`;
+      }
+    }
+  }
+
+  finish(err?: unknown): AgentResult {
+    if (err) {
+      this.r.ok = false;
+      this.r.text ||= String((err as any)?.message ?? err);
+    }
+    if (!this.r.ok && BILLING_TEXT.test(this.r.text)) this.r.stop = "billing";
+    if (this.r.stop) this.r.ok = false;
+    return this.r;
+  }
+}
+
+async function runSdk(o: RunOptions, abortController: AbortController, t: Tracker): Promise<void> {
   const run = query({
-    prompt: buildPrompt(issue),
+    prompt: o.prompt,
     options: {
-      cwd,
+      cwd: o.cwd,
       abortController,
-      maxTurns: config.maxTurns,
-      ...(config.model ? { model: config.model } : {}),
+      model: o.model,
+      maxTurns: o.maxTurns ?? config.maxTurns,
       systemPrompt: { type: "preset", preset: "claude_code" },
       // Pick up the target repo's CLAUDE.md / .claude settings.
       settingSources: ["project"],
+      ...(o.readOnly ? { disallowedTools: READ_ONLY_DENY } : {}),
       // Unattended: the agent runs in an isolated worktree with no human to approve tools.
       permissionMode: "bypassPermissions",
       allowDangerouslySkipPermissions: true,
     },
   });
+  for await (const msg of run) t.feed(msg);
+}
 
-  for await (const msg of run) {
-    if (msg.type === "assistant") {
-      for (const block of msg.message.content) {
-        if (block.type === "tool_use") console.log(`[${tag}] tool: ${block.name}`);
+function runCli(o: RunOptions, signal: AbortSignal, t: Tracker): Promise<void> {
+  const args = [
+    "-p", "--output-format", "stream-json", "--verbose",
+    "--model", o.model,
+    "--max-turns", String(o.maxTurns ?? config.maxTurns),
+    "--dangerously-skip-permissions",
+    ...(o.readOnly ? ["--disallowedTools", READ_ONLY_DENY.join(",")] : []),
+  ];
+  // Without an API key in the env the CLI falls back to the claude.ai login.
+  const env = { ...process.env };
+  delete env.ANTHROPIC_API_KEY;
+  delete env.ANTHROPIC_AUTH_TOKEN;
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(config.claudeBin, args, { cwd: o.cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const onAbort = () => child.kill();
+    signal.addEventListener("abort", onAbort, { once: true });
+    let stderr = "";
+    child.stderr.on("data", (d) => {
+      stderr = (stderr + d).slice(-8000);
+    });
+    createInterface({ input: child.stdout }).on("line", (line) => {
+      if (!line.startsWith("{")) return;
+      try {
+        t.feed(JSON.parse(line));
+      } catch {
+        /* ignore non-JSON noise */
       }
-    } else if (msg.type === "result") {
-      costUsd = msg.total_cost_usd;
-      turns = msg.num_turns;
-      if (msg.subtype === "success" && !msg.is_error) {
-        ok = true;
-        summary = msg.result;
-      } else {
-        summary = msg.subtype === "success" ? msg.result : `Agent stopped: ${msg.subtype}`;
-      }
-    }
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      signal.removeEventListener("abort", onAbort);
+      if (code === 0 || t.r.turns > 0 || t.r.stop) resolve();
+      else reject(new Error(`claude exited with code ${code}: ${stderr.trim()}`));
+    });
+    child.stdin.end(o.prompt);
+  });
+}
+
+/** Run one agent to completion (or timeout / abort) and report what happened. */
+export async function runAgent(o: RunOptions): Promise<AgentResult> {
+  const t = new Tracker(o);
+  const abortController = new AbortController();
+  const onAbort = () => abortController.abort();
+  o.signal.addEventListener("abort", onAbort, { once: true });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    o.log.warn(`${o.label} · timed out after ${config.agentTimeoutMin} min — aborting`);
+    abortController.abort();
+  }, config.agentTimeoutMin * 60_000);
+
+  const started = Date.now();
+  o.log.info(`${o.label} · start [${o.model}] (${o.mode}${o.readOnly ? ", read-only" : ""})`);
+  let err: unknown;
+  try {
+    if (o.mode === "api") await runSdk(o, abortController, t);
+    else await runCli(o, abortController.signal, t);
+  } catch (e) {
+    err = e;
+  } finally {
+    clearTimeout(timer);
+    o.signal.removeEventListener("abort", onAbort);
   }
-
-  console.log(`[${tag}] agent finished ok=${ok} turns=${turns} cost=$${costUsd.toFixed(2)}`);
-  return { ok, summary, costUsd, turns };
+  const r = t.finish(timedOut ? new Error(`timed out after ${config.agentTimeoutMin} min`) : err);
+  r.timedOut = timedOut;
+  addCost(o.issue, r.costUsd);
+  const extra = r.stop ? ` stop=${r.stop}` : r.error ? ` error=${r.error}` : "";
+  (r.ok ? o.log.info : o.log.warn)(
+    `${o.label} · done ok=${r.ok} turns=${r.turns} ${fmtDuration(Date.now() - started)} $${r.costUsd.toFixed(2)}${extra}`,
+  );
+  return r;
 }

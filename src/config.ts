@@ -10,6 +10,11 @@ function env(name: string, fallback?: string): string {
   return v;
 }
 
+const auth = env("NONA_AUTH", "auto");
+if (!["auto", "api", "subscription"].includes(auth)) {
+  throw new Error(`NONA_AUTH must be auto | api | subscription, got "${auth}"`);
+}
+
 export const config = {
   /** Target repository, "owner/name". */
   repo: env("NONA_REPO"),
@@ -23,10 +28,29 @@ export const config = {
   maxParallel: Number(env("NONA_MAX_PARALLEL", "2")),
   /** Hard cap on agent turns per issue. */
   maxTurns: Number(env("NONA_MAX_TURNS", "80")),
-  /** Model alias or id passed to the Agent SDK. Empty = SDK default. */
-  model: process.env.NONA_MODEL ?? "",
+  /** Max subtasks the planner may split an issue into. */
+  maxSubtasks: Number(env("NONA_MAX_SUBTASKS", "6")),
+  /** Which issues get a reviewer: complex (default) | all | none. */
+  review: env("NONA_REVIEW", "complex") as "complex" | "all" | "none",
+  /** Review → fix rounds before giving up and opening a draft PR. */
+  reviewRounds: Number(env("NONA_REVIEW_ROUNDS", "2")),
+  /** A single agent run is aborted after this many minutes. */
+  agentTimeoutMin: Number(env("NONA_AGENT_TIMEOUT", "45")),
+  /** Status line every N seconds. */
+  heartbeatSec: Number(env("NONA_HEARTBEAT", "60")),
+  /** Warn when an agent has produced no events for this many minutes. */
+  stallWarnMin: Number(env("NONA_STALL_WARN", "5")),
   /** Where the clone and worktrees live. */
   workDir: resolve(env("NONA_WORKDIR", ".nona")),
+  /**
+   * auto: use API credits while ANTHROPIC_API_KEY works, switch to the subscription when they run out.
+   * api / subscription: force one mode.
+   */
+  auth: auth as "auto" | "api" | "subscription",
+  /** Claude Code CLI used in subscription mode. */
+  claudeBin: env("NONA_CLAUDE_BIN", "claude"),
+  /** Pause after hitting a subscription limit when the reset time is unknown. */
+  rateLimitPauseMin: Number(env("NONA_RATE_LIMIT_PAUSE", "30")),
 };
 
 /** Labels the harness uses to track state on an issue. */

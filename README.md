@@ -1,22 +1,62 @@
 # nona-harness
 
-Minimal harness that turns GitHub issues into pull requests. It loops forever, picks up free issues, and for each one spawns a Claude agent (via the [Claude Agent SDK](https://docs.claude.com/en/docs/agent-sdk/overview)) in its own git worktree.
+Harness that turns GitHub issues into pull requests. It loops forever, picks up free issues, plans each one, routes every step to the cheapest model that can do it, reviews complex work with the strongest model, and opens a PR.
 
 ```
 while true:
     issues = open issues with label "nona", no assignee, not wip/done/failed
     for each issue (up to NONA_MAX_PARALLEL at once):
-        label nona:wip  →  git worktree on nona/issue-N  →  agent solves it
-        →  commit + push  →  gh pr create "Closes #N"  →  label nona:done
+        label nona:wip → git worktree on nona/issue-N
+        triage (sonnet) ──complex?──► deep plan (opus)
+        for each subtask:  trivial → haiku · standard → sonnet · hard → opus   (commit after each)
+        if complex:  review (fable, fallback opus) ⇄ fix (opus)   up to NONA_REVIEW_ROUNDS
+        push → gh pr create "Closes #N" (draft if review never approved) → label nona:done
         (on failure → label nona:failed + comment with reason)
     sleep NONA_POLL_INTERVAL
 ```
 
+## Model routing
+
+| Role | Model | Why |
+|------|-------|-----|
+| Triage + plan | sonnet | cheap; classifies and splits the issue (read-only) |
+| Deep plan | opus | only when triage says *complex* |
+| `trivial` step | haiku | docs, config, renames, adding a small file |
+| `standard` step | sonnet | ordinary bug fix / feature in a few files |
+| `hard` step | opus | cross-cutting, algorithms, concurrency, unclear root cause |
+| Reviewer (complex issues) | **fable → opus** | Fable first; if it is out of limits / unavailable, Opus |
+| Fixes requested by review | opus | |
+
+An issue is *complex* if the planner says so or any step is `hard`. The plan is posted as a comment on the issue and included in the PR. When a model fails with `rate_limit` / `model_not_found` / `overloaded`, it is marked unavailable until its limit resets and the next model in the chain is used. Model ids are configurable (`NONA_MODEL_HAIKU`, `NONA_MODEL_SONNET`, `NONA_MODEL_OPUS`, `NONA_MODEL_FABLE`).
+
+Rules live in `src/models.ts` — change the tables there to re-route.
+
+## Billing: API credits first, then subscription
+
+`NONA_AUTH=auto` (default):
+
+1. While `ANTHROPIC_API_KEY` is set and has credits, agents run through the Agent SDK and are billed to the API (Console) balance.
+2. When the API answers *credit balance is too low*, the harness switches to **subscription** mode: agents run as `claude -p` with no API key, so the CLI uses your claude.ai login (Pro/Max limits). The interrupted issue goes back into the queue.
+3. When a subscription limit is hit, the issue goes back into the queue and no new issues are started until the limit resets.
+
+Force one mode with `NONA_AUTH=api` or `NONA_AUTH=subscription`. Subscription mode needs `claude` on PATH and `claude auth login` done once.
+
+## Logs — is it stuck?
+
+- Every agent action is printed live: `23:12:30 [#5] impl 2/3 · Bash: npm test`.
+- Every `NONA_HEARTBEAT` seconds (60) a status block:
+  ```
+  23:14:00 [status] ♥ mode=api running=2/5 done=7 failed=0 spent=$3.10 | last poll: 0 free issue(s), next in 40s
+  23:14:00 [status]   #12 impl 2/3 [sonnet] 1m05s in phase, 4m10s total, $0.42 | last: impl 2/3: Edit: src/x.ts (3s ago)
+  ```
+- If an agent produces no events for `NONA_STALL_WARN` minutes (5) you get a `WARN … may be stuck`; after `NONA_AGENT_TIMEOUT` minutes (45) it is aborted and the issue fails with a reason.
+- Files: `.nona/logs/nona.log` (everything) and `.nona/logs/issue-N.log` (one issue's full history).
+
 ## Requirements
 
-- Node.js ≥ 20, git
+- Node.js ≥ 22, git
 - [`gh`](https://cli.github.com) logged in (`gh auth login`) with push + issue/PR rights on the target repo
-- `ANTHROPIC_API_KEY` in the environment (or any other auth the Agent SDK supports)
+- `ANTHROPIC_API_KEY` and/or a logged-in `claude` CLI (see Billing)
 
 ## Install & run
 
@@ -24,25 +64,12 @@ while true:
 git clone https://github.com/40oleg/nona-harness.git
 cd nona-harness
 npm install
-```
-
-PowerShell:
-
-```powershell
-$env:NONA_REPO = "40oleg/nona"
-$env:ANTHROPIC_API_KEY = "sk-ant-..."
-npm run once    # one poll, wait for started agents, exit
-npm start       # poll forever (Ctrl+C to stop)
-```
-
-bash:
-
-```bash
 cp .env.example .env   # fill it in; .env is loaded automatically
-npm start
+npm start              # poll forever (Ctrl+C to stop; running issues go back to the queue)
+npm run once           # one poll, wait for started agents, exit
 ```
 
-Then put the `nona` label on an issue. Labels are created automatically on start.
+Then put the `nona` label on an issue. Labels are created automatically on start. Variables already set in the environment override `.env`, e.g. in PowerShell: `$env:NONA_LABEL="test"; npm start`.
 
 ## State on GitHub
 
@@ -57,31 +84,43 @@ To retry an issue, remove `nona:failed`. Assigning someone to an issue takes it 
 
 ## Config
 
-| Env var              | Default        | |
-|----------------------|----------------|-|
-| `NONA_REPO`          | —              | `owner/name`, required |
-| `NONA_LABEL`         | `nona`         | trigger label (state labels are `<label>:wip` etc.) |
-| `NONA_BASE_BRANCH`   | repo default   | branch PRs target |
-| `NONA_POLL_INTERVAL` | `60`           | seconds between polls |
-| `NONA_MAX_PARALLEL`  | `2`            | concurrent agents |
-| `NONA_MAX_TURNS`     | `80`           | agent turn cap per issue |
-| `NONA_MODEL`         | SDK default    | model alias / id |
-| `NONA_WORKDIR`       | `.nona`        | clone + worktrees live here |
+| Env var                 | Default        | |
+|-------------------------|----------------|-|
+| `NONA_REPO`             | —              | `owner/name`, required |
+| `NONA_LABEL`            | `nona`         | trigger label (state labels are `<label>:wip` etc.) |
+| `NONA_BASE_BRANCH`      | repo default   | branch PRs target |
+| `NONA_AUTH`             | `auto`         | `auto` \| `api` \| `subscription` |
+| `NONA_POLL_INTERVAL`    | `60`           | seconds between polls |
+| `NONA_MAX_PARALLEL`     | `2`            | issues worked on at once |
+| `NONA_MAX_TURNS`        | `80`           | turn cap per agent run |
+| `NONA_MAX_SUBTASKS`     | `6`            | max steps per issue |
+| `NONA_REVIEW`           | `complex`      | `complex` \| `all` \| `none` |
+| `NONA_REVIEW_ROUNDS`    | `2`            | review → fix rounds before a draft PR |
+| `NONA_AGENT_TIMEOUT`    | `45`           | minutes before one agent run is aborted |
+| `NONA_HEARTBEAT`        | `60`           | seconds between status lines |
+| `NONA_STALL_WARN`       | `5`            | minutes of silence before a "may be stuck" warning |
+| `NONA_RATE_LIMIT_PAUSE` | `30`           | pause (min) after a limit hit when reset time is unknown |
+| `NONA_MODEL_*`          | aliases        | model id per tier: `HAIKU`, `SONNET`, `OPUS`, `FABLE` |
+| `NONA_CLAUDE_BIN`       | `claude`       | CLI used in subscription mode |
+| `NONA_WORKDIR`          | `.nona`        | clone, worktrees, logs |
 
 ## Layout
 
 ```
-src/main.ts     loop, concurrency, per-issue pipeline
-src/agent.ts    Agent SDK call + prompt
-src/github.ts   gh CLI wrapper: list / claim / label / PR
-src/git.ts      shared clone, worktree per issue, commit, push
-src/config.ts   env config
+src/main.ts      loop, concurrency, heartbeat, credits → subscription switch
+src/pipeline.ts  plan → implement steps → review/fix; builds the PR body
+src/models.ts    routing tables + model availability / fallback
+src/agent.ts     one agent run: Agent SDK (api) or `claude -p` (subscription)
+src/log.ts       console + file logs, live activity for the heartbeat
+src/github.ts    gh CLI wrapper: list / claim / label / PR
+src/git.ts       shared clone, worktree per issue, commit, push
+src/config.ts    env / .env config
 ```
 
 ## ⚠️ Safety
 
-Agents run with `permissionMode: "bypassPermissions"` — they can execute any shell command on the host without asking. Only point the harness at repositories you trust, and only let trusted people apply the `nona` label (issue text goes straight into the prompt). Prefer running it in a container or VM.
+Agents run with permissions bypassed — they can execute any shell command on the host without asking. Only point the harness at repositories you trust, and only let trusted people apply the `nona` label (issue text goes straight into the prompt). Prefer running it in a container or VM.
 
 ## Not yet
 
-Persistent state across restarts (a `nona:wip` issue left by a crash needs the label removed by hand), budget caps, follow-up on PR review comments, sandboxing.
+Parallel subtasks (steps run sequentially on one branch), persistent state across restarts (a `nona:wip` issue left by a crash needs the label removed by hand), budget caps, follow-up on PR review comments, sandboxing.
