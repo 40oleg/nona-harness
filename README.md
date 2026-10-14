@@ -49,6 +49,7 @@ Force one mode with `NONA_AUTH=api` or `NONA_AUTH=subscription`. Subscription mo
   23:14:00 [status] ♥ mode=api running=2/5 done=7 failed=0 spent=$3.10 | last poll: 0 free issue(s), next in 40s
   23:14:00 [status]   #12 impl 2/3 [sonnet] 1m05s in phase, 4m10s total, $0.42 | last: impl 2/3: Edit: src/x.ts (3s ago)
   ```
+- With `NONA_BUDGET_USD` set the status line also shows `api=$<spent>/<cap>`, plus `BUDGET CAP REACHED` once no new issues are taken.
 - If an agent produces no events for `NONA_STALL_WARN` minutes (5) you get a `WARN … may be stuck`; after `NONA_AGENT_TIMEOUT` minutes (45) it is aborted and the issue fails with a reason.
 - Files: `.nona/logs/nona.log` (everything) and `.nona/logs/issue-N.log` (one issue's full history).
 
@@ -103,6 +104,7 @@ To retry an issue, remove `nona:failed`. Assigning someone to an issue takes it 
 | `NONA_MODEL_*`          | aliases        | model id per tier: `HAIKU`, `SONNET`, `OPUS`, `FABLE` |
 | `NONA_CLAUDE_BIN`       | `claude`       | CLI used in subscription mode |
 | `NONA_WORKDIR`          | `.nona`        | clone, worktrees, logs |
+| `NONA_BUDGET_USD`       | — (no cap)     | stop taking new issues once this much USD was spent in **api** mode (persisted in `<workdir>/state.json`; subscription runs don't count). Running issues finish. Raise it and restart to resume |
 
 ## Layout
 

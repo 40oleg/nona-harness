@@ -1,11 +1,13 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { AuthMode } from "./agent.js";
+import { stateStore } from "./budget.js";
 import { config } from "./config.js";
 import { commitsAhead, createWorkspace, diffStat, ensureClone, push, removeWorkspace } from "./git.js";
 import * as gh from "./github.js";
 import { activity, fmtDuration, forIssue, log, setPhase } from "./log.js";
 import { MODEL } from "./models.js";
 import { runPipeline, StopError } from "./pipeline.js";
+import { budgetReached } from "./state.js";
 
 const once = process.argv.includes("--once");
 const running = new Map<number, Promise<void>>();
@@ -22,6 +24,11 @@ let lastPoll = "not yet";
 let totalCost = 0;
 let doneCount = 0;
 let failedCount = 0;
+/** Persisted api spend (all runs, across restarts), refreshed every tick. */
+let apiSpent = 0;
+let budgetWarned = false;
+
+const fmtBudget = () => `$${apiSpent.toFixed(2)} / $${config.budgetUsd?.toFixed(2)}`;
 
 function onBilling(): void {
   if (mode !== "api") return;
@@ -82,6 +89,19 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
 }
 
 async function tick(base: string): Promise<void> {
+  try {
+    apiSpent = (await stateStore.read()).apiSpentUsd;
+  } catch (e: any) {
+    log("warn", "nona", `could not read state: ${e.message}`);
+  }
+  if (budgetReached(apiSpent, config.budgetUsd)) {
+    lastPoll = `budget cap reached (${fmtBudget()})`;
+    if (!budgetWarned) {
+      budgetWarned = true;
+      log("warn", "nona", `api budget cap reached (${fmtBudget()}) → no new issues; raise NONA_BUDGET_USD and restart to resume`);
+    }
+    return;
+  }
   if (Date.now() < pausedUntil) {
     lastPoll = `paused until ${new Date(pausedUntil).toLocaleTimeString()}`;
     return;
@@ -107,7 +127,10 @@ function heartbeat(): void {
   const now = Date.now();
   const head =
     `♥ mode=${mode} running=${running.size}/${config.maxParallel} done=${doneCount} failed=${failedCount} ` +
-    `spent=$${totalCost.toFixed(2)} | last poll: ${lastPoll}` +
+    `spent=$${totalCost.toFixed(2)}` +
+    (config.budgetUsd !== undefined ? ` api=$${apiSpent.toFixed(2)}/$${config.budgetUsd.toFixed(2)}` : "") +
+    (budgetReached(apiSpent, config.budgetUsd) ? " BUDGET CAP REACHED" : "") +
+    ` | last poll: ${lastPoll}` +
     (running.size < config.maxParallel && nextPollAt > now ? `, next in ${fmtDuration(nextPollAt - now)}` : "");
   log("info", "status", head);
   for (const a of activity.values()) {
@@ -126,6 +149,12 @@ async function main(): Promise<void> {
   log("info", "nona", `repo=${config.repo} label=${config.label} parallel=${config.maxParallel} auth=${config.auth} mode=${mode} review=${config.review}`);
   log("info", "nona", `models: ${Object.entries(MODEL).map(([t, m]) => `${t}=${m}`).join(" ")}`);
   log("info", "nona", `logs: ${config.workDir}/logs (nona.log + issue-N.log)`);
+  apiSpent = (await stateStore.read()).apiSpentUsd;
+  log("info", "nona", `api spent so far $${apiSpent.toFixed(2)}, ${config.budgetUsd === undefined ? "no cap" : `cap $${config.budgetUsd.toFixed(2)}`}`);
+  if (budgetReached(apiSpent, config.budgetUsd)) {
+    budgetWarned = true;
+    log("warn", "nona", `api budget cap reached (${fmtBudget()}) → no new issues until NONA_BUDGET_USD is raised and the harness restarted`);
+  }
   await gh.ensureLabels();
   await ensureClone();
   const base = config.baseBranch || (await gh.defaultBranch());

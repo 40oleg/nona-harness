@@ -15,6 +15,12 @@ if (!["auto", "api", "subscription"].includes(auth)) {
   throw new Error(`NONA_AUTH must be auto | api | subscription, got "${auth}"`);
 }
 
+const budgetRaw = process.env.NONA_BUDGET_USD ?? "";
+const budgetUsd = budgetRaw.trim() === "" ? undefined : Number(budgetRaw);
+if (budgetUsd !== undefined && !(Number.isFinite(budgetUsd) && budgetUsd >= 0)) {
+  throw new Error(`NONA_BUDGET_USD must be a number >= 0, got "${budgetRaw}"`);
+}
+
 export const config = {
   /** Target repository, "owner/name". */
   repo: env("NONA_REPO"),
@@ -49,6 +55,8 @@ export const config = {
   auth: auth as "auto" | "api" | "subscription",
   /** Claude Code CLI used in subscription mode. */
   claudeBin: env("NONA_CLAUDE_BIN", "claude"),
+  /** Stop taking new issues once this much USD was spent in api mode (persisted). undefined = no cap. */
+  budgetUsd,
   /** Pause after hitting a subscription limit when the reset time is unknown. */
   rateLimitPauseMin: Number(env("NONA_RATE_LIMIT_PAUSE", "30")),
 };

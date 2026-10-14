@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { query } from "@anthropic-ai/claude-agent-sdk";
+import { stateStore } from "./budget.js";
 import { config } from "./config.js";
 import { addCost, fmtDuration, touch, type IssueLog } from "./log.js";
 
@@ -198,6 +199,10 @@ export async function runAgent(o: RunOptions): Promise<AgentResult> {
   const r = t.finish(timedOut ? new Error(`timed out after ${config.agentTimeoutMin} min`) : err);
   r.timedOut = timedOut;
   addCost(o.issue, r.costUsd);
+  // Subscription runs report a notional cost; only real API spend counts toward NONA_BUDGET_USD.
+  if (o.mode === "api" && r.costUsd > 0) {
+    await stateStore.addApiSpend(r.costUsd).catch((e) => o.log.warn(`could not record api spend: ${e.message}`));
+  }
   const extra = r.stop ? ` stop=${r.stop}` : r.error ? ` error=${r.error}` : "";
   (r.ok ? o.log.info : o.log.warn)(
     `${o.label} · done ok=${r.ok} turns=${r.turns} ${fmtDuration(Date.now() - started)} $${r.costUsd.toFixed(2)}${extra}`,
