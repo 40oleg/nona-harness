@@ -1,4 +1,4 @@
-# nona-harness
+﻿# nona-harness
 
 Minimal harness that turns GitHub issues into pull requests. It loops forever, picks up free issues, and for each one spawns a Claude agent (via the [Claude Agent SDK](https://docs.claude.com/en/docs/agent-sdk/overview)) in its own git worktree.
 
@@ -6,15 +6,15 @@ Minimal harness that turns GitHub issues into pull requests. It loops forever, p
 while true:
     issues = open issues with label "nona", no assignee, not wip/done/failed
     for each issue (up to NONA_MAX_PARALLEL at once):
-        label nona:wip  →  git worktree on nona/issue-N  →  agent solves it
-        →  commit + push  →  gh pr create "Closes #N"  →  label nona:done
-        (on failure → label nona:failed + comment with reason)
+        label nona:wip  в†’  git worktree on nona/issue-N  в†’  agent solves it
+        в†’  commit + push  в†’  gh pr create "Closes #N"  в†’  label nona:done
+        (on failure в†’ label nona:failed + comment with reason)
     sleep NONA_POLL_INTERVAL
 ```
 
 ## Requirements
 
-- Node.js ≥ 20, git
+- Node.js в‰Ґ 20, git
 - [`gh`](https://cli.github.com) logged in (`gh auth login`) with push + issue/PR rights on the target repo
 - `ANTHROPIC_API_KEY` in the environment (or any other auth the Agent SDK supports)
 
@@ -38,8 +38,7 @@ npm start       # poll forever (Ctrl+C to stop)
 bash:
 
 ```bash
-cp .env.example .env   # fill it in
-set -a; source .env; set +a
+cp .env.example .env   # fill it in; .env is loaded automatically
 npm start
 ```
 
@@ -60,7 +59,7 @@ To retry an issue, remove `nona:failed`. Assigning someone to an issue takes it 
 
 | Env var              | Default        | |
 |----------------------|----------------|-|
-| `NONA_REPO`          | —              | `owner/name`, required |
+| `NONA_REPO`          | вЂ”              | `owner/name`, required |
 | `NONA_LABEL`         | `nona`         | trigger label (state labels are `<label>:wip` etc.) |
 | `NONA_BASE_BRANCH`   | repo default   | branch PRs target |
 | `NONA_POLL_INTERVAL` | `60`           | seconds between polls |
@@ -79,9 +78,9 @@ src/git.ts      shared clone, worktree per issue, commit, push
 src/config.ts   env config
 ```
 
-## ⚠️ Safety
+## вљ пёЏ Safety
 
-Agents run with `permissionMode: "bypassPermissions"` — they can execute any shell command on the host without asking. Only point the harness at repositories you trust, and only let trusted people apply the `nona` label (issue text goes straight into the prompt). Prefer running it in a container or VM.
+Agents run with `permissionMode: "bypassPermissions"` вЂ” they can execute any shell command on the host without asking. Only point the harness at repositories you trust, and only let trusted people apply the `nona` label (issue text goes straight into the prompt). Prefer running it in a container or VM.
 
 ## Not yet
 

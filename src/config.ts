@@ -1,4 +1,8 @@
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+
+// Load .env if present. Variables already set in the environment win.
+if (existsSync(".env")) process.loadEnvFile(".env");
 
 function env(name: string, fallback?: string): string {
   const v = process.env[name] ?? fallback;
