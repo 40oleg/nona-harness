@@ -1,0 +1,21 @@
+{
+  "name": "nona-harness",
+  "version": "0.1.0",
+  "description": "Harness: polls GitHub issues and spawns Claude agents (Agent SDK) to solve them",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "tsx src/main.ts",
+    "once": "tsx src/main.ts --once",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.299"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  }
+}
