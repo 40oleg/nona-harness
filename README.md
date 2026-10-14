@@ -50,7 +50,12 @@ Force one mode with `NONA_AUTH=api` or `NONA_AUTH=subscription`. Subscription mo
   23:14:00 [status]   #12 impl 2/3 [sonnet] 1m05s in phase, 4m10s total, $0.42 | last: impl 2/3: Edit: src/x.ts (3s ago)
   ```
 - If an agent produces no events for `NONA_STALL_WARN` minutes (5) you get a `WARN … may be stuck`; after `NONA_AGENT_TIMEOUT` minutes (45) it is aborted and the issue fails with a reason.
-- Files: `.nona/logs/nona.log` (everything) and `.nona/logs/issue-N.log` (one issue's full history).
+- Everything printed to the console is also written to files: `.nona/logs/nona.log` (all of it, including crashes) and `.nona/logs/issue-N.log` (one issue's full history). Files are UTF-8 with BOM, so Windows PowerShell shows them correctly.
+- Follow them live from a second terminal:
+  ```
+  npm run logs            # nona.log
+  npm run logs -- 289     # issue-289.log
+  ```
 
 ## Requirements
 

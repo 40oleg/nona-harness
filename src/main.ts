@@ -3,7 +3,7 @@ import type { AuthMode } from "./agent.js";
 import { config } from "./config.js";
 import { commitsAhead, createWorkspace, diffStat, ensureClone, push, removeWorkspace } from "./git.js";
 import * as gh from "./github.js";
-import { activity, fmtDuration, forIssue, log, setPhase } from "./log.js";
+import { activity, fmtDuration, forIssue, log, logDir, setPhase } from "./log.js";
 import { MODEL } from "./models.js";
 import { runPipeline, StopError } from "./pipeline.js";
 
@@ -125,7 +125,7 @@ function heartbeat(): void {
 async function main(): Promise<void> {
   log("info", "nona", `repo=${config.repo} label=${config.label} parallel=${config.maxParallel} auth=${config.auth} mode=${mode} review=${config.review}`);
   log("info", "nona", `models: ${Object.entries(MODEL).map(([t, m]) => `${t}=${m}`).join(" ")}`);
-  log("info", "nona", `logs: ${config.workDir}/logs (nona.log + issue-N.log)`);
+  log("info", "nona", `logs: ${logDir} (nona.log + issue-N.log) — follow with: npm run logs [issue]`);
   await gh.ensureLabels();
   await ensureClone();
   const base = config.baseBranch || (await gh.defaultBranch());
@@ -154,6 +154,10 @@ async function main(): Promise<void> {
   clearInterval(hb);
   log("info", "nona", `bye — done=${doneCount} failed=${failedCount} spent=$${totalCost.toFixed(2)}`);
 }
+
+// Anything that escapes the normal flow still ends up in the log file.
+process.on("uncaughtException", (e) => log("error", "nona", `uncaught: ${e.stack ?? e}`));
+process.on("unhandledRejection", (e: any) => log("error", "nona", `unhandled rejection: ${e?.stack ?? e}`));
 
 main().catch((e) => {
   log("error", "nona", e.stack ?? String(e));

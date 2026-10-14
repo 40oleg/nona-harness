@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { config } from "./config.js";
 
@@ -15,9 +15,14 @@ function dayStamp(): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+export const logDir = dir;
+
 function write(file: string, line: string): void {
   try {
-    appendFileSync(join(dir, file), line + "\n");
+    const path = join(dir, file);
+    // UTF-8 BOM on new files so Windows PowerShell's Get-Content shows "·", "→" etc. correctly.
+    if (!existsSync(path)) appendFileSync(path, "\uFEFF");
+    appendFileSync(path, line + "\n");
   } catch {
     /* logging must never break the harness */
   }
