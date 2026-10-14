@@ -19,7 +19,7 @@ export const config = {
   /** Target repository, "owner/name". */
   repo: env("NONA_REPO"),
   /** Issues with this label are candidates for the harness. */
-  label: env("NONA_LABEL", "nona"),
+  label: env("NONA_LABEL", "nona-agent"),
   /** Base branch PRs are opened against. Empty = repo default branch. */
   baseBranch: process.env.NONA_BASE_BRANCH ?? "",
   /** Seconds between polls of the issue list. */
@@ -40,7 +40,7 @@ export const config = {
   heartbeatSec: Number(env("NONA_HEARTBEAT", "60")),
   /** Warn when an agent has produced no events for this many minutes. */
   stallWarnMin: Number(env("NONA_STALL_WARN", "5")),
-  /** Where the clone and worktrees live. */
+  /** Harness data: per-repo clones + worktrees, logs. */
   workDir: resolve(env("NONA_WORKDIR", ".nona")),
   /**
    * auto: use API credits while ANTHROPIC_API_KEY works, switch to the subscription when they run out.

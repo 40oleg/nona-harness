@@ -143,7 +143,7 @@ async function main(): Promise<void> {
     try {
       await tick(base);
     } catch (e: any) {
-      log("error", "poll", `failed: ${e.message}`);
+      if (!shutdown.signal.aborted) log("error", "poll", `failed: ${e.message}`);
     }
     if (once) break;
     nextPollAt = Date.now() + config.pollIntervalSec * 1000;

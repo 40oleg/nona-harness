@@ -4,14 +4,14 @@ Harness that turns GitHub issues into pull requests. It loops forever, picks up 
 
 ```
 while true:
-    issues = open issues with label "nona", no assignee, not wip/done/failed
+    issues = open issues with label "nona-agent", no assignee, not wip/done/failed
     for each issue (up to NONA_MAX_PARALLEL at once):
-        label nona:wip → git worktree on nona/issue-N
+        label nona-agent:wip → git worktree on nona/issue-N
         triage (sonnet) ──complex?──► deep plan (opus)
         for each subtask:  trivial → haiku · standard → sonnet · hard → opus   (commit after each)
         if complex:  review (fable, fallback opus) ⇄ fix (opus)   up to NONA_REVIEW_ROUNDS
-        push → gh pr create "Closes #N" (draft if review never approved) → label nona:done
-        (on failure → label nona:failed + comment with reason)
+        push → gh pr create "Closes #N" (draft if review never approved) → label nona-agent:done
+        (on failure → label nona-agent:failed + comment with reason)
     sleep NONA_POLL_INTERVAL
 ```
 
@@ -69,25 +69,25 @@ npm start              # poll forever (Ctrl+C to stop; running issues go back to
 npm run once           # one poll, wait for started agents, exit
 ```
 
-Then put the `nona` label on an issue. Labels are created automatically on start. Variables already set in the environment override `.env`, e.g. in PowerShell: `$env:NONA_LABEL="test"; npm start`.
+Then put the `nona-agent` label on an issue. Labels are created automatically on start. Variables already set in the environment override `.env`, e.g. in PowerShell: `$env:NONA_LABEL="test"; npm start`.
 
 ## State on GitHub
 
 | Label         | Meaning                              |
 |---------------|--------------------------------------|
-| `nona`        | issue is eligible for the harness    |
-| `nona:wip`    | an agent is working on it            |
-| `nona:done`   | PR opened (link in a comment)        |
-| `nona:failed` | agent gave up; reason in a comment   |
+| `nona-agent`        | issue is eligible for the harness    |
+| `nona-agent:wip`    | an agent is working on it            |
+| `nona-agent:done`   | PR opened (link in a comment)        |
+| `nona-agent:failed` | agent gave up; reason in a comment   |
 
-To retry an issue, remove `nona:failed`. Assigning someone to an issue takes it out of the queue.
+To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue takes it out of the queue.
 
 ## Config
 
 | Env var                 | Default        | |
 |-------------------------|----------------|-|
 | `NONA_REPO`             | —              | `owner/name`, required |
-| `NONA_LABEL`            | `nona`         | trigger label (state labels are `<label>:wip` etc.) |
+| `NONA_LABEL`            | `nona-agent`   | trigger label (state labels are `<label>:wip` etc.) |
 | `NONA_BASE_BRANCH`      | repo default   | branch PRs target |
 | `NONA_AUTH`             | `auto`         | `auto` \| `api` \| `subscription` |
 | `NONA_POLL_INTERVAL`    | `60`           | seconds between polls |
@@ -102,7 +102,7 @@ To retry an issue, remove `nona:failed`. Assigning someone to an issue takes it 
 | `NONA_RATE_LIMIT_PAUSE` | `30`           | pause (min) after a limit hit when reset time is unknown |
 | `NONA_MODEL_*`          | aliases        | model id per tier: `HAIKU`, `SONNET`, `OPUS`, `FABLE` |
 | `NONA_CLAUDE_BIN`       | `claude`       | CLI used in subscription mode |
-| `NONA_WORKDIR`          | `.nona`        | clone, worktrees, logs |
+| `NONA_WORKDIR`          | `.nona`        | `repos/<owner>__<name>/` (clone + worktrees) and `logs/` |
 
 ## Layout
 
@@ -119,8 +119,8 @@ src/config.ts    env / .env config
 
 ## ⚠️ Safety
 
-Agents run with permissions bypassed — they can execute any shell command on the host without asking. Only point the harness at repositories you trust, and only let trusted people apply the `nona` label (issue text goes straight into the prompt). Prefer running it in a container or VM.
+Agents run with permissions bypassed — they can execute any shell command on the host without asking. Only point the harness at repositories you trust, and only let trusted people apply the `nona-agent` label (issue text goes straight into the prompt). Prefer running it in a container or VM.
 
 ## Not yet
 
-Parallel subtasks (steps run sequentially on one branch), persistent state across restarts (a `nona:wip` issue left by a crash needs the label removed by hand), budget caps, follow-up on PR review comments, sandboxing.
+Parallel subtasks (steps run sequentially on one branch), persistent state across restarts (a `nona-agent:wip` issue left by a crash needs the label removed by hand), budget caps, follow-up on PR review comments, sandboxing.

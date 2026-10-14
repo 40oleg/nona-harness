@@ -10,6 +10,7 @@ export async function sh(cmd: string, args: string[], cwd?: string): Promise<str
     return stdout.trim();
   } catch (e: any) {
     const msg = (e.stderr || e.stdout || e.message || "").toString().trim();
-    throw new Error(`${cmd} ${args.join(" ")} failed: ${msg}`);
+    const shown = args.map((a) => (a.length > 80 ? a.slice(0, 80) + "…" : a)).join(" ");
+    throw new Error(`${cmd} ${shown} failed: ${msg}`);
   }
 }

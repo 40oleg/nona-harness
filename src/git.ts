@@ -4,8 +4,10 @@ import { join } from "node:path";
 import { config } from "./config.js";
 import { sh } from "./sh.js";
 
-const repoDir = join(config.workDir, "repo");
-const wtRoot = join(config.workDir, "worktrees");
+// One clone per target repo, so switching NONA_REPO never reuses another repo's checkout.
+const repoRoot = join(config.workDir, "repos", config.repo.replace("/", "__"));
+const repoDir = join(repoRoot, "clone");
+const wtRoot = join(repoRoot, "worktrees");
 
 // Operations on the shared clone (fetch, worktree add/remove) must not overlap.
 let lock: Promise<unknown> = Promise.resolve();
@@ -21,6 +23,11 @@ export async function ensureClone(): Promise<void> {
   await mkdir(wtRoot, { recursive: true });
   if (!existsSync(join(repoDir, ".git"))) {
     await sh("gh", ["repo", "clone", config.repo, repoDir]);
+  }
+  // Guard: the clone must belong to NONA_REPO.
+  const origin = (await git(repoDir, "remote", "get-url", "origin")).replace(/\.git$/, "").toLowerCase();
+  if (!origin.endsWith("/" + config.repo.toLowerCase()) && !origin.endsWith(":" + config.repo.toLowerCase())) {
+    throw new Error(`${repoDir} is a clone of ${origin}, not ${config.repo}. Delete that folder and restart.`);
   }
   // Let git push over HTTPS with the gh token.
   await sh("gh", ["auth", "setup-git"]).catch(() => {});
