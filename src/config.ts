@@ -30,7 +30,7 @@ export const config = {
   /** How many agents may run at the same time. */
   maxParallel: Number(env("NONA_MAX_PARALLEL", "1")),
   /** Hard cap on agent turns per issue. */
-  maxTurns: Number(env("NONA_MAX_TURNS", "80")),
+  maxTurns: Number(env("NONA_MAX_TURNS", "200")),
   /** Max subtasks the planner may split an issue into. */
   maxSubtasks: Number(env("NONA_MAX_SUBTASKS", "6")),
   /** Which issues get a reviewer: complex (default) | all | none. */
@@ -38,7 +38,7 @@ export const config = {
   /** Review → fix rounds before giving up and opening a draft PR. */
   reviewRounds: Number(env("NONA_REVIEW_ROUNDS", "2")),
   /** A single agent run is aborted after this many minutes. */
-  agentTimeoutMin: Number(env("NONA_AGENT_TIMEOUT", "45")),
+  agentTimeoutMin: Number(env("NONA_AGENT_TIMEOUT", "90")),
   /** Status line every N seconds. */
   heartbeatSec: Number(env("NONA_HEARTBEAT", "60")),
   /** Warn when an agent has produced no events for this many minutes. */
@@ -91,6 +91,10 @@ export const config = {
   approveCommand: env("NONA_APPROVE_COMMAND", "/nona approve"),
   /** Max issues per version (milestone), not counting its release issue. */
   versionSize: Number(env("NONA_VERSION_SIZE", "6")),
+  /** When a step runs out of turns or time, its partial work is kept and a new agent continues it this many times. */
+  stepContinuations: Number(env("NONA_STEP_CONTINUATIONS", "2")),
+  /** Pause after a network failure (GitHub / API unreachable), minutes. */
+  networkPauseMin: Number(env("NONA_NETWORK_PAUSE", "5")),
   /** Claude Code CLI used in subscription mode. */
   claudeBin: env("NONA_CLAUDE_BIN", "claude"),
   /** Pause after hitting a subscription limit when the reset time is unknown. */

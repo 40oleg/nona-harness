@@ -10,7 +10,7 @@ import {
 
 /** Thrown when credits / limits run out — the issue goes back to the queue, not to "failed". */
 export class StopError extends Error {
-  constructor(readonly stop: "billing" | "rate_limit", readonly resetsAt?: number) {
+  constructor(readonly stop: "billing" | "rate_limit" | "network", readonly resetsAt?: number) {
     super(`agent stopped: ${stop}`);
   }
 }
@@ -75,6 +75,7 @@ async function step(
       continue;
     }
     if (r.stop === "rate_limit") throw new StopError("rate_limit", r.resetsAt);
+    if (r.stop === "network") throw new StopError("network");
     return { r, tier };
   }
   throw new Error("no model left to run " + label);
@@ -219,12 +220,31 @@ Rules:
 ${resourceRules()}`;
 }
 
+const ranOut = (r: AgentResult) => !r.ok && (r.timedOut || /error_max_turns/.test(r.text));
+
+/**
+ * Run a work step; if the agent runs out of turns or time, keep what it did (commit + push) and let
+ * a fresh agent continue from there, up to NONA_STEP_CONTINUATIONS times.
+ */
+async function workStep(ctx: Ctx, label: string, tier: Tier, prompt: string, commitMsg: string): Promise<{ r: AgentResult; tier: Tier }> {
+  let res = await step(ctx, label, [tier], prompt);
+  for (let k = 1; ranOut(res.r) && k <= config.stepContinuations; k++) {
+    await commitAll(ctx.ws, `${commitMsg} (partial)`);
+    await pushProgress(ctx.ws).catch((e) => ctx.log.warn(`could not push progress: ${e.message}`));
+    ctx.log.warn(`${label} · ran out of ${res.r.timedOut ? "time" : "turns"} → continuation ${k}/${config.stepContinuations}`);
+    res = await step(ctx, `${label} cont ${k}`, [tier], `${prompt}
+
+IMPORTANT: a previous agent worked on exactly this and ran out of ${res.r.timedOut ? "time" : "turns"}. Its partial work is committed on this branch (see \`git log -p origin/${ctx.ws.base}..HEAD\` and \`git status\`). Continue from where it stopped: do not redo finished parts, finish the rest, verify, commit. Be economical with turns — avoid re-reading large files you do not need.`);
+  }
+  return res;
+}
+
 async function implement(ctx: Ctx, p: Plan): Promise<void> {
   for (let i = 0; i < p.subtasks.length; i++) {
     const s = p.subtasks[i];
     const label = `impl ${i + 1}/${p.subtasks.length}`;
     ctx.log.info(`${label} · "${s.title}" (${s.difficulty} → ${IMPLEMENTER[s.difficulty]})`);
-    const { r, tier } = await step(ctx, label, [IMPLEMENTER[s.difficulty]], implementPrompt(ctx, p, i));
+    const { r, tier } = await workStep(ctx, label, IMPLEMENTER[s.difficulty], implementPrompt(ctx, p, i), `nona: #${ctx.issue.number} ${s.title}`);
     s.doneBy = tier;
     s.summary = r.text;
     await commitAll(ctx.ws, `nona: #${ctx.issue.number} ${s.title}`);
@@ -288,7 +308,7 @@ ${list}
 
 Fix every blocking finding (and minor ones when cheap). Run the relevant tests. Commit with a clear message. Do NOT push or open a PR. Finish with a short summary.
 ${resourceRules()}`;
-  const { r } = await step(ctx, `fix ${round}`, [FIXER], prompt);
+  const { r } = await workStep(ctx, `fix ${round}`, FIXER, prompt, `nona: #${ctx.issue.number} address review (round ${round})`);
   await commitAll(ctx.ws, `nona: #${ctx.issue.number} address review (round ${round})`);
   await pushProgress(ctx.ws).catch((e) => ctx.log.warn(`could not push progress: ${e.message}`));
   if (!r.ok) throw new Error(`Fixing review findings failed: ${r.text}`);

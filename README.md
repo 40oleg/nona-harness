@@ -123,11 +123,13 @@ To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue tak
 | `NONA_AUTH`             | `auto`         | `auto` \| `api` \| `subscription` |
 | `NONA_POLL_INTERVAL`    | `60`           | seconds between polls |
 | `NONA_MAX_PARALLEL`     | `1`            | issues worked on at once |
-| `NONA_MAX_TURNS`        | `80`           | turn cap per agent run |
+| `NONA_MAX_TURNS`        | `200`          | turn cap per agent run |
+| `NONA_STEP_CONTINUATIONS` | `2`          | when a step runs out of turns/time, keep its work and let a new agent continue |
+| `NONA_NETWORK_PAUSE`    | `5`            | minutes to pause after GitHub / the API was unreachable (the issue is re-queued, not failed) |
 | `NONA_MAX_SUBTASKS`     | `6`            | max steps per issue |
 | `NONA_REVIEW`           | `complex`      | `complex` \| `all` \| `none` |
 | `NONA_REVIEW_ROUNDS`    | `2`            | review → fix rounds before a draft PR |
-| `NONA_AGENT_TIMEOUT`    | `45`           | minutes before one agent run is aborted |
+| `NONA_AGENT_TIMEOUT`    | `90`           | minutes before one agent run is aborted |
 | `NONA_HEARTBEAT`        | `60`           | seconds between status lines |
 | `NONA_STALL_WARN`       | `5`            | minutes of silence before a "may be stuck" warning |
 | `NONA_RATE_LIMIT_PAUSE` | `30`           | pause (min) after a limit hit when reset time is unknown |

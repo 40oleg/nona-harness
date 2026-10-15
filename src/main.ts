@@ -1,6 +1,6 @@
 import { constants as osConstants, hostname, setPriority } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { AuthMode } from "./agent.js";
+import { NETWORK_TEXT, type AuthMode } from "./agent.js";
 import { config } from "./config.js";
 import { commitsAhead, createWorkspace, diffStat, ensureClone, push, removeWorkspace } from "./git.js";
 import * as gh from "./github.js";
@@ -30,6 +30,16 @@ function onBilling(): void {
   mode = "subscription";
   log("warn", "nona", "API credits exhausted → switching to subscription (claude CLI login)");
 }
+
+function onNetwork(): void {
+  const until = Date.now() + config.networkPauseMin * 60_000;
+  if (until > pausedUntil) {
+    pausedUntil = until;
+    log("warn", "nona", `network problem (GitHub / API unreachable) → no new work until ${new Date(until).toLocaleTimeString()}`);
+  }
+}
+
+const isNetwork = (e: any) => (e instanceof StopError && e.stop === "network") || NETWORK_TEXT.test(String(e?.message ?? e));
 
 function onRateLimit(resetsAt?: number): void {
   const until = resetsAt ?? Date.now() + config.rateLimitPauseMin * 60_000;
@@ -74,6 +84,10 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
       ilog.warn("API credits ran out → back to queue, will retry on subscription");
       onBilling();
       await gh.release(issue, "API credits ran out; will be retried on the subscription.").catch(() => {});
+    } else if (isNetwork(e)) {
+      ilog.warn(`network problem → back to queue, pushed work will be continued (${String(e.message).slice(0, 160)})`);
+      onNetwork();
+      await gh.release(issue, "Network problem (GitHub or the API was unreachable); back in the queue. Pushed work will be continued.").catch(() => {});
     } else if (e instanceof StopError && e.stop === "rate_limit") {
       ilog.warn("usage limit → back to queue");
       onRateLimit(e.resetsAt);
@@ -102,6 +116,7 @@ function startJob(job: { issue: number; kind: string; run: () => Promise<void> }
     .catch(async (e: any) => {
       if (e instanceof StopError && e.stop === "billing" && mode === "api" && config.auth === "auto") onBilling();
       else if (e instanceof StopError && e.stop === "rate_limit") onRateLimit(e.resetsAt);
+      else if (isNetwork(e)) onNetwork();
       else if (!shutdown.signal.aborted) ilog.error(`${job.kind} failed: ${e.message}`);
     })
     .finally(() => {
@@ -214,7 +229,8 @@ async function recoverStale(): Promise<void> {
     if (running.has(issue.number)) continue;
     const st = await gh.readStatus(issue.number).catch(() => null);
     const age = st?.ts ? Date.now() - Date.parse(st.ts) : Infinity;
-    const sameHostDead = st?.host === hostname() && st.pid !== undefined && st.pid !== process.pid && !pidAlive(st.pid);
+    // ours but not running (e.g. its release failed while offline) counts as dead too
+    const sameHostDead = st?.host === hostname() && st.pid !== undefined && (st.pid === process.pid || !pidAlive(st.pid));
     // finished / released runs: the wip label is just lagging behind (GitHub lists are eventually consistent)
     if (st && st.state !== "working") continue;
     if (st && age < config.staleMin * 60_000 && !sameHostDead) continue; // alive elsewhere

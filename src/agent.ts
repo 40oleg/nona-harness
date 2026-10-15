@@ -16,8 +16,8 @@ export interface AgentResult {
   text: string;
   costUsd: number;
   turns: number;
-  /** billing: API credits ran out. rate_limit: usage limit hit. */
-  stop?: "billing" | "rate_limit";
+  /** billing: API credits ran out. rate_limit: usage limit hit. network: API / GitHub unreachable. */
+  stop?: "billing" | "rate_limit" | "network";
   /** Raw error kind reported by the agent (rate_limit, model_not_found, …). */
   error?: string;
   /** When the rate limit resets (ms since epoch), if known. */
@@ -44,6 +44,9 @@ export interface RunOptions {
 function agentSettings(): Record<string, unknown> {
   return config.agentAttribution ? {} : { attribution: { commit: "", pr: "", sessionUrl: false }, includeCoAuthoredBy: false };
 }
+
+/** Transient connectivity failures: retry later instead of failing the issue. */
+export const NETWORK_TEXT = /ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up|Can't reach the API server|error connecting to api\.github\.com|Could not resolve host|TLS handshake timeout|unable to access 'https:\/\/github\.com|network is unreachable|getaddrinfo/i;
 
 const BILLING_TEXT = /credit balance is too low|insufficient credits|billing_error/i;
 const READ_ONLY_DENY = ["Edit", "Write", "NotebookEdit"];
@@ -111,6 +114,7 @@ class Tracker {
       this.r.text ||= String((err as any)?.message ?? err);
     }
     if (!this.r.ok && BILLING_TEXT.test(this.r.text)) this.r.stop = "billing";
+    if (!this.r.ok && !this.r.stop && NETWORK_TEXT.test(this.r.text)) this.r.stop = "network";
     if (this.r.stop) this.r.ok = false;
     return this.r;
   }
