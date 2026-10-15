@@ -28,6 +28,15 @@ export async function listFreeIssues(): Promise<Issue[]> {
   return issues.sort((a, b) => a.number - b.number);
 }
 
+/** Open issues still marked as in progress (left behind by a crashed / killed harness). */
+export async function listWip(): Promise<Issue[]> {
+  const out = await gh(
+    "issue", "list", "-R", config.repo, "--state", "open", "--label", labels.wip,
+    "--json", "number,title,body,url", "--limit", "50",
+  );
+  return JSON.parse(out || "[]") as Issue[];
+}
+
 /** Make sure the state labels exist so `--add-label` doesn't fail. */
 export async function ensureLabels(): Promise<void> {
   const defs: [string, string][] = [

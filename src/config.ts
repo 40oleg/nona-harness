@@ -25,7 +25,7 @@ export const config = {
   /** Seconds between polls of the issue list. */
   pollIntervalSec: Number(env("NONA_POLL_INTERVAL", "60")),
   /** How many agents may run at the same time. */
-  maxParallel: Number(env("NONA_MAX_PARALLEL", "2")),
+  maxParallel: Number(env("NONA_MAX_PARALLEL", "1")),
   /** Hard cap on agent turns per issue. */
   maxTurns: Number(env("NONA_MAX_TURNS", "80")),
   /** Max subtasks the planner may split an issue into. */
@@ -47,6 +47,15 @@ export const config = {
    * api / subscription: force one mode.
    */
   auth: auth as "auto" | "api" | "subscription",
+  /**
+   * How agents test locally. targeted (default): only tests related to the change, with limited
+   * test-runner concurrency — the full suite is left to CI. full: agents may run the whole suite.
+   */
+  testPolicy: env("NONA_TEST_POLICY", "targeted") as "targeted" | "full",
+  /** Max parallel test processes agents may use (e.g. node --test --test-concurrency). */
+  testConcurrency: Number(env("NONA_TEST_CONCURRENCY", "2")),
+  /** OS priority of the harness and everything it spawns: low | below_normal | normal. */
+  priority: env("NONA_PRIORITY", "below_normal") as "low" | "below_normal" | "normal",
   /** Claude Code CLI used in subscription mode. */
   claudeBin: env("NONA_CLAUDE_BIN", "claude"),
   /** Pause after hitting a subscription limit when the reset time is unknown. */

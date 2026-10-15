@@ -57,6 +57,10 @@ Force one mode with `NONA_AUTH=api` or `NONA_AUTH=subscription`. Subscription mo
   npm run logs -- 289     # issue-289.log
   ```
 
+## Running on your own machine
+
+Agents build and test the target repo locally. A full test suite (e.g. `node --test` over hundreds of files, which by default starts one process per CPU core) can eat all RAM and make the machine unusable. Defaults keep it in check: agents are told to run only relevant tests with at most `NONA_TEST_CONCURRENCY` workers and leave the full suite to CI, the harness and all its children run at below-normal priority, and `NONA_MAX_PARALLEL=1` is a good start on a laptop. Issues left `wip` by a killed harness are put back into the queue on the next start.
+
 ## Requirements
 
 - Node.js ≥ 22, git
@@ -96,7 +100,7 @@ To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue tak
 | `NONA_BASE_BRANCH`      | repo default   | branch PRs target |
 | `NONA_AUTH`             | `auto`         | `auto` \| `api` \| `subscription` |
 | `NONA_POLL_INTERVAL`    | `60`           | seconds between polls |
-| `NONA_MAX_PARALLEL`     | `2`            | issues worked on at once |
+| `NONA_MAX_PARALLEL`     | `1`            | issues worked on at once |
 | `NONA_MAX_TURNS`        | `80`           | turn cap per agent run |
 | `NONA_MAX_SUBTASKS`     | `6`            | max steps per issue |
 | `NONA_REVIEW`           | `complex`      | `complex` \| `all` \| `none` |
@@ -105,6 +109,9 @@ To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue tak
 | `NONA_HEARTBEAT`        | `60`           | seconds between status lines |
 | `NONA_STALL_WARN`       | `5`            | minutes of silence before a "may be stuck" warning |
 | `NONA_RATE_LIMIT_PAUSE` | `30`           | pause (min) after a limit hit when reset time is unknown |
+| `NONA_TEST_POLICY`      | `targeted`     | `targeted`: agents run only tests related to the change, CI runs the full suite · `full` |
+| `NONA_TEST_CONCURRENCY` | `2`            | max parallel test/build workers agents may use |
+| `NONA_PRIORITY`         | `below_normal` | OS priority of the harness and everything it spawns: `low` \| `below_normal` \| `normal` |
 | `NONA_MODEL_*`          | aliases        | model id per tier: `HAIKU`, `SONNET`, `OPUS`, `FABLE` |
 | `NONA_CLAUDE_BIN`       | `claude`       | CLI used in subscription mode |
 | `NONA_WORKDIR`          | `.nona`        | `repos/<owner>__<name>/` (clone + worktrees) and `logs/` |

@@ -1,3 +1,4 @@
+import { constants as osConstants, setPriority } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { AuthMode } from "./agent.js";
 import { config } from "./config.js";
@@ -122,11 +123,33 @@ function heartbeat(): void {
   }
 }
 
+/** Lower our own priority; on Windows and Unix, agents, builds and tests we spawn inherit it. */
+function lowerPriority(): void {
+  if (config.priority === "normal") return;
+  const p = config.priority === "low" ? osConstants.priority.PRIORITY_LOW : osConstants.priority.PRIORITY_BELOW_NORMAL;
+  try {
+    setPriority(p);
+  } catch (e: any) {
+    log("warn", "nona", `could not lower process priority: ${e.message}`);
+  }
+}
+
+/** Only one harness runs per repo, so anything still marked wip at startup was interrupted. */
+async function recoverStale(): Promise<void> {
+  for (const issue of await gh.listWip()) {
+    log("warn", "nona", `#${issue.number} was left in progress by a previous run → back to queue`, issue.number);
+    await gh.release(issue, "🤖 nona restarted; the previous attempt was interrupted. Back in the queue.").catch(() => {});
+  }
+}
+
 async function main(): Promise<void> {
+  lowerPriority();
   log("info", "nona", `repo=${config.repo} label=${config.label} parallel=${config.maxParallel} auth=${config.auth} mode=${mode} review=${config.review}`);
+  log("info", "nona", `resources: priority=${config.priority} tests=${config.testPolicy} test-concurrency=${config.testConcurrency}`);
   log("info", "nona", `models: ${Object.entries(MODEL).map(([t, m]) => `${t}=${m}`).join(" ")}`);
   log("info", "nona", `logs: ${logDir} (nona.log + issue-N.log) — follow with: npm run logs [issue]`);
   await gh.ensureLabels();
+  await recoverStale();
   await ensureClone();
   const base = config.baseBranch || (await gh.defaultBranch());
   log("info", "nona", `base branch: ${base}`);

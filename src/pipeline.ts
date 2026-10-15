@@ -87,6 +87,23 @@ function extractJson(text: string): any | null {
   return null;
 }
 
+/** Keeps agents from saturating the machine (full test suites can spawn a process per CPU core). */
+function resourceRules(): string {
+  const n = config.testConcurrency;
+  const lines = [
+    "- This machine is shared with a person using it. Keep CPU and memory use low.",
+    `- Limit parallelism of anything you run to ${n}: e.g. \`node --test --test-concurrency=${n} …\`, \`jest -w ${n}\`, \`vitest --maxWorkers=${n}\`, \`pytest -n ${n}\`, \`make -j${n}\`.`,
+    "- Never start two heavy commands at once, and do not leave background processes running when you finish.",
+  ];
+  if (config.testPolicy === "targeted") {
+    lines.push(
+      "- Run only the tests relevant to your change (specific test files). Do NOT run the whole test suite (e.g. `npm test`, `npm run check`) — CI runs it on the pull request.",
+    );
+  }
+  lines.push("- Follow the repository's AGENTS.md / CLAUDE.md if present, except where it conflicts with these limits.");
+  return lines.join("\n");
+}
+
 const issueBlock = (i: gh.Issue) => `Issue #${i.number}: ${i.title}\n\n${i.body?.trim() || "(no description)"}`;
 
 // ---- 1. planning ----------------------------------------------------------------------------
@@ -178,7 +195,8 @@ Rules:
 - Do only your step; later steps are done by other agents. Earlier steps are already committed (see git log).
 - Run the relevant tests / linters if the project has them, and make them pass.
 - Commit your work with a clear message. Do NOT push and do NOT open a PR.
-- Finish with a short summary of what you changed.`;
+- Finish with a short summary of what you changed (mention which tests you ran).
+${resourceRules()}`;
 }
 
 async function implement(ctx: Ctx, p: Plan): Promise<void> {
@@ -213,6 +231,7 @@ ${p.subtasks.map((s, i) => `${i + 1}. ${s.title}`).join("\n")}
 
 Review the changes on the current branch: run \`git log --oneline origin/${ctx.ws.base}..HEAD\` and \`git diff origin/${ctx.ws.base}...HEAD\`.
 Check: does it fully resolve the issue; correctness and edge cases; tests; no unrelated changes; consistency with the codebase.
+${resourceRules()}
 
 Reply with ONLY a JSON object in a \`\`\`json block:
 {"verdict": "approve|request_changes", "summary": "2-4 sentences", "findings": [{"severity": "blocking|minor", "file": "path", "comment": "what is wrong and how to fix it"}]}
@@ -246,7 +265,8 @@ Review summary: ${rv.summary}
 Findings:
 ${list}
 
-Fix every blocking finding (and minor ones when cheap). Run the tests. Commit with a clear message. Do NOT push or open a PR. Finish with a short summary.`;
+Fix every blocking finding (and minor ones when cheap). Run the relevant tests. Commit with a clear message. Do NOT push or open a PR. Finish with a short summary.
+${resourceRules()}`;
   const { r } = await step(ctx, `fix ${round}`, [FIXER], prompt);
   await commitAll(ctx.ws, `nona: #${ctx.issue.number} address review (round ${round})`);
   if (!r.ok) throw new Error(`Fixing review findings failed: ${r.text}`);
