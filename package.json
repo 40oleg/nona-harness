@@ -8,6 +8,7 @@
     "start": "tsx src/main.ts",
     "once": "tsx src/main.ts --once",
     "logs": "node scripts/logs.mjs",
+    "queue": "node scripts/queue.mjs",
     "typecheck": "tsc --noEmit"
   },
   "engines": { "node": ">=20" },

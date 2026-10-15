@@ -37,6 +37,8 @@ export function isReleaseIssue(i: { title: string; labels?: { name: string }[] }
  */
 /** Issues this process put into each version (milestone title → issue numbers). */
 const assigned = new Map<string, Set<number>>();
+/** Versions this process gave a release issue to (GitHub lists may not show it yet). */
+const frozen = new Set<string>();
 
 export async function ensureMilestone(issue: gh.Issue, ilog: IssueLog): Promise<string> {
   if (issue.milestone) return issue.milestone.title;
@@ -58,7 +60,7 @@ export async function ensureMilestone(issue: gh.Issue, ilog: IssueLog): Promise<
       .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!));
     for (const m of open) {
       const issues = await gh.issuesInMilestone(m.title);
-      if (issues.some(isReleaseIssue)) continue; // release started → frozen
+      if (issues.some(isReleaseIssue) || frozen.has(m.title)) continue; // release started → frozen
       // GitHub lists lag behind edits, so also count what we assigned ourselves
       const members = new Set([...issues.map((i) => i.number), ...(assigned.get(m.title) ?? [])]);
       for (const i of issues) if (isReleaseIssue(i)) members.delete(i.number);
@@ -81,7 +83,8 @@ export async function ensureMilestone(issue: gh.Issue, ilog: IssueLog): Promise<
   }
 
   await gh.setMilestone(issue.number, title);
-  if (!isReleaseIssue(issue)) assigned.set(title, new Set([...(assigned.get(title) ?? []), issue.number]));
+  if (isReleaseIssue(issue)) frozen.add(title);
+  else assigned.set(title, new Set([...(assigned.get(title) ?? []), issue.number]));
   if (isReleaseIssue(issue)) await gh.addLabel(issue.number, labels.release).catch(() => {});
   issue.milestone = { number: 0, title };
   ilog.info(`version · ${title}`);
