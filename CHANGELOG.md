@@ -1,0 +1,26 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## v0.1.0 - 2026-10-15
+
+### Added
+
+- Harness loop that polls GitHub issues labelled `nona-agent`, claims them, and works each one on its own branch `nona/issue-N` in a git worktree, then opens a PR that closes the issue.
+- Planning and model routing: triage and plan with sonnet, deep plan with opus for complex issues, and each step routed to haiku, sonnet or opus by difficulty. Complex issues are reviewed by fable (falling back to opus) with fix rounds.
+- Billing modes: API credits first (Agent SDK), then automatic switch to the claude.ai subscription through `claude -p`; `NONA_AUTH` forces one mode.
+- Live logs and heartbeat: per-action activity lines, periodic status blocks, stall warnings and agent timeouts; console and file logs (`.nona/logs/`), with `npm run logs` to follow them.
+- Crash recovery: a status comment on each issue refreshed on GitHub, progress pushed after every step, and abandoned issues resumed (continue) or restarted (redo) on the next run.
+- Versions as GitHub milestones: issues join the nearest open version, or a new next-minor version is created.
+- Auto-merge of own PRs when CI is green, with agents fixing failing CI and merge conflicts.
+- Auto-release: when every issue of a version is closed, a release issue is opened, the release PR is prepared and merged, the merge commit is tagged `vX` (starting the tag-triggered release workflow), and the milestone is closed.
+- Verification tasks that need no code change close the issue with the agents' report.
+- Per-repository settings in `repos/<owner>__<name>.env` (claim label, commit author, agent attribution).
+- Per-repo clones with an origin check; default trigger label `nona-agent`.
+- Automatic loading of `.env`.
+- Host kept responsive: agents run only targeted tests by default, test and build parallelism is limited (`NONA_TEST_CONCURRENCY`), the number of issues worked at once is limited (`NONA_MAX_PARALLEL`), and the harness runs at below-normal priority.
