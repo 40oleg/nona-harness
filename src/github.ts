@@ -1,3 +1,4 @@
+import { hostname } from "node:os";
 import { config, labels } from "./config.js";
 import { sh } from "./sh.js";
 
@@ -52,25 +53,96 @@ export async function ensureLabels(): Promise<void> {
 
 export async function claim(issue: Issue): Promise<void> {
   await gh("issue", "edit", String(issue.number), "-R", config.repo, "--add-label", labels.wip);
-  await comment(issue, "🤖 nona picked this up and is working on it.");
+  await updateStatus(issue.number, { state: "working", phase: "starting" });
+}
+
+// ---- status comment (heartbeat) -------------------------------------------------------------
+// One comment per issue, edited in place (edits don't notify watchers). The hidden JSON lets
+// another harness instance tell a live run from an abandoned one.
+
+const MARKER = "<!-- nona-status ";
+const statusIds = new Map<number, number>();
+
+export interface Status {
+  state: "working" | "done" | "failed" | "released";
+  phase: string;
+  ts?: string;
+  host?: string;
+  pid?: number;
+  startedAt?: string;
+  note?: string;
+}
+
+async function findStatusComment(issueNumber: number): Promise<{ id: number; body: string } | null> {
+  const out = await gh("api", "--paginate", `repos/${config.repo}/issues/${issueNumber}/comments?per_page=100`,
+    "--jq", `.[] | select(.body | contains("${MARKER.trim()}")) | {id, body}`);
+  const lines = out.split("\n").filter(Boolean);
+  return lines.length ? JSON.parse(lines[lines.length - 1]) : null;
+}
+
+export async function readStatus(issueNumber: number): Promise<Status | null> {
+  const c = await findStatusComment(issueNumber);
+  if (!c) return null;
+  statusIds.set(issueNumber, c.id);
+  const m = c.body.match(/<!-- nona-status (\{.*?\}) -->/s);
+  try {
+    return m ? (JSON.parse(m[1]) as Status) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function updateStatus(issueNumber: number, st: Status): Promise<void> {
+  const now = new Date();
+  const full: Status = { ...st, ts: now.toISOString(), host: hostname(), pid: process.pid };
+  const icon = { working: "⏳", done: "✅", failed: "❌", released: "⏸️" }[st.state];
+  const body = [
+    `${icon} **nona status: ${st.state}**`,
+    "",
+    `- phase: ${st.phase}`,
+    `- host: \`${full.host}\` (pid ${full.pid})`,
+    ...(st.startedAt ? [`- started: ${st.startedAt}`] : []),
+    `- last update: ${now.toISOString().replace("T", " ").slice(0, 16)} UTC` +
+      (st.state === "working" ? ` — refreshed every ${config.ghHeartbeatMin} min; if it is older than ${config.staleMin} min the run is considered dead and will be taken over` : ""),
+    ...(st.note ? ["", st.note] : []),
+    "",
+    `${MARKER}${JSON.stringify(full)} -->`,
+  ].join("\n");
+  let id = statusIds.get(issueNumber);
+  if (id === undefined) id = (await findStatusComment(issueNumber))?.id;
+  if (id !== undefined) {
+    await gh("api", "-X", "PATCH", `repos/${config.repo}/issues/comments/${id}`, "-f", `body=${body}`);
+    statusIds.set(issueNumber, id);
+  } else {
+    const created = await gh("api", "-X", "POST", `repos/${config.repo}/issues/${issueNumber}/comments`, "-f", `body=${body}`, "--jq", ".id");
+    statusIds.set(issueNumber, Number(created));
+  }
+}
+
+/** URL of an open PR from this branch, if a previous run already opened one. */
+export async function findOpenPR(branch: string): Promise<string | null> {
+  const out = await gh("pr", "list", "-R", config.repo, "--head", branch, "--state", "open", "--json", "url", "--jq", ".[0].url // empty");
+  return out || null;
 }
 
 export async function markDone(issue: Issue, prUrl: string): Promise<void> {
   await gh("issue", "edit", String(issue.number), "-R", config.repo,
     "--remove-label", labels.wip, "--add-label", labels.done);
+  await updateStatus(issue.number, { state: "done", phase: "finished", note: `PR: ${prUrl}` }).catch(() => {});
   await comment(issue, `🤖 nona opened ${prUrl}`);
 }
 
 export async function markFailed(issue: Issue, reason: string): Promise<void> {
   await gh("issue", "edit", String(issue.number), "-R", config.repo,
     "--remove-label", labels.wip, "--add-label", labels.failed);
+  await updateStatus(issue.number, { state: "failed", phase: "finished" }).catch(() => {});
   await comment(issue, `🤖 nona could not solve this.\n\n\`\`\`\n${reason.slice(0, 3000)}\n\`\`\``);
 }
 
-/** Put the issue back in the queue (harness stopped, credits or limits ran out). */
+/** Put the issue back in the queue (harness stopped, credits or limits ran out, takeover). */
 export async function release(issue: Issue, note?: string): Promise<void> {
   await gh("issue", "edit", String(issue.number), "-R", config.repo, "--remove-label", labels.wip);
-  if (note) await comment(issue, note);
+  await updateStatus(issue.number, { state: "released", phase: "back in queue", note }).catch(() => {});
 }
 
 export async function comment(issue: Issue, body: string): Promise<void> {

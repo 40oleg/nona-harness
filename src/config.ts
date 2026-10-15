@@ -56,6 +56,10 @@ export const config = {
   testConcurrency: Number(env("NONA_TEST_CONCURRENCY", "2")),
   /** OS priority of the harness and everything it spawns: low | below_normal | normal. */
   priority: env("NONA_PRIORITY", "below_normal") as "low" | "below_normal" | "normal",
+  /** Every N minutes the status comment on each in-progress issue is refreshed on GitHub. */
+  ghHeartbeatMin: Number(env("NONA_GH_HEARTBEAT", "30")),
+  /** A wip issue whose status comment is older than this is considered abandoned and taken over. */
+  staleMin: Number(env("NONA_STALE_AFTER", "75")),
   /** Claude Code CLI used in subscription mode. */
   claudeBin: env("NONA_CLAUDE_BIN", "claude"),
   /** Pause after hitting a subscription limit when the reset time is unknown. */

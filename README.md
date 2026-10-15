@@ -57,9 +57,15 @@ Force one mode with `NONA_AUTH=api` or `NONA_AUTH=subscription`. Subscription mo
   npm run logs -- 289     # issue-289.log
   ```
 
+## Crash recovery
+
+While an issue is being worked on, the harness keeps one **status comment** on it (edited in place, so no notification spam): state, phase, model, host and the time of the last update. It is refreshed every `NONA_GH_HEARTBEAT` minutes (30). After every step the branch `nona/issue-N` is pushed, so finished work survives a crash.
+
+On startup and on every poll the harness looks at issues labelled `<label>:wip`. One is considered **abandoned** when its status is older than `NONA_STALE_AFTER` minutes (75), it has no status comment, or it was run on this machine by a process that no longer exists. Abandoned issues go back to the queue; the next run starts from the pushed branch and the planner decides: **continue** (keep the commits, plan only what is left) or **redo** (reset the branch, start over). If the earlier run had already opened the PR, it is reused.
+
 ## Running on your own machine
 
-Agents build and test the target repo locally. A full test suite (e.g. `node --test` over hundreds of files, which by default starts one process per CPU core) can eat all RAM and make the machine unusable. Defaults keep it in check: agents are told to run only relevant tests with at most `NONA_TEST_CONCURRENCY` workers and leave the full suite to CI, the harness and all its children run at below-normal priority, and `NONA_MAX_PARALLEL=1` is a good start on a laptop. Issues left `wip` by a killed harness are put back into the queue on the next start.
+Agents build and test the target repo locally. A full test suite (e.g. `node --test` over hundreds of files, which by default starts one process per CPU core) can eat all RAM and make the machine unusable. Defaults keep it in check: agents are told to run only relevant tests with at most `NONA_TEST_CONCURRENCY` workers and leave the full suite to CI, the harness and all its children run at below-normal priority, and `NONA_MAX_PARALLEL=1` is a good start on a laptop. Issues left `wip` by a killed harness are taken over (see Crash recovery).
 
 ## Requirements
 
@@ -112,6 +118,8 @@ To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue tak
 | `NONA_TEST_POLICY`      | `targeted`     | `targeted`: agents run only tests related to the change, CI runs the full suite · `full` |
 | `NONA_TEST_CONCURRENCY` | `2`            | max parallel test/build workers agents may use |
 | `NONA_PRIORITY`         | `below_normal` | OS priority of the harness and everything it spawns: `low` \| `below_normal` \| `normal` |
+| `NONA_GH_HEARTBEAT`     | `30`           | minutes between status-comment updates on GitHub |
+| `NONA_STALE_AFTER`      | `75`           | a wip issue whose status is older than this (min) is taken over |
 | `NONA_MODEL_*`          | aliases        | model id per tier: `HAIKU`, `SONNET`, `OPUS`, `FABLE` |
 | `NONA_CLAUDE_BIN`       | `claude`       | CLI used in subscription mode |
 | `NONA_WORKDIR`          | `.nona`        | `repos/<owner>__<name>/` (clone + worktrees) and `logs/` |
@@ -135,4 +143,4 @@ Agents run with permissions bypassed — they can execute any shell command on t
 
 ## Not yet
 
-Parallel subtasks (steps run sequentially on one branch), persistent state across restarts (a `nona-agent:wip` issue left by a crash needs the label removed by hand), budget caps, follow-up on PR review comments, sandboxing.
+Parallel subtasks (steps run sequentially on one branch), budget caps, follow-up on PR review comments, sandboxing.

@@ -1,4 +1,4 @@
-import { constants as osConstants, setPriority } from "node:os";
+import { constants as osConstants, hostname, setPriority } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { AuthMode } from "./agent.js";
 import { config } from "./config.js";
@@ -46,28 +46,30 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
   ilog.info(`start (${startedIn}): ${issue.title}`);
   await gh.claim(issue);
   const ws = await createWorkspace(issue.number, base);
+  if (ws.resumed) ilog.info(`found pushed work on ${ws.branch} from an earlier run`);
   try {
     const out = await runPipeline(issue, ws, startedIn, shutdown.signal, ilog);
     setPhase(issue.number, "publish");
     if ((await commitsAhead(ws)) === 0) throw new Error("Agents made no changes.");
     ilog.info(`diff:\n${await diffStat(ws)}`);
     await push(ws);
-    const prUrl = await gh.openPR(issue, ws.branch, base, out.body, out.draft);
+    // An interrupted run may already have opened the PR.
+    const prUrl = (await gh.findOpenPR(ws.branch)) ?? (await gh.openPR(issue, ws.branch, base, out.body, out.draft));
     await gh.markDone(issue, prUrl);
     doneCount++;
     ilog.info(`✔ ${out.draft ? "draft " : ""}PR ${prUrl}`);
   } catch (e: any) {
     if (shutdown.signal.aborted) {
       ilog.warn("stopped by shutdown → back to queue");
-      await gh.release(issue, "🤖 nona was stopped before finishing; the issue is back in the queue.").catch(() => {});
+      await gh.release(issue, "The harness was stopped before finishing; back in the queue. Pushed work will be continued.").catch(() => {});
     } else if (e instanceof StopError && e.stop === "billing" && startedIn === "api" && config.auth === "auto") {
       ilog.warn("API credits ran out → back to queue, will retry on subscription");
       onBilling();
-      await gh.release(issue).catch(() => {});
+      await gh.release(issue, "API credits ran out; will be retried on the subscription.").catch(() => {});
     } else if (e instanceof StopError && e.stop === "rate_limit") {
       ilog.warn("usage limit → back to queue");
       onRateLimit(e.resetsAt);
-      await gh.release(issue).catch(() => {});
+      await gh.release(issue, "Usage limit reached; will be retried after it resets.").catch(() => {});
     } else {
       failedCount++;
       ilog.error(`✘ failed: ${e.message}`);
@@ -87,6 +89,7 @@ async function tick(base: string): Promise<void> {
     lastPoll = `paused until ${new Date(pausedUntil).toLocaleTimeString()}`;
     return;
   }
+  await recoverStale().catch((e) => log("warn", "poll", `stale check failed: ${e.message}`));
   const free = config.maxParallel - running.size;
   if (free <= 0) {
     lastPoll = "all slots busy";
@@ -134,11 +137,47 @@ function lowerPriority(): void {
   }
 }
 
-/** Only one harness runs per repo, so anything still marked wip at startup was interrupted. */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e: any) {
+    return e.code === "EPERM";
+  }
+}
+
+/**
+ * Issues marked wip that nobody is working on any more go back to the queue. A run counts as dead
+ * when its status comment is older than NONA_STALE_AFTER, or it ran on this machine and its process
+ * is gone. Work it already pushed is resumed (or redone) by the next run.
+ */
 async function recoverStale(): Promise<void> {
   for (const issue of await gh.listWip()) {
-    log("warn", "nona", `#${issue.number} was left in progress by a previous run → back to queue`, issue.number);
-    await gh.release(issue, "🤖 nona restarted; the previous attempt was interrupted. Back in the queue.").catch(() => {});
+    if (running.has(issue.number)) continue;
+    const st = await gh.readStatus(issue.number).catch(() => null);
+    const age = st?.ts ? Date.now() - Date.parse(st.ts) : Infinity;
+    const sameHostDead = st?.host === hostname() && st.pid !== undefined && st.pid !== process.pid && !pidAlive(st.pid);
+    // finished / released runs: the wip label is just lagging behind (GitHub lists are eventually consistent)
+    if (st && st.state !== "working") continue;
+    if (st && age < config.staleMin * 60_000 && !sameHostDead) continue; // alive elsewhere
+    const why = !st
+      ? "no status comment"
+      : sameHostDead
+        ? `its process ${st.pid} on this machine is gone`
+        : `last status update ${fmtDuration(age)} ago on ${st.host}`;
+    log("warn", "nona", `#${issue.number} is wip but abandoned (${why}) → back to queue; pushed work will be resumed`, issue.number);
+    await gh.release(issue, `The previous run was abandoned (${why}). Back in the queue; work it already pushed to \`nona/issue-${issue.number}\` will be continued or redone.`).catch(() => {});
+  }
+}
+
+/** Refresh the status comment of every issue this harness is working on. */
+async function githubHeartbeat(): Promise<void> {
+  for (const a of activity.values()) {
+    await gh.updateStatus(a.issue, {
+      state: "working",
+      phase: `${a.phase} [${a.model}], last activity ${fmtDuration(Date.now() - a.lastEventAt)} ago`,
+      startedAt: new Date(a.startedAt).toISOString().replace("T", " ").slice(0, 16) + " UTC",
+    }).catch((e) => log("warn", `#${a.issue}`, `status update failed: ${e.message}`, a.issue));
   }
 }
 
@@ -146,10 +185,10 @@ async function main(): Promise<void> {
   lowerPriority();
   log("info", "nona", `repo=${config.repo} label=${config.label} parallel=${config.maxParallel} auth=${config.auth} mode=${mode} review=${config.review}`);
   log("info", "nona", `resources: priority=${config.priority} tests=${config.testPolicy} test-concurrency=${config.testConcurrency}`);
+  log("info", "nona", `github status: every ${config.ghHeartbeatMin} min, wip issues older than ${config.staleMin} min are taken over`);
   log("info", "nona", `models: ${Object.entries(MODEL).map(([t, m]) => `${t}=${m}`).join(" ")}`);
   log("info", "nona", `logs: ${logDir} (nona.log + issue-N.log) — follow with: npm run logs [issue]`);
   await gh.ensureLabels();
-  await recoverStale();
   await ensureClone();
   const base = config.baseBranch || (await gh.defaultBranch());
   log("info", "nona", `base branch: ${base}`);
@@ -161,6 +200,7 @@ async function main(): Promise<void> {
     });
   }
   const hb = setInterval(heartbeat, config.heartbeatSec * 1000);
+  const ghHb = setInterval(() => void githubHeartbeat(), config.ghHeartbeatMin * 60_000);
 
   while (!shutdown.signal.aborted) {
     try {
@@ -175,6 +215,7 @@ async function main(): Promise<void> {
 
   await Promise.allSettled(running.values());
   clearInterval(hb);
+  clearInterval(ghHb);
   log("info", "nona", `bye — done=${doneCount} failed=${failedCount} spent=$${totalCost.toFixed(2)}`);
 }
 

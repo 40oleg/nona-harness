@@ -1,6 +1,6 @@
 import { runAgent, type AgentResult, type AuthMode } from "./agent.js";
 import { config } from "./config.js";
-import { commitAll, discardChanges, type Workspace } from "./git.js";
+import { commitAll, discardChanges, priorWork, pushProgress, resetToBase, type Workspace } from "./git.js";
 import * as gh from "./github.js";
 import { setPhase, type IssueLog } from "./log.js";
 import {
@@ -29,6 +29,8 @@ export interface Plan {
   rationale: string;
   subtasks: Subtask[];
   plannedBy: Tier | "fallback";
+  /** Only when an interrupted attempt left commits on the branch. */
+  priorWork?: "continue" | "redo";
 }
 
 export interface Outcome {
@@ -42,6 +44,8 @@ interface Ctx {
   mode: AuthMode;
   signal: AbortSignal;
   log: IssueLog;
+  /** Commits an interrupted earlier run left on the branch (git log + diffstat), if any. */
+  prior?: string;
 }
 
 // ---- running a step with model fallback -----------------------------------------------------
@@ -112,7 +116,16 @@ function plannerPrompt(ctx: Ctx, deep: boolean): string {
   return `You are the planner of an automated coding harness for the repository ${config.repo} (checked out in the current directory). Do NOT modify any files.
 ${deep ? "\nA quick triage judged this issue complex. Plan it carefully: read the relevant code before deciding.\n" : ""}
 ${issueBlock(ctx.issue)}
+${ctx.prior ? `
+IMPORTANT: an earlier attempt at this issue was interrupted. The branch already contains its commits:
 
+${ctx.prior}
+
+Inspect them (\`git log -p origin/${ctx.ws.base}..HEAD\`) and decide:
+- "continue": they are a sound partial (or complete) solution → plan ONLY the remaining work (an empty subtasks list is fine if nothing is left).
+- "redo": they are wrong or not worth keeping → the harness resets the branch and you plan from scratch.
+Put the decision into "prior_work".
+` : ""}
 1. Explore the repository just enough to understand what the issue needs (structure, relevant files, tests).
 2. Split the work into 1–${config.maxSubtasks} sequential subtasks. Prefer ONE subtask unless the work naturally separates into reviewable steps. Each subtask is done by a separate agent, in order, on the same branch, seeing the previous commits — so each must be self-contained.
 3. Rate each subtask's difficulty. It selects the model that implements it, so be accurate: overrating wastes money, underrating produces bad code.
@@ -122,11 +135,13 @@ ${issueBlock(ctx.issue)}
 4. Rate the issue overall: "simple", "moderate" or "complex" (complex = needs careful design and a senior review).
 
 Reply with ONLY a JSON object in a \`\`\`json block:
-{"complexity": "simple|moderate|complex", "rationale": "1-2 sentences", "subtasks": [{"title": "short", "instructions": "precise, self-contained: what to change, which files, how to verify", "difficulty": "trivial|standard|hard"}]}`;
+{"complexity": "simple|moderate|complex", "rationale": "1-2 sentences",${ctx.prior ? ' "prior_work": "continue|redo",' : ""} "subtasks": [{"title": "short", "instructions": "precise, self-contained: what to change, which files, how to verify", "difficulty": "trivial|standard|hard"}]}`;
 }
 
-function normalizePlan(raw: any, by: Tier): Plan | null {
-  if (!raw || !Array.isArray(raw.subtasks) || raw.subtasks.length === 0) return null;
+function normalizePlan(raw: any, by: Tier, resumed = false): Plan | null {
+  if (!raw || !Array.isArray(raw.subtasks)) return null;
+  const priorWork = resumed ? (raw.prior_work === "redo" ? "redo" : "continue") : undefined;
+  if (raw.subtasks.length === 0 && priorWork !== "continue") return null;
   const diffs: Difficulty[] = ["trivial", "standard", "hard"];
   const subtasks: Subtask[] = raw.subtasks.slice(0, config.maxSubtasks).map((s: any, i: number) => ({
     title: String(s?.title ?? `Step ${i + 1}`).slice(0, 200),
@@ -135,20 +150,20 @@ function normalizePlan(raw: any, by: Tier): Plan | null {
   }));
   let complexity: Plan["complexity"] = ["simple", "moderate", "complex"].includes(raw.complexity) ? raw.complexity : "moderate";
   if (subtasks.some((s) => s.difficulty === "hard")) complexity = "complex";
-  return { complexity, rationale: String(raw.rationale ?? ""), subtasks, plannedBy: by };
+  return { complexity, rationale: String(raw.rationale ?? ""), subtasks, plannedBy: by, priorWork };
 }
 
 async function plan(ctx: Ctx): Promise<Plan> {
   const triage = await step(ctx, "triage", [TRIAGE], plannerPrompt(ctx, false), { readOnly: true, maxTurns: 30 });
   await discardChanges(ctx.ws);
-  let p = normalizePlan(extractJson(triage.r.text), triage.tier);
+  let p = normalizePlan(extractJson(triage.r.text), triage.tier, !!ctx.prior);
   if (!p) ctx.log.warn("triage · could not parse a plan from the answer");
 
   if (!p || p.complexity === "complex") {
     ctx.log.info(`${p ? "triage says complex" : "no usable triage"} → deep planning with ${DEEP_PLANNER}`);
     const deep = await step(ctx, "plan", [DEEP_PLANNER], plannerPrompt(ctx, true), { readOnly: true, maxTurns: 40 });
     await discardChanges(ctx.ws);
-    const p2 = normalizePlan(extractJson(deep.r.text), deep.tier);
+    const p2 = normalizePlan(extractJson(deep.r.text), deep.tier, !!ctx.prior);
     if (!p2) ctx.log.warn("plan · could not parse a plan from the answer");
     p = p2 ?? p;
   }
@@ -208,6 +223,7 @@ async function implement(ctx: Ctx, p: Plan): Promise<void> {
     s.doneBy = tier;
     s.summary = r.text;
     await commitAll(ctx.ws, `nona: #${ctx.issue.number} ${s.title}`);
+    await pushProgress(ctx.ws).catch((e) => ctx.log.warn(`could not push progress: ${e.message}`));
     if (!r.ok) throw new Error(`Step ${i + 1} "${s.title}" failed: ${r.text}`);
   }
 }
@@ -269,6 +285,7 @@ Fix every blocking finding (and minor ones when cheap). Run the relevant tests. 
 ${resourceRules()}`;
   const { r } = await step(ctx, `fix ${round}`, [FIXER], prompt);
   await commitAll(ctx.ws, `nona: #${ctx.issue.number} address review (round ${round})`);
+  await pushProgress(ctx.ws).catch((e) => ctx.log.warn(`could not push progress: ${e.message}`));
   if (!r.ok) throw new Error(`Fixing review findings failed: ${r.text}`);
 }
 
@@ -286,10 +303,24 @@ function reviewBlock(rv: Review, rounds: number): string {
 
 export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode, signal: AbortSignal, log: IssueLog): Promise<Outcome> {
   const ctx: Ctx = { issue, ws, mode, signal, log };
+  if (ws.resumed) {
+    ctx.prior = await priorWork(ws);
+    log.info(`resume · branch already has work from an interrupted run:\n${ctx.prior}`);
+  }
 
   const p = await plan(ctx);
-  log.info(`plan · ${p.complexity}, ${p.subtasks.length} step(s): ${p.subtasks.map((s) => `${s.difficulty}→${IMPLEMENTER[s.difficulty]}`).join(", ")}`);
-  await gh.comment(issue, `🤖 nona plan\n\n${planTable(p)}`).catch(() => {});
+  let resumeNote = "";
+  if (p.priorWork === "redo") {
+    log.warn("resume · planner rejected the earlier work → resetting the branch and starting over");
+    await resetToBase(ws);
+    await pushProgress(ws).catch(() => {});
+    resumeNote = "_An interrupted earlier attempt was discarded; starting over._";
+  } else if (p.priorWork === "continue") {
+    log.info("resume · continuing on top of the earlier commits");
+    resumeNote = "_Continuing an interrupted earlier attempt; its commits are kept._";
+  }
+  log.info(`plan · ${p.complexity}, ${p.subtasks.length} step(s): ${p.subtasks.map((s) => `${s.difficulty}→${IMPLEMENTER[s.difficulty]}`).join(", ") || "nothing left to do"}`);
+  await gh.comment(issue, `🤖 nona plan\n\n${resumeNote ? resumeNote + "\n\n" : ""}${planTable(p)}`).catch(() => {});
 
   await implement(ctx, p);
 
@@ -310,7 +341,7 @@ export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode
     .map((s, i) => `### ${i + 1}. ${s.title} — ${s.doneBy}\n\n${(s.summary ?? "").trim()}`)
     .join("\n\n");
   const body = [
-    "## Plan", planTable(p),
+    "## Plan", ...(resumeNote ? [resumeNote] : []), planTable(p),
     "## Changes", summaries,
     ...(rv ? ["## Review", reviewBlock(rv, rounds)] : []),
   ].join("\n\n");

@@ -37,6 +37,8 @@ export interface Workspace {
   dir: string;
   branch: string;
   base: string;
+  /** The branch already existed on origin with commits (an earlier, interrupted attempt). */
+  resumed: boolean;
 }
 
 export function createWorkspace(issueNumber: number, base: string): Promise<Workspace> {
@@ -48,8 +50,12 @@ export function createWorkspace(issueNumber: number, base: string): Promise<Work
       await git(repoDir, "worktree", "remove", "--force", dir).catch(() => rm(dir, { recursive: true, force: true }));
     }
     await git(repoDir, "worktree", "prune");
-    await git(repoDir, "worktree", "add", "-B", branch, dir, `origin/${base}`);
-    return { dir, branch, base };
+    // Continue from work an interrupted run already pushed, if any.
+    const remote = `origin/${branch}`;
+    const hasRemote = await git(repoDir, "rev-parse", "--verify", "--quiet", remote).then(() => true, () => false);
+    const ahead = hasRemote ? Number(await git(repoDir, "rev-list", "--count", `origin/${base}..${remote}`)) : 0;
+    await git(repoDir, "worktree", "add", "-B", branch, dir, ahead > 0 ? remote : `origin/${base}`);
+    return { dir, branch, base, resumed: ahead > 0 };
   });
 }
 
@@ -85,6 +91,24 @@ export async function diffStat(ws: Workspace): Promise<string> {
   return git(ws.dir, "diff", "--stat", `origin/${ws.base}...HEAD`);
 }
 
+/** One line per commit + diffstat of what the branch already has on top of base. */
+export async function priorWork(ws: Workspace): Promise<string> {
+  const logs = await git(ws.dir, "log", "--format=%h %ad %s", "--date=format:%Y-%m-%d %H:%M", `origin/${ws.base}..HEAD`);
+  return `${logs}\n\n${await diffStat(ws)}`;
+}
+
+/** Throw away the branch's commits and start again from base. */
+export async function resetToBase(ws: Workspace): Promise<void> {
+  await git(ws.dir, "reset", "--hard", `origin/${ws.base}`);
+  await git(ws.dir, "clean", "-fd");
+}
+
+/** Push progress so a crashed run can be resumed elsewhere. No-op when there is nothing to push. */
+export async function pushProgress(ws: Workspace): Promise<void> {
+  if ((await commitsAhead(ws)) > 0) await push(ws);
+  else await git(ws.dir, "push", "--force", "origin", `:${ws.branch}`).catch(() => {}); // reset to base → drop stale remote branch
+}
+
 export async function push(ws: Workspace): Promise<void> {
-  await git(ws.dir, "push", "--force-with-lease", "-u", "origin", ws.branch);
+  await git(ws.dir, "push", "--force", "-u", "origin", ws.branch);
 }
