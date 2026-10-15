@@ -112,3 +112,35 @@ export async function pushProgress(ws: Workspace): Promise<void> {
 export async function push(ws: Workspace): Promise<void> {
   await git(ws.dir, "push", "--force", "-u", "origin", ws.branch);
 }
+
+/** Merge origin/base into the branch. Returns false (leaving the conflicts in place) on conflict. */
+export async function mergeBaseInto(ws: Workspace): Promise<boolean> {
+  await git(ws.dir, "fetch", "origin", ws.base);
+  try {
+    await git(ws.dir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
+      "merge", "--no-edit", `origin/${ws.base}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function hasConflicts(ws: Workspace): Promise<boolean> {
+  const out = await git(ws.dir, "diff", "--name-only", "--diff-filter=U");
+  return out.trim().length > 0;
+}
+
+export async function remoteTagExists(tag: string): Promise<boolean> {
+  const out = await git(repoDir, "ls-remote", "--tags", "origin", `refs/tags/${tag}`);
+  return out.trim().length > 0;
+}
+
+/** Create an annotated tag on `sha` and push it (this is what triggers tag-based release workflows). */
+export function tagAndPush(tag: string, sha: string, message: string): Promise<void> {
+  return serialized(async () => {
+    await git(repoDir, "fetch", "origin");
+    await git(repoDir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
+      "tag", "-a", tag, sha, "-m", message);
+    await git(repoDir, "push", "origin", `refs/tags/${tag}`);
+  });
+}

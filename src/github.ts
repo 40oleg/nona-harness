@@ -7,7 +7,11 @@ export interface Issue {
   title: string;
   body: string;
   url: string;
+  labels?: { name: string }[];
+  milestone?: { number: number; title: string } | null;
 }
+
+const ISSUE_FIELDS = "number,title,body,url,labels,milestone";
 
 const gh = (...args: string[]) => sh("gh", args);
 
@@ -18,12 +22,13 @@ export async function listFreeIssues(): Promise<Issue[]> {
     `-label:"${labels.wip}"`,
     `-label:"${labels.done}"`,
     `-label:"${labels.failed}"`,
+    ...(config.claimLabel ? [`-label:"${config.claimLabel}"`] : []),
     "no:assignee",
   ].join(" ");
   const out = await gh(
     "issue", "list", "-R", config.repo,
     "--state", "open", "--search", search,
-    "--json", "number,title,body,url", "--limit", "50",
+    "--json", ISSUE_FIELDS, "--limit", "50",
   );
   const issues = JSON.parse(out || "[]") as Issue[];
   return issues.sort((a, b) => a.number - b.number);
@@ -45,14 +50,19 @@ export async function ensureLabels(): Promise<void> {
     [labels.wip, "fbca04"],
     [labels.done, "1d76db"],
     [labels.failed, "d93f0b"],
+    [labels.release, "5319e7"],
   ];
   for (const [name, color] of defs) {
     await gh("label", "create", name, "-R", config.repo, "--color", color, "--force");
   }
 }
 
+/** Labels marking an issue as taken (ours + the repo's own claim label, if configured). */
+const takenLabels = () => [labels.wip, ...(config.claimLabel ? [config.claimLabel] : [])];
+const unclaim = () => takenLabels().flatMap((l) => ["--remove-label", l]);
+
 export async function claim(issue: Issue): Promise<void> {
-  await gh("issue", "edit", String(issue.number), "-R", config.repo, "--add-label", labels.wip);
+  await gh("issue", "edit", String(issue.number), "-R", config.repo, ...takenLabels().flatMap((l) => ["--add-label", l]));
   await updateStatus(issue.number, { state: "working", phase: "starting" });
 }
 
@@ -127,21 +137,30 @@ export async function findOpenPR(branch: string): Promise<string | null> {
 
 export async function markDone(issue: Issue, prUrl: string): Promise<void> {
   await gh("issue", "edit", String(issue.number), "-R", config.repo,
-    "--remove-label", labels.wip, "--add-label", labels.done);
+    ...unclaim(), "--add-label", labels.done);
   await updateStatus(issue.number, { state: "done", phase: "finished", note: `PR: ${prUrl}` }).catch(() => {});
   await comment(issue, `🤖 nona opened ${prUrl}`);
 }
 
 export async function markFailed(issue: Issue, reason: string): Promise<void> {
   await gh("issue", "edit", String(issue.number), "-R", config.repo,
-    "--remove-label", labels.wip, "--add-label", labels.failed);
+    ...unclaim(), "--add-label", labels.failed);
   await updateStatus(issue.number, { state: "failed", phase: "finished" }).catch(() => {});
   await comment(issue, `🤖 nona could not solve this.\n\n\`\`\`\n${reason.slice(0, 3000)}\n\`\`\``);
 }
 
+/** Close an issue that needed no code change (verified), with the agents' report. */
+export async function closeVerified(issue: Issue, report: string): Promise<void> {
+  await gh("issue", "edit", String(issue.number), "-R", config.repo,
+    ...unclaim(), "--add-label", labels.done);
+  await updateStatus(issue.number, { state: "done", phase: "verified — no changes needed" }).catch(() => {});
+  await gh("issue", "close", String(issue.number), "-R", config.repo, "--reason", "completed",
+    "--comment", `🤖 nona verified this; no changes were needed.\n\n${report}`.slice(0, 60000));
+}
+
 /** Put the issue back in the queue (harness stopped, credits or limits ran out, takeover). */
 export async function release(issue: Issue, note?: string): Promise<void> {
-  await gh("issue", "edit", String(issue.number), "-R", config.repo, "--remove-label", labels.wip);
+  await gh("issue", "edit", String(issue.number), "-R", config.repo, ...unclaim());
   await updateStatus(issue.number, { state: "released", phase: "back in queue", note }).catch(() => {});
 }
 
@@ -161,4 +180,151 @@ export async function openPR(issue: Issue, branch: string, base: string, body: s
     "--body", `Closes #${issue.number}\n\n${body}`.slice(0, 60000),
     ...(draft ? ["--draft"] : []),
   );
+}
+
+// ---- versions (milestones), PRs, releases ----------------------------------------------------
+
+export async function getIssue(n: number): Promise<Issue & { state: string }> {
+  return JSON.parse(await gh("issue", "view", String(n), "-R", config.repo, "--json", ISSUE_FIELDS + ",state"));
+}
+
+export interface Milestone {
+  number: number;
+  title: string;
+  state: string;
+  open_issues: number;
+  closed_issues: number;
+}
+
+export async function listMilestones(state: "open" | "all" = "open"): Promise<Milestone[]> {
+  return JSON.parse(await gh("api", `repos/${config.repo}/milestones?state=${state}&per_page=100`));
+}
+
+export async function createMilestone(title: string): Promise<Milestone> {
+  return JSON.parse(await gh("api", "-X", "POST", `repos/${config.repo}/milestones`, "-f", `title=${title}`));
+}
+
+export async function closeMilestone(number: number): Promise<void> {
+  await gh("api", "-X", "PATCH", `repos/${config.repo}/milestones/${number}`, "-f", "state=closed");
+}
+
+export async function setMilestone(issueNumber: number, title: string): Promise<void> {
+  await gh("issue", "edit", String(issueNumber), "-R", config.repo, "--milestone", title);
+}
+
+export async function addLabel(issueNumber: number, label: string): Promise<void> {
+  await gh("issue", "edit", String(issueNumber), "-R", config.repo, "--add-label", label);
+}
+
+export interface MilestoneIssue {
+  number: number;
+  title: string;
+  state: "OPEN" | "CLOSED";
+  labels: { name: string }[];
+}
+
+export async function issuesInMilestone(title: string): Promise<MilestoneIssue[]> {
+  return JSON.parse(await gh("issue", "list", "-R", config.repo, "--milestone", title, "--state", "all",
+    "--json", "number,title,state,labels", "--limit", "500"));
+}
+
+export async function createIssue(title: string, body: string, issueLabels: string[], milestone?: string): Promise<number> {
+  const url = await gh("issue", "create", "-R", config.repo, "--title", title, "--body", body,
+    ...issueLabels.flatMap((l) => ["--label", l]), ...(milestone ? ["--milestone", milestone] : []));
+  return Number(url.split("/").pop());
+}
+
+/** All tag names of the repo. */
+export async function listTags(): Promise<string[]> {
+  const out = await gh("api", "--paginate", `repos/${config.repo}/tags?per_page=100`, "--jq", ".[].name");
+  return out.split("\n").filter(Boolean);
+}
+
+export interface PrInfo {
+  number: number;
+  url: string;
+  headRefName: string;
+  headRefOid: string;
+  isDraft: boolean;
+  mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+  mergeStateStatus: string;
+  createdAt: string;
+  statusCheckRollup: any[];
+}
+
+/** Open PRs the harness opened (branch nona/issue-N). */
+export async function listHarnessPRs(): Promise<PrInfo[]> {
+  const prs: PrInfo[] = JSON.parse(await gh("pr", "list", "-R", config.repo, "--state", "open", "--limit", "100",
+    "--json", "number,url,headRefName,headRefOid,isDraft,mergeable,mergeStateStatus,createdAt,statusCheckRollup"));
+  return prs.filter((p) => /^nona\/issue-\d+$/.test(p.headRefName));
+}
+
+let allowedMethods: string[] | null = null;
+async function pickMergeMethod(): Promise<string> {
+  if (!allowedMethods) {
+    const r = JSON.parse(await gh("api", `repos/${config.repo}`, "--jq", "{squash: .allow_squash_merge, merge: .allow_merge_commit, rebase: .allow_rebase_merge}"));
+    allowedMethods = Object.keys(r).filter((k) => r[k]);
+  }
+  return allowedMethods.includes(config.mergeMethod) ? config.mergeMethod : (allowedMethods[0] ?? "merge");
+}
+
+export async function mergePR(pr: PrInfo): Promise<void> {
+  const method = await pickMergeMethod();
+  await gh("pr", "merge", String(pr.number), "-R", config.repo, `--${method}`, "--delete-branch", "--match-head-commit", pr.headRefOid);
+}
+
+export async function updateBranch(prNumber: number): Promise<void> {
+  await gh("pr", "update-branch", String(prNumber), "-R", config.repo);
+}
+
+/** Tail of the logs of failed Actions runs behind the PR's failing checks. */
+export async function failedChecksLog(pr: PrInfo, maxChars = 15000): Promise<string> {
+  const runIds = new Set<string>();
+  for (const c of pr.statusCheckRollup ?? []) {
+    const url: string = c.detailsUrl ?? c.targetUrl ?? "";
+    const m = url.match(/actions\/runs\/(\d+)/);
+    if (m && isFailed(c)) runIds.add(m[1]);
+  }
+  let out = "";
+  for (const id of runIds) {
+    const log = await gh("run", "view", id, "-R", config.repo, "--log-failed").catch((e) => String(e.message));
+    out += `\n===== run ${id} =====\n` + log.split("\n").slice(-200).join("\n");
+  }
+  return out.length > maxChars ? out.slice(-maxChars) : out;
+}
+
+export function isFailed(c: any): boolean {
+  const v = String(c.conclusion ?? c.state ?? "").toUpperCase();
+  return ["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"].includes(v);
+}
+
+export function isPending(c: any): boolean {
+  if (c.__typename === "StatusContext") return ["PENDING", "EXPECTED"].includes(String(c.state).toUpperCase());
+  return String(c.status ?? "").toUpperCase() !== "COMPLETED";
+}
+
+export async function commentPR(prNumber: number, body: string): Promise<void> {
+  await gh("pr", "comment", String(prNumber), "-R", config.repo, "--body", body);
+}
+
+export async function countPRComments(prNumber: number, needle: string): Promise<number> {
+  const out = await gh("api", "--paginate", `repos/${config.repo}/issues/${prNumber}/comments?per_page=100`,
+    "--jq", `[.[] | select(.body | contains("${needle}"))] | length`);
+  return out.split("\n").filter(Boolean).reduce((a, b) => a + Number(b), 0);
+}
+
+/** Merge commit of the merged PR that closed this issue, if any. */
+export async function closingMergeCommit(issueNumber: number): Promise<string | null> {
+  const prs = JSON.parse(await gh("issue", "view", String(issueNumber), "-R", config.repo, "--json", "closedByPullRequestsReferences",
+    "--jq", ".closedByPullRequestsReferences"));
+  for (const p of prs ?? []) {
+    const info = JSON.parse(await gh("pr", "view", String(p.number), "-R", config.repo, "--json", "state,mergeCommit"));
+    if (info.state === "MERGED" && info.mergeCommit?.oid) return info.mergeCommit.oid;
+  }
+  return null;
+}
+
+export async function setLabels(issueNumber: number, add: string[], remove: string[]): Promise<void> {
+  await gh("issue", "edit", String(issueNumber), "-R", config.repo,
+    ...add.flatMap((l) => ["--add-label", l]), ...remove.flatMap((l) => ["--remove-label", l]));
 }

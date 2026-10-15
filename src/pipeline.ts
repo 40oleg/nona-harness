@@ -36,7 +36,11 @@ export interface Plan {
 export interface Outcome {
   body: string;
   draft: boolean;
+  /** Every step reported that nothing had to change (e.g. a verification task that passed). */
+  noChangesNeeded: boolean;
 }
+
+const NO_CHANGES = "NONA_RESULT: no-changes-needed";
 
 interface Ctx {
   issue: gh.Issue;
@@ -211,6 +215,7 @@ Rules:
 - Run the relevant tests / linters if the project has them, and make them pass.
 - Commit your work with a clear message. Do NOT push and do NOT open a PR.
 - Finish with a short summary of what you changed (mention which tests you ran).
+- If your step turns out to need no change to the repository at all (e.g. a check that already passes), commit nothing, explain the evidence in your summary, and end it with the line \`${NO_CHANGES}\`.
 ${resourceRules()}`;
 }
 
@@ -345,5 +350,6 @@ export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode
     "## Changes", summaries,
     ...(rv ? ["## Review", reviewBlock(rv, rounds)] : []),
   ].join("\n\n");
-  return { body, draft: !!rv && !rv.approved };
+  const noChangesNeeded = p.subtasks.length > 0 && p.subtasks.every((s) => (s.summary ?? "").includes(NO_CHANGES));
+  return { body: body.replaceAll(NO_CHANGES, "").trim(), draft: !!rv && !rv.approved, noChangesNeeded };
 }

@@ -7,6 +7,7 @@ import * as gh from "./github.js";
 import { activity, fmtDuration, forIssue, log, logDir, setPhase } from "./log.js";
 import { MODEL } from "./models.js";
 import { runPipeline, StopError } from "./pipeline.js";
+import { ensureMilestone, maintainPRs, manageReleases, releaseGate, type JobCtx } from "./release.js";
 
 const once = process.argv.includes("--once");
 const running = new Map<number, Promise<void>>();
@@ -45,12 +46,19 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
   setPhase(issue.number, "setup");
   ilog.info(`start (${startedIn}): ${issue.title}`);
   await gh.claim(issue);
+  await ensureMilestone(issue, ilog).catch((e) => ilog.warn(`could not assign a version: ${e.message}`));
   const ws = await createWorkspace(issue.number, base);
   if (ws.resumed) ilog.info(`found pushed work on ${ws.branch} from an earlier run`);
   try {
     const out = await runPipeline(issue, ws, startedIn, shutdown.signal, ilog);
     setPhase(issue.number, "publish");
-    if ((await commitsAhead(ws)) === 0) throw new Error("Agents made no changes.");
+    if ((await commitsAhead(ws)) === 0) {
+      if (!out.noChangesNeeded) throw new Error("Agents made no changes.");
+      await gh.closeVerified(issue, out.body);
+      doneCount++;
+      ilog.info("✔ verified, no changes needed → issue closed");
+      return;
+    }
     ilog.info(`diff:\n${await diffStat(ws)}`);
     await push(ws);
     // An interrupted run may already have opened the PR.
@@ -84,18 +92,54 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
   }
 }
 
+const jobCtx = (base: string): JobCtx => ({ base, mode: () => mode, signal: shutdown.signal });
+
+/** Run a PR maintenance job (conflicts / CI fix) in a worker slot. */
+function startJob(job: { issue: number; kind: string; run: () => Promise<void> }): void {
+  const ilog = forIssue(job.issue);
+  const started = Date.now();
+  const p = job.run()
+    .catch(async (e: any) => {
+      if (e instanceof StopError && e.stop === "billing" && mode === "api" && config.auth === "auto") onBilling();
+      else if (e instanceof StopError && e.stop === "rate_limit") onRateLimit(e.resetsAt);
+      else if (!shutdown.signal.aborted) ilog.error(`${job.kind} failed: ${e.message}`);
+    })
+    .finally(() => {
+      const a = activity.get(job.issue);
+      totalCost += a?.costUsd ?? 0;
+      ilog.info(`${job.kind} finished in ${fmtDuration(Date.now() - started)}, cost $${(a?.costUsd ?? 0).toFixed(2)}`);
+      activity.delete(job.issue);
+      running.delete(job.issue);
+    });
+  running.set(job.issue, p);
+}
+
 async function tick(base: string): Promise<void> {
   if (Date.now() < pausedUntil) {
     lastPoll = `paused until ${new Date(pausedUntil).toLocaleTimeString()}`;
     return;
   }
   await recoverStale().catch((e) => log("warn", "poll", `stale check failed: ${e.message}`));
+  if (config.autoMerge) {
+    const jobs = await maintainPRs((n) => running.has(n), jobCtx(base)).catch((e) => {
+      log("warn", "merge", `PR check failed: ${e.message}`);
+      return [];
+    });
+    for (const job of jobs.slice(0, Math.max(0, config.maxParallel - running.size))) startJob(job);
+  }
+  if (config.autoRelease) await manageReleases().catch((e) => log("warn", "release", `release check failed: ${e.message}`));
   const free = config.maxParallel - running.size;
   if (free <= 0) {
     lastPoll = "all slots busy";
     return;
   }
-  const issues = (await gh.listFreeIssues()).filter((i) => !running.has(i.number));
+  const issues: gh.Issue[] = [];
+  for (const i of await gh.listFreeIssues()) {
+    if (running.has(i.number)) continue;
+    // a release waits until every other issue of its version is closed
+    if (!(await releaseGate(i, forIssue(i.number)).catch(() => false))) continue;
+    issues.push(i);
+  }
   lastPoll = `${issues.length} free issue(s)`;
   if (issues.length) log("info", "poll", `${issues.length} free issue(s), taking ${Math.min(free, issues.length)}`);
   for (const issue of issues.slice(0, free)) {
@@ -186,6 +230,8 @@ async function main(): Promise<void> {
   log("info", "nona", `repo=${config.repo} label=${config.label} parallel=${config.maxParallel} auth=${config.auth} mode=${mode} review=${config.review}`);
   log("info", "nona", `resources: priority=${config.priority} tests=${config.testPolicy} test-concurrency=${config.testConcurrency}`);
   log("info", "nona", `github status: every ${config.ghHeartbeatMin} min, wip issues older than ${config.staleMin} min are taken over`);
+  log("info", "nona", `commits as ${process.env.GIT_AUTHOR_NAME} <${process.env.GIT_AUTHOR_EMAIL}>${config.claimLabel ? `, claim label "${config.claimLabel}"` : ""}${config.repoEnvFile ? ` (repo settings: ${config.repoEnvFile})` : ""}`);
+  log("info", "nona", `auto-merge=${config.autoMerge} (${config.mergeMethod}, CI fix attempts ${config.ciFixAttempts}) auto-release=${config.autoRelease}`);
   log("info", "nona", `models: ${Object.entries(MODEL).map(([t, m]) => `${t}=${m}`).join(" ")}`);
   log("info", "nona", `logs: ${logDir} (nona.log + issue-N.log) — follow with: npm run logs [issue]`);
   await gh.ensureLabels();

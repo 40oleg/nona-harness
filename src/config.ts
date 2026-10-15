@@ -3,6 +3,9 @@ import { resolve } from "node:path";
 
 // Load .env if present. Variables already set in the environment win.
 if (existsSync(".env")) process.loadEnvFile(".env");
+// Per-target-repo settings committed with the harness: repos/<owner>__<name>.env (lowest priority).
+const repoEnv = process.env.NONA_REPO ? `repos/${process.env.NONA_REPO.replace("/", "__")}.env` : "";
+if (repoEnv && existsSync(repoEnv)) process.loadEnvFile(repoEnv);
 
 function env(name: string, fallback?: string): string {
   const v = process.env[name] ?? fallback;
@@ -60,15 +63,48 @@ export const config = {
   ghHeartbeatMin: Number(env("NONA_GH_HEARTBEAT", "30")),
   /** A wip issue whose status comment is older than this is considered abandoned and taken over. */
   staleMin: Number(env("NONA_STALE_AFTER", "75")),
+  /** Merge the harness's own PRs once CI is green (draft PRs are never merged). */
+  autoMerge: env("NONA_AUTO_MERGE", "true") === "true",
+  /** When every issue of a version (milestone) is closed: release PR → merge → tag → close milestone. */
+  autoRelease: env("NONA_AUTO_RELEASE", "true") === "true",
+  /** squash | merge | rebase — falls back to what the repo allows. */
+  mergeMethod: env("NONA_MERGE_METHOD", "squash") as "squash" | "merge" | "rebase",
+  /** How many times an agent may try to fix failing CI on a PR before giving up. */
+  ciFixAttempts: Number(env("NONA_CI_FIX_ATTEMPTS", "2")),
+  /** A PR with no CI checks at all is merged after this many minutes. */
+  noCiWaitMin: Number(env("NONA_NO_CI_WAIT", "10")),
+  /**
+   * Extra label the target repo uses to claim issues (e.g. "blocked" when its AGENTS.md says so).
+   * Added on claim, removed when done/released; issues carrying it are never taken.
+   */
+  claimLabel: process.env.NONA_CLAIM_LABEL ?? "",
+  /** Commit author/committer for every commit (harness and agents): "Name <email>". */
+  gitAuthor: process.env.NONA_GIT_AUTHOR ?? "",
+  /** Let agents add their Co-Authored-By / session trailers to commits and PRs. */
+  agentAttribution: env("NONA_AGENT_ATTRIBUTION", "false") === "true",
   /** Claude Code CLI used in subscription mode. */
   claudeBin: env("NONA_CLAUDE_BIN", "claude"),
   /** Pause after hitting a subscription limit when the reset time is unknown. */
   rateLimitPauseMin: Number(env("NONA_RATE_LIMIT_PAUSE", "30")),
+  repoEnvFile: repoEnv && existsSync(repoEnv) ? repoEnv : "",
 };
+
+// Commit identity for everything we spawn (git, agents): env vars beat any git config.
+{
+  const m = /^\s*(.+?)\s*<([^>]+)>\s*$/.exec(config.gitAuthor);
+  if (config.gitAuthor && !m) throw new Error(`NONA_GIT_AUTHOR must look like "Name <email>", got "${config.gitAuthor}"`);
+  const [name, email] = m ? [m[1], m[2]] : ["nona", "nona@users.noreply.github.com"];
+  process.env.GIT_AUTHOR_NAME = name;
+  process.env.GIT_AUTHOR_EMAIL = email;
+  process.env.GIT_COMMITTER_NAME = name;
+  process.env.GIT_COMMITTER_EMAIL = email;
+}
 
 /** Labels the harness uses to track state on an issue. */
 export const labels = {
   wip: `${config.label}:wip`,
   done: `${config.label}:done`,
   failed: `${config.label}:failed`,
+  /** Marks the issue that prepares a version's release. */
+  release: `${config.label}:release`,
 };

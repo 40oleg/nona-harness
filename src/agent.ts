@@ -40,6 +40,11 @@ export interface RunOptions {
   signal: AbortSignal;
 }
 
+/** Claude Code settings applied to every agent. */
+function agentSettings(): Record<string, unknown> {
+  return config.agentAttribution ? {} : { attribution: { commit: "", pr: "", sessionUrl: false }, includeCoAuthoredBy: false };
+}
+
 const BILLING_TEXT = /credit balance is too low|insufficient credits|billing_error/i;
 const READ_ONLY_DENY = ["Edit", "Write", "NotebookEdit"];
 
@@ -122,6 +127,7 @@ async function runSdk(o: RunOptions, abortController: AbortController, t: Tracke
       systemPrompt: { type: "preset", preset: "claude_code" },
       // Pick up the target repo's CLAUDE.md / .claude settings.
       settingSources: ["project"],
+      settings: agentSettings() as any,
       ...(o.readOnly ? { disallowedTools: READ_ONLY_DENY } : {}),
       // Unattended: the agent runs in an isolated worktree with no human to approve tools.
       permissionMode: "bypassPermissions",
@@ -137,6 +143,7 @@ function runCli(o: RunOptions, signal: AbortSignal, t: Tracker): Promise<void> {
     "--model", o.model,
     "--max-turns", String(o.maxTurns ?? config.maxTurns),
     "--dangerously-skip-permissions",
+    "--settings", JSON.stringify(agentSettings()),
     ...(o.readOnly ? ["--disallowedTools", READ_ONLY_DENY.join(",")] : []),
   ];
   // Without an API key in the env the CLI falls back to the claude.ai login.

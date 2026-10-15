@@ -1,0 +1,264 @@
+import { runAgent, type AuthMode } from "./agent.js";
+import { config, labels } from "./config.js";
+import {
+  commitAll, createWorkspace, hasConflicts, mergeBaseInto, push, remoteTagExists, removeWorkspace, tagAndPush,
+} from "./git.js";
+import * as gh from "./github.js";
+import { forIssue, log, setPhase, type IssueLog } from "./log.js";
+import { MODEL, type Tier } from "./models.js";
+import { StopError } from "./pipeline.js";
+
+// ---- versions -------------------------------------------------------------------------------
+
+type Ver = [number, number, number];
+
+export function parseVer(s: string): Ver | null {
+  const m = /^\s*v?(\d+)\.(\d+)(?:\.(\d+))?\s*$/.exec(s);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)] : null;
+}
+const cmp = (a: Ver, b: Ver) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+const fmt = (v: Ver) => `v${v.join(".")}`;
+/** Milestone title → git tag, e.g. "0.13" → "v0.13.0". */
+export const tagFor = (title: string) => {
+  const v = parseVer(title);
+  return v ? fmt(v) : title;
+};
+
+export function isReleaseIssue(i: { title: string; labels?: { name: string }[] }): boolean {
+  return (i.labels ?? []).some((l) => l.name === labels.release) || /^\s*release\b/i.test(i.title);
+}
+
+/**
+ * Every issue the harness takes belongs to a version (GitHub milestone). Without one it gets the
+ * nearest open version whose release has not started yet, or a new next-minor version.
+ * A "release X" issue goes to milestone vX.
+ */
+export async function ensureMilestone(issue: gh.Issue, ilog: IssueLog): Promise<string> {
+  if (issue.milestone) return issue.milestone.title;
+  const all = await gh.listMilestones("all");
+  let title: string | undefined;
+
+  if (isReleaseIssue(issue)) {
+    const m = issue.title.match(/(\d+\.\d+(?:\.\d+)?)/);
+    if (m) {
+      const tag = tagFor(m[1]);
+      const existing = all.find((x) => tagFor(x.title) === tag);
+      title = existing?.title ?? (await gh.createMilestone(tag)).title;
+    }
+  }
+
+  if (!title) {
+    const open = all
+      .filter((m) => m.state === "open" && parseVer(m.title))
+      .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!));
+    for (const m of open) {
+      const issues = await gh.issuesInMilestone(m.title);
+      if (!issues.some(isReleaseIssue)) {
+        title = m.title; // release not started yet → still accepting work
+        break;
+      }
+    }
+  }
+
+  if (!title) {
+    const known = [...(await gh.listTags()), ...all.map((m) => m.title)]
+      .map(parseVer)
+      .filter((v): v is Ver => !!v)
+      .sort(cmp);
+    const last = known[known.length - 1] ?? [0, 0, 0];
+    title = fmt([last[0], last[1] + 1, 0]);
+    await gh.createMilestone(title);
+    log("info", "versions", `created version ${title}`);
+  }
+
+  await gh.setMilestone(issue.number, title);
+  if (isReleaseIssue(issue)) await gh.addLabel(issue.number, labels.release).catch(() => {});
+  issue.milestone = { number: 0, title };
+  ilog.info(`version · ${title}`);
+  return title;
+}
+
+/** A release issue may only be worked on once every other issue of its version is closed. */
+export async function releaseGate(issue: gh.Issue, ilog: IssueLog): Promise<boolean> {
+  if (!isReleaseIssue(issue)) return true;
+  const title = await ensureMilestone(issue, ilog);
+  const others = (await gh.issuesInMilestone(title)).filter((i) => !isReleaseIssue(i) && i.state === "OPEN");
+  return others.length === 0;
+}
+
+// ---- auto-merge -----------------------------------------------------------------------------
+
+const CI_MARK = "🤖 nona: CI failed";
+const notified = new Set<string>();
+function once(key: string, fn: () => void): void {
+  if (notified.has(key)) return;
+  notified.add(key);
+  fn();
+}
+
+export interface JobCtx {
+  base: string;
+  mode: () => AuthMode;
+  signal: AbortSignal;
+}
+
+export interface Job {
+  issue: number;
+  kind: "conflicts" | "ci-fix";
+  run: () => Promise<void>;
+}
+
+/**
+ * Walk the harness's open PRs: merge the green ones, bring outdated ones up to date, and return
+ * jobs for the ones that need an agent (merge conflicts, failing CI).
+ */
+export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Promise<Job[]> {
+  const jobs: Job[] = [];
+  for (const pr of await gh.listHarnessPRs()) {
+    const n = Number(pr.headRefName.split("-").pop());
+    const tag = `#${n}`;
+    if (busy(n) || pr.isDraft) continue;
+
+    if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
+      jobs.push({ issue: n, kind: "conflicts", run: () => branchJob(n, "conflicts", pr, ctx) });
+      continue;
+    }
+    if (pr.mergeable === "UNKNOWN") continue; // GitHub is still computing
+
+    const checks = pr.statusCheckRollup ?? [];
+    if (checks.some(gh.isPending)) continue;
+    if (checks.some(gh.isFailed)) {
+      const attempts = await gh.countPRComments(pr.number, CI_MARK);
+      if (attempts < config.ciFixAttempts) {
+        jobs.push({ issue: n, kind: "ci-fix", run: () => branchJob(n, "ci-fix", pr, ctx, attempts + 1) });
+      } else {
+        const issue = await gh.getIssue(n);
+        if (!(issue.labels ?? []).some((l) => l.name === labels.failed)) {
+          log("warn", tag, `CI still failing after ${attempts} fix attempt(s) → giving up, PR ${pr.url} left open`, n);
+          await gh.setLabels(n, [labels.failed], [labels.done]).catch(() => {});
+          await gh.updateStatus(n, { state: "failed", phase: "CI failing", note: `CI still fails after ${attempts} fix attempts. PR left open: ${pr.url}` }).catch(() => {});
+          await gh.commentPR(pr.number, `🤖 nona gave up: CI still fails after ${attempts} fix attempts. Needs a human.`).catch(() => {});
+        }
+      }
+      continue;
+    }
+
+    const ageMin = (Date.now() - Date.parse(pr.createdAt)) / 60_000;
+    if (checks.length === 0 && ageMin < config.noCiWaitMin) continue; // CI may not have started yet
+    if (pr.mergeStateStatus === "BEHIND") {
+      log("info", tag, `PR ${pr.url} is behind ${ctx.base} → updating branch`, n);
+      await gh.updateBranch(pr.number).catch((e) => log("warn", tag, `update-branch failed: ${e.message}`, n));
+      continue;
+    }
+    if (pr.mergeStateStatus === "BLOCKED") {
+      once(`blocked-${pr.number}-${pr.headRefOid}`, () => log("warn", tag, `PR ${pr.url} is blocked by branch protection (required review?) — not merging`, n));
+      continue;
+    }
+    try {
+      await gh.mergePR(pr);
+      log("info", tag, `✔ merged ${pr.url} (CI: ${checks.length ? `${checks.length} check(s) green` : "none"})`, n);
+      await gh.updateStatus(n, { state: "done", phase: "merged", note: `Merged: ${pr.url}` }).catch(() => {});
+    } catch (e: any) {
+      once(`merge-${pr.number}-${pr.headRefOid}`, () => log("warn", tag, `merge failed: ${e.message}`, n));
+    }
+  }
+  return jobs;
+}
+
+/** Fix a harness PR in place: resolve merge conflicts with base, or make failing CI pass. */
+async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCtx, attempt = 1): Promise<void> {
+  const ilog = forIssue(n);
+  setPhase(n, kind);
+  const issue = await gh.getIssue(n);
+  const ws = await createWorkspace(n, ctx.base);
+  const run = async (label: string, tier: Tier, prompt: string) => {
+    setPhase(n, label, tier);
+    const r = await runAgent({ issue: n, log: ilog, label, prompt, cwd: ws.dir, model: MODEL[tier], mode: ctx.mode(), signal: ctx.signal });
+    if (r.stop) throw new StopError(r.stop, r.resetsAt);
+    if (!r.ok) throw new Error(`${label} failed: ${r.text}`);
+    return r;
+  };
+  const rules = `- Keep resource use low: run only tests relevant to the change, at most ${config.testConcurrency} parallel workers; never the whole suite.
+- Commit with a clear message. Do NOT push and do NOT open a PR.`;
+  try {
+    if (kind === "conflicts") {
+      ilog.info(`PR ${pr.url} conflicts with ${ctx.base} → merging ${ctx.base} in`);
+      if (!(await mergeBaseInto(ws))) {
+        await run("conflicts", "sonnet", `This branch (PR for issue #${n} "${issue.title}" in ${config.repo}) was merged with origin/${ctx.base} and has merge conflicts (see \`git status\`).
+Resolve every conflict keeping the intent of BOTH sides (e.g. in a changelog keep all entries, in the right order). Remove all conflict markers, make sure it builds, then commit the merge.
+${rules}`);
+        if (await hasConflicts(ws)) throw new Error("merge conflicts left unresolved");
+      }
+      await commitAll(ws, `nona: #${n} merge ${ctx.base}`);
+    } else {
+      const failing = (pr.statusCheckRollup ?? []).filter(gh.isFailed).map((c: any) => c.name ?? c.context).join(", ");
+      ilog.info(`PR ${pr.url}: CI failed (${failing}) → fix attempt ${attempt}/${config.ciFixAttempts}`);
+      await gh.commentPR(pr.number, `${CI_MARK} (${failing}). Fix attempt ${attempt}/${config.ciFixAttempts}.`);
+      const logs = await gh.failedChecksLog(pr);
+      await run(`ci-fix ${attempt}`, attempt === 1 ? "sonnet" : "opus", `CI fails on this branch (PR for issue #${n} "${issue.title}" in ${config.repo}). Failing checks: ${failing}.
+
+Logs of the failed jobs (tail):
+\`\`\`
+${logs || "(no logs available — inspect the workflow files and reproduce locally)"}
+\`\`\`
+
+Find the cause and fix it on this branch. Reproduce with the narrowest command that covers the failing check.
+${rules}`);
+      await commitAll(ws, `nona: #${n} fix CI`);
+    }
+    await push(ws);
+    ilog.info(`${kind} · pushed, waiting for CI`);
+  } finally {
+    await removeWorkspace(ws);
+  }
+}
+
+// ---- releases -------------------------------------------------------------------------------
+
+function releaseBody(tag: string, prev: string | undefined, milestone: string): string {
+  return `Prepare the release **${tag}**. Every other issue of version \`${milestone}\` is closed.
+
+- Follow how the previous release was made${prev ? ` (\`git show --stat ${prev}\`, and the commit that prepared it)` : ""}, the changelog and AGENTS.md / CONTRIBUTING if present.
+- Bump the version everywhere the project keeps it, move the unreleased changelog entries into a \`${tag}\` section dated today, and update docs that mention the current version.
+- Do NOT create a git tag or a GitHub release: after this PR is merged the harness tags the merge commit \`${tag}\`, which starts the release workflow.`;
+}
+
+/**
+ * For every open version whose issues are all closed: open a release issue; once that is closed by a
+ * merged PR, tag the merge commit (starting the tag-triggered release workflow) and close the version.
+ */
+export async function manageReleases(): Promise<void> {
+  const tags = await gh.listTags();
+  for (const ms of await gh.listMilestones("open")) {
+    if (!parseVer(ms.title)) continue;
+    const tag = tagFor(ms.title);
+    const issues = await gh.issuesInMilestone(ms.title);
+    if (issues.length === 0) continue;
+    const rel = issues.filter(isReleaseIssue);
+    if (issues.some((i) => !isReleaseIssue(i) && i.state === "OPEN")) continue;
+
+    if (rel.length === 0) {
+      const prev = tags.map(parseVer).filter((v): v is Ver => !!v && cmp(v, parseVer(tag)!) < 0).sort(cmp).pop();
+      const n = await gh.createIssue(`Release ${tag}`, releaseBody(tag, prev && fmt(prev), ms.title), [config.label, labels.release], ms.title);
+      log("info", "release", `all issues of ${ms.title} are closed → opened release issue #${n}`, n);
+      continue;
+    }
+    if (rel.some((i) => i.state === "OPEN")) continue; // release PR in progress
+
+    if (await remoteTagExists(tag)) {
+      await gh.closeMilestone(ms.number);
+      log("info", "release", `${tag} is already tagged → closed version ${ms.title}`);
+      continue;
+    }
+    const last = rel[rel.length - 1];
+    const sha = await gh.closingMergeCommit(last.number);
+    if (!sha) {
+      once(`nosha-${ms.number}`, () => log("warn", "release", `release issue #${last.number} is closed but no merged PR closed it — not tagging ${tag}`, last.number));
+      continue;
+    }
+    await tagAndPush(tag, sha, `Release ${tag}`);
+    await gh.closeMilestone(ms.number);
+    await gh.comment({ number: last.number } as gh.Issue, `🤖 nona tagged \`${tag}\` at ${sha.slice(0, 7)}; the release workflow takes it from here. Version \`${ms.title}\` closed.`).catch(() => {});
+    log("info", "release", `🚀 tagged ${tag} at ${sha.slice(0, 7)} and closed version ${ms.title}`, last.number);
+  }
+}
