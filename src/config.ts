@@ -82,6 +82,15 @@ export const config = {
   gitAuthor: process.env.NONA_GIT_AUTHOR ?? "",
   /** Let agents add their Co-Authored-By / session trailers to commits and PRs. */
   agentAttribution: env("NONA_AGENT_ATTRIBUTION", "false") === "true",
+  /**
+   * Who may give work to the harness. An issue is taken only if its author is trusted, or a trusted
+   * user commented the approve command on it. Default: the GitHub account gh is logged in as.
+   */
+  trustedUsers: (process.env.NONA_TRUSTED_USERS ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
+  /** Comment a trusted user posts to approve an issue written by someone else. */
+  approveCommand: env("NONA_APPROVE_COMMAND", "/nona approve"),
+  /** Max issues per version (milestone), not counting its release issue. */
+  versionSize: Number(env("NONA_VERSION_SIZE", "6")),
   /** Claude Code CLI used in subscription mode. */
   claudeBin: env("NONA_CLAUDE_BIN", "claude"),
   /** Pause after hitting a subscription limit when the reset time is unknown. */

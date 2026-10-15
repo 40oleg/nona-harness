@@ -9,9 +9,10 @@ export interface Issue {
   url: string;
   labels?: { name: string }[];
   milestone?: { number: number; title: string } | null;
+  author?: { login: string };
 }
 
-const ISSUE_FIELDS = "number,title,body,url,labels,milestone";
+const ISSUE_FIELDS = "number,title,body,url,labels,milestone,author";
 
 const gh = (...args: string[]) => sh("gh", args);
 
@@ -327,4 +328,37 @@ export async function closingMergeCommit(issueNumber: number): Promise<string | 
 export async function setLabels(issueNumber: number, add: string[], remove: string[]): Promise<void> {
   await gh("issue", "edit", String(issueNumber), "-R", config.repo,
     ...add.flatMap((l) => ["--add-label", l]), ...remove.flatMap((l) => ["--remove-label", l]));
+}
+
+// ---- who may give work to the harness -------------------------------------------------------
+
+let trusted: Set<string> | null = null;
+export async function trustedUsers(): Promise<Set<string>> {
+  if (!trusted) {
+    const me = (await gh("api", "user", "--jq", ".login")).toLowerCase();
+    trusted = new Set([me, ...config.trustedUsers]);
+  }
+  return trusted;
+}
+
+const AWAIT_MARK = "🤖 nona: waiting for approval";
+
+/**
+ * An issue may be worked on if a trusted user wrote it, or a trusted user commented the approve
+ * command on it (only comments by trusted users count). Otherwise ask once for approval.
+ */
+export async function isAuthorized(issue: Issue): Promise<{ ok: boolean; why: string }> {
+  const t = await trustedUsers();
+  const author = issue.author?.login?.toLowerCase() ?? "";
+  if (t.has(author)) return { ok: true, why: `author ${author}` };
+  const out = await gh("api", "--paginate", `repos/${config.repo}/issues/${issue.number}/comments?per_page=100`,
+    "--jq", ".[] | {user: {login: .user.login}, body}");
+  const comments: { user: { login: string }; body: string }[] = out.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const cmd = config.approveCommand.toLowerCase();
+  const approver = comments.find((c) => t.has(c.user.login.toLowerCase()) && c.body.trim().toLowerCase().startsWith(cmd));
+  if (approver) return { ok: true, why: `approved by ${approver.user.login}` };
+  if (!comments.some((c) => c.body.includes(AWAIT_MARK))) {
+    await comment(issue, `${AWAIT_MARK}. @${issue.author?.login ?? "author"} is not on the trusted list, so the harness will not work on this until a maintainer comments \`${config.approveCommand}\`.`).catch(() => {});
+  }
+  return { ok: false, why: `author ${author || "?"} is not trusted and no approval yet` };
 }

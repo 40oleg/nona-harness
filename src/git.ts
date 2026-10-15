@@ -144,3 +144,9 @@ export function tagAndPush(tag: string, sha: string, message: string): Promise<v
     await git(repoDir, "push", "origin", `refs/tags/${tag}`);
   });
 }
+
+/** Current commit of origin/<base>. */
+export async function baseHead(base: string): Promise<string> {
+  const out = await git(repoDir, "ls-remote", "origin", `refs/heads/${base}`);
+  return out.split(/\s+/)[0];
+}

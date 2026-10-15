@@ -1,7 +1,7 @@
 import { runAgent, type AuthMode } from "./agent.js";
 import { config, labels } from "./config.js";
 import {
-  commitAll, createWorkspace, hasConflicts, mergeBaseInto, push, remoteTagExists, removeWorkspace, tagAndPush,
+  baseHead, commitAll, createWorkspace, hasConflicts, mergeBaseInto, push, remoteTagExists, removeWorkspace, tagAndPush,
 } from "./git.js";
 import * as gh from "./github.js";
 import { forIssue, log, setPhase, type IssueLog } from "./log.js";
@@ -25,14 +25,19 @@ export const tagFor = (title: string) => {
 };
 
 export function isReleaseIssue(i: { title: string; labels?: { name: string }[] }): boolean {
-  return (i.labels ?? []).some((l) => l.name === labels.release) || /^\s*release\b/i.test(i.title);
+  // the release label, or a title like "release 0.13" / "Release v1.2.0"
+  return (i.labels ?? []).some((l) => l.name === labels.release) || /^\s*release\s+v?\d+\.\d+(\.\d+)?\s*$/i.test(i.title);
 }
 
 /**
  * Every issue the harness takes belongs to a version (GitHub milestone). Without one it gets the
- * nearest open version whose release has not started yet, or a new next-minor version.
+ * nearest open version whose release has not started yet and that has fewer than NONA_VERSION_SIZE
+ * issues, or a new next-minor version.
  * A "release X" issue goes to milestone vX.
  */
+/** Issues this process put into each version (milestone title → issue numbers). */
+const assigned = new Map<string, Set<number>>();
+
 export async function ensureMilestone(issue: gh.Issue, ilog: IssueLog): Promise<string> {
   if (issue.milestone) return issue.milestone.title;
   const all = await gh.listMilestones("all");
@@ -53,8 +58,12 @@ export async function ensureMilestone(issue: gh.Issue, ilog: IssueLog): Promise<
       .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!));
     for (const m of open) {
       const issues = await gh.issuesInMilestone(m.title);
-      if (!issues.some(isReleaseIssue)) {
-        title = m.title; // release not started yet → still accepting work
+      if (issues.some(isReleaseIssue)) continue; // release started → frozen
+      // GitHub lists lag behind edits, so also count what we assigned ourselves
+      const members = new Set([...issues.map((i) => i.number), ...(assigned.get(m.title) ?? [])]);
+      for (const i of issues) if (isReleaseIssue(i)) members.delete(i.number);
+      if (members.size < config.versionSize) {
+        title = m.title;
         break;
       }
     }
@@ -72,6 +81,7 @@ export async function ensureMilestone(issue: gh.Issue, ilog: IssueLog): Promise<
   }
 
   await gh.setMilestone(issue.number, title);
+  if (!isReleaseIssue(issue)) assigned.set(title, new Set([...(assigned.get(title) ?? []), issue.number]));
   if (isReleaseIssue(issue)) await gh.addLabel(issue.number, labels.release).catch(() => {});
   issue.milestone = { number: 0, title };
   ilog.info(`version · ${title}`);
@@ -227,7 +237,7 @@ function releaseBody(tag: string, prev: string | undefined, milestone: string): 
  * For every open version whose issues are all closed: open a release issue; once that is closed by a
  * merged PR, tag the merge commit (starting the tag-triggered release workflow) and close the version.
  */
-export async function manageReleases(): Promise<void> {
+export async function manageReleases(base: string): Promise<void> {
   const tags = await gh.listTags();
   for (const ms of await gh.listMilestones("open")) {
     if (!parseVer(ms.title)) continue;
@@ -251,7 +261,9 @@ export async function manageReleases(): Promise<void> {
       continue;
     }
     const last = rel[rel.length - 1];
-    const sha = await gh.closingMergeCommit(last.number);
+    // the merged release PR; if the release needed no changes (closed as verified), the current base head
+    const verified = (last.labels ?? []).some((l) => l.name === labels.done);
+    const sha = (await gh.closingMergeCommit(last.number)) ?? (verified ? await baseHead(base) : null);
     if (!sha) {
       once(`nosha-${ms.number}`, () => log("warn", "release", `release issue #${last.number} is closed but no merged PR closed it — not tagging ${tag}`, last.number));
       continue;

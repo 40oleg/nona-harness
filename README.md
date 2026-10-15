@@ -59,7 +59,7 @@ Force one mode with `NONA_AUTH=api` or `NONA_AUTH=subscription`. Subscription mo
 
 ## Versions, auto-merge and releases
 
-- **Versions are GitHub milestones** (`v0.13.0`). An issue without one gets the nearest open version whose release has not started yet; if there is none, a new next-minor version is created from the latest tag. A "Release X" issue goes to version vX.
+- **Versions are GitHub milestones** (`v0.13.0`). Every queued issue without one gets the nearest open version whose release has not started yet and that has fewer than `NONA_VERSION_SIZE` (6) issues; if there is none, a new next-minor version is created after the latest tag/version. A "Release X" issue goes to version vX.
 - **Auto-merge** (`NONA_AUTO_MERGE`): the harness merges its own non-draft PRs when every CI check is green (a PR with no checks after `NONA_NO_CI_WAIT` minutes). Failing CI → an agent fixes it on the branch (up to `NONA_CI_FIX_ATTEMPTS`, sonnet then opus); conflicts with the base branch → an agent merges and resolves them; a branch that is just behind is updated. Draft PRs (review not approved) are left for a human.
 - **Auto-release** (`NONA_AUTO_RELEASE`): when every issue of a version is closed, the harness opens a "Release vX" issue (label `<label>:release`). An agent prepares the release PR (version bump, changelog) the same way as the previous release; after it is merged the harness pushes the tag `vX` on the merge commit — which starts a tag-triggered release workflow — and closes the milestone.
 - **Verification tasks**: when every step reports that nothing has to change (e.g. "check that library X works" and it does), the issue is closed with the agents' report instead of failing for lack of changes.
@@ -140,6 +140,7 @@ To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue tak
 | `NONA_MERGE_METHOD`     | `squash`       | `squash` \| `merge` \| `rebase` (falls back to what the repo allows) |
 | `NONA_CI_FIX_ATTEMPTS`  | `2`            | agent attempts to fix failing CI before giving up |
 | `NONA_NO_CI_WAIT`       | `10`           | minutes to wait for checks to appear before merging a PR without CI |
+| `NONA_VERSION_SIZE`     | `6`            | max issues per version (release issue not counted) |
 | `NONA_AUTO_RELEASE`     | `true`         | release PR → merge → tag → close milestone when a version is complete |
 | `NONA_CLAIM_LABEL`      | —              | the repo's own "taken" label (e.g. `blocked`), set on claim, respected when picking |
 | `NONA_GIT_AUTHOR`       | `nona <…>`     | author/committer of every commit, `Name <email>` |

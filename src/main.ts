@@ -114,6 +114,14 @@ function startJob(job: { issue: number; kind: string; run: () => Promise<void> }
   running.set(job.issue, p);
 }
 
+const skipped = new Set<string>();
+function skipOnce(key: string, fn: () => void): void {
+  if (!skipped.has(key)) {
+    skipped.add(key);
+    fn();
+  }
+}
+
 async function tick(base: string): Promise<void> {
   if (Date.now() < pausedUntil) {
     lastPoll = `paused until ${new Date(pausedUntil).toLocaleTimeString()}`;
@@ -127,20 +135,26 @@ async function tick(base: string): Promise<void> {
     });
     for (const job of jobs.slice(0, Math.max(0, config.maxParallel - running.size))) startJob(job);
   }
-  if (config.autoRelease) await manageReleases().catch((e) => log("warn", "release", `release check failed: ${e.message}`));
+  if (config.autoRelease) await manageReleases(base).catch((e) => log("warn", "release", `release check failed: ${e.message}`));
+  // queue scan runs even when all slots are busy, so versions are assigned as soon as issues appear
   const free = config.maxParallel - running.size;
-  if (free <= 0) {
-    lastPoll = "all slots busy";
-    return;
-  }
   const issues: gh.Issue[] = [];
   for (const i of await gh.listFreeIssues()) {
     if (running.has(i.number)) continue;
+    // only work given by trusted users (author, or a trusted "/nona approve" comment)
+    const auth = await gh.isAuthorized(i).catch((e) => ({ ok: false, why: e.message }));
+    if (!auth.ok) {
+      skipOnce(`auth-${i.number}`, () => log("warn", "poll", `#${i.number} skipped: ${auth.why} (a trusted user can comment "${config.approveCommand}")`, i.number));
+      continue;
+    }
+    // every queued issue gets its version up front, so the release plan is visible on GitHub
+    if (!i.milestone) await ensureMilestone(i, forIssue(i.number)).catch((e) => log("warn", "versions", `#${i.number}: ${e.message}`));
     // a release waits until every other issue of its version is closed
     if (!(await releaseGate(i, forIssue(i.number)).catch(() => false))) continue;
     issues.push(i);
   }
-  lastPoll = `${issues.length} free issue(s)`;
+  lastPoll = free > 0 ? `${issues.length} free issue(s)` : `all slots busy, ${issues.length} waiting`;
+  if (free <= 0) return;
   if (issues.length) log("info", "poll", `${issues.length} free issue(s), taking ${Math.min(free, issues.length)}`);
   for (const issue of issues.slice(0, free)) {
     const job = handle(issue, base)
@@ -231,6 +245,7 @@ async function main(): Promise<void> {
   log("info", "nona", `resources: priority=${config.priority} tests=${config.testPolicy} test-concurrency=${config.testConcurrency}`);
   log("info", "nona", `github status: every ${config.ghHeartbeatMin} min, wip issues older than ${config.staleMin} min are taken over`);
   log("info", "nona", `commits as ${process.env.GIT_AUTHOR_NAME} <${process.env.GIT_AUTHOR_EMAIL}>${config.claimLabel ? `, claim label "${config.claimLabel}"` : ""}${config.repoEnvFile ? ` (repo settings: ${config.repoEnvFile})` : ""}`);
+  log("info", "nona", `trusted: ${[...(await gh.trustedUsers())].join(", ")} (others need a "${config.approveCommand}" comment from them)`);
   log("info", "nona", `auto-merge=${config.autoMerge} (${config.mergeMethod}, CI fix attempts ${config.ciFixAttempts}) auto-release=${config.autoRelease}`);
   log("info", "nona", `models: ${Object.entries(MODEL).map(([t, m]) => `${t}=${m}`).join(" ")}`);
   log("info", "nona", `logs: ${logDir} (nona.log + issue-N.log) — follow with: npm run logs [issue]`);
