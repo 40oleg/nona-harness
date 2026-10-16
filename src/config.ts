@@ -13,7 +13,7 @@ function env(name: string, fallback?: string): string {
   return v;
 }
 
-const auth = env("NONA_AUTH", "auto");
+const auth = env("NONA_AUTH", "subscription");
 if (!["auto", "api", "subscription"].includes(auth)) {
   throw new Error(`NONA_AUTH must be auto | api | subscription, got "${auth}"`);
 }

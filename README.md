@@ -31,15 +31,17 @@ An issue is *complex* if the planner says so or any step is `hard`. The plan is 
 
 Rules live in `src/models.ts` — change the tables there to re-route.
 
-## Billing: API credits first, then subscription
+## Billing
 
-`NONA_AUTH=auto` (default):
+`NONA_AUTH=subscription` (default): agents run as `claude -p` with no API key, so the CLI uses your claude.ai login (Pro/Max limits); `ANTHROPIC_API_KEY` is ignored. When a limit is hit, the issue goes back into the queue and no new issues are started until the limit resets.
+
+`NONA_AUTH=auto` spends API credits first:
 
 1. While `ANTHROPIC_API_KEY` is set and has credits, agents run through the Agent SDK and are billed to the API (Console) balance.
 2. When the API answers *credit balance is too low*, the harness switches to **subscription** mode: agents run as `claude -p` with no API key, so the CLI uses your claude.ai login (Pro/Max limits). The interrupted issue goes back into the queue.
 3. When a subscription limit is hit, the issue goes back into the queue and no new issues are started until the limit resets.
 
-Force one mode with `NONA_AUTH=api` or `NONA_AUTH=subscription`. Subscription mode needs `claude` on PATH and `claude auth login` done once.
+`NONA_AUTH=api` uses only the API key. Subscription mode needs `claude` on PATH and `claude auth login` done once.
 
 ## Logs — is it stuck?
 
@@ -120,7 +122,7 @@ To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue tak
 | `NONA_REPO`             | —              | `owner/name`, required |
 | `NONA_LABEL`            | `nona-agent`   | trigger label (state labels are `<label>:wip` etc.) |
 | `NONA_BASE_BRANCH`      | repo default   | branch PRs target |
-| `NONA_AUTH`             | `auto`         | `auto` \| `api` \| `subscription` |
+| `NONA_AUTH`             | `subscription` | `auto` \| `api` \| `subscription` |
 | `NONA_POLL_INTERVAL`    | `60`           | seconds between polls |
 | `NONA_MAX_PARALLEL`     | `1`            | issues worked on at once |
 | `NONA_MAX_TURNS`        | `200`          | turn cap per agent run |
