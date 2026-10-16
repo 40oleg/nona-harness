@@ -103,6 +103,9 @@ export async function releaseGate(issue: gh.Issue, ilog: IssueLog): Promise<bool
 
 const CI_MARK = "🤖 nona: CI failed";
 const notified = new Set<string>();
+/** When this process last pushed to an issue's PR branch: its checks are stale until CI picks up the new head. */
+const recentPush = new Map<number, number>();
+const pushGraceMs = () => Math.max(config.noCiWaitMin, 5) * 60_000;
 function once(key: string, fn: () => void): void {
   if (notified.has(key)) return;
   notified.add(key);
@@ -131,6 +134,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
     const n = Number(pr.headRefName.split("-").pop());
     const tag = `#${n}`;
     if (busy(n) || pr.isDraft) continue;
+    if (Date.now() - (recentPush.get(n) ?? 0) < pushGraceMs()) continue; // just pushed: checks still describe the old head
 
     if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
       jobs.push({ issue: n, kind: "conflicts", run: () => branchJob(n, "conflicts", pr, ctx) });
@@ -156,8 +160,11 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
       continue;
     }
 
-    const ageMin = (Date.now() - Date.parse(pr.createdAt)) / 60_000;
-    if (checks.length === 0 && ageMin < config.noCiWaitMin) continue; // CI may not have started yet
+    if (checks.length === 0) {
+      // no checks yet: only merge when the *head commit* is old enough that CI would have shown up by now
+      const headAt = await gh.commitDate(pr.headRefOid).catch(() => Date.now());
+      if ((Date.now() - headAt) / 60_000 < config.noCiWaitMin) continue;
+    }
     if (pr.mergeStateStatus === "BEHIND") {
       log("info", tag, `PR ${pr.url} is behind ${ctx.base} → updating branch`, n);
       await gh.updateBranch(pr.number).catch((e) => log("warn", tag, `update-branch failed: ${e.message}`, n));
@@ -220,6 +227,7 @@ ${rules}`);
       await commitAll(ws, `nona: #${n} fix CI`);
     }
     await push(ws);
+    recentPush.set(n, Date.now());
     ilog.info(`${kind} · pushed, waiting for CI`);
   } finally {
     await removeWorkspace(ws);

@@ -294,6 +294,11 @@ export async function failedChecksLog(pr: PrInfo, maxChars = 15000): Promise<str
   return out.length > maxChars ? out.slice(-maxChars) : out;
 }
 
+/** Committer date of a commit (ms since epoch). */
+export async function commitDate(sha: string): Promise<number> {
+  return Date.parse(await gh("api", `repos/${config.repo}/commits/${sha}`, "--jq", ".commit.committer.date"));
+}
+
 export function isFailed(c: any): boolean {
   const v = String(c.conclusion ?? c.state ?? "").toUpperCase();
   return ["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"].includes(v);
