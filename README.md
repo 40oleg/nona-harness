@@ -102,6 +102,16 @@ npm start              # poll forever (Ctrl+C to stop; running issues go back to
 npm run once           # one poll, wait for started agents, exit
 ```
 
+On Windows, run it in the background with no console window:
+
+```powershell
+npm run bg                     # start hidden (npm run bg -- -Parallel 2 to override NONA_MAX_PARALLEL)
+npm run bg:status              # running? + last log lines
+npm run bg:restart             # e.g. after git pull
+npm run bg:stop                # stop the harness and its agents; wip issues are resumed on the next start
+npm run logs                   # follow the log
+```
+
 Then put the `nona-agent` label on an issue. Labels are created automatically on start. Variables already set in the environment override `.env`, e.g. in PowerShell: `$env:NONA_LABEL="test"; npm start`.
 
 ## State on GitHub
