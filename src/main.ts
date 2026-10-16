@@ -7,7 +7,7 @@ import * as gh from "./github.js";
 import { activity, fmtDuration, forIssue, log, logDir, setPhase } from "./log.js";
 import { MODEL } from "./models.js";
 import { runPipeline, StopError } from "./pipeline.js";
-import { ensureMilestone, maintainPRs, manageReleases, releaseGate, type JobCtx } from "./release.js";
+import { currentVersion, ensureMilestone, maintainPRs, manageReleases, releaseGate, type JobCtx } from "./release.js";
 
 const once = process.argv.includes("--once");
 const running = new Map<number, Promise<void>>();
@@ -154,6 +154,7 @@ async function tick(base: string): Promise<void> {
   // queue scan runs even when all slots are busy, so versions are assigned as soon as issues appear
   const free = config.maxParallel - running.size;
   const issues: gh.Issue[] = [];
+  let current = await currentVersion();
   for (const i of await gh.listFreeIssues()) {
     if (running.has(i.number)) continue;
     // only work given by trusted users (author, or a trusted "/nona approve" comment)
@@ -166,6 +167,12 @@ async function tick(base: string): Promise<void> {
     if (!i.milestone) await ensureMilestone(i, forIssue(i.number)).catch((e) => log("warn", "versions", `#${i.number}: ${e.message}`));
     // a release waits until every other issue of its version is closed
     if (!(await releaseGate(i, forIssue(i.number)).catch(() => false))) continue;
+    // versions ship in order: only issues of the current version are started
+    current ??= i.milestone?.title;
+    if (i.milestone?.title !== current) {
+      skipOnce(`ver-${i.number}-${current}`, () => log("info", "poll", `#${i.number} waits: it is for ${i.milestone?.title ?? "no version"}, current version is ${current}`, i.number));
+      continue;
+    }
     issues.push(i);
   }
   lastPoll = free > 0 ? `${issues.length} free issue(s)` : `all slots busy, ${issues.length} waiting`;

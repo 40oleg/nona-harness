@@ -91,6 +91,33 @@ export async function ensureMilestone(issue: gh.Issue, ilog: IssueLog): Promise<
   return title;
 }
 
+/**
+ * The version being worked on: the lowest open, not yet tagged version that has issues. Versions ship
+ * strictly in order — only its issues are started and only its PRs are merged; later versions wait.
+ */
+export async function currentVersion(): Promise<string | undefined> {
+  const tags = new Set(await gh.listTags());
+  const open = (await gh.listMilestones("open"))
+    .filter((m) => parseVer(m.title))
+    .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!));
+  for (const m of open) {
+    if (tags.has(tagFor(m.title))) continue;
+    if ((await gh.issuesInMilestone(m.title)).length === 0 && !assigned.has(m.title)) continue;
+    return m.title;
+  }
+  return undefined;
+}
+
+/** Milestone of an issue, cached for a few minutes (one lookup per PR per poll would be too many). */
+const msCache = new Map<number, { title: string | null; at: number }>();
+async function milestoneOf(n: number): Promise<string | null> {
+  const c = msCache.get(n);
+  if (c && Date.now() - c.at < 5 * 60_000) return c.title;
+  const title = (await gh.getIssue(n)).milestone?.title ?? null;
+  msCache.set(n, { title, at: Date.now() });
+  return title;
+}
+
 /** A release issue may only be worked on once every other issue of its version is closed. */
 export async function releaseGate(issue: gh.Issue, ilog: IssueLog): Promise<boolean> {
   if (!isReleaseIssue(issue)) return true;
@@ -130,10 +157,18 @@ export interface Job {
  */
 export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Promise<Job[]> {
   const jobs: Job[] = [];
+  const current = await currentVersion();
   for (const pr of await gh.listHarnessPRs()) {
     const n = Number(pr.headRefName.split("-").pop());
     const tag = `#${n}`;
     if (busy(n) || pr.isDraft) continue;
+    // versions ship in order: a PR of a later version is not merged (nor fixed/updated) until its version is current
+    const ms = await milestoneOf(n);
+    if (!current || ms !== current) {
+      once(`hold-${pr.number}-${ms}-${current}`, () =>
+        log("info", tag, `PR ${pr.url} is for ${ms ?? "no version"}, current version is ${current ?? "none"} → waiting`, n));
+      continue;
+    }
     if (Date.now() - (recentPush.get(n) ?? 0) < pushGraceMs()) continue; // just pushed: checks still describe the old head
 
     if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
@@ -250,26 +285,41 @@ function releaseBody(tag: string, prev: string | undefined, milestone: string): 
  */
 export async function manageReleases(base: string): Promise<void> {
   const tags = await gh.listTags();
-  for (const ms of await gh.listMilestones("open")) {
-    if (!parseVer(ms.title)) continue;
+  const open = (await gh.listMilestones("open"))
+    .filter((m) => parseVer(m.title))
+    .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!));
+  // only the lowest unreleased version is released; the next one waits for its tag
+  for (const ms of open) {
     const tag = tagFor(ms.title);
+    if (tags.includes(tag)) {
+      await gh.closeMilestone(ms.number);
+      log("info", "release", `${tag} is already tagged → closed version ${ms.title}`);
+      continue;
+    }
     const issues = await gh.issuesInMilestone(ms.title);
     if (issues.length === 0) continue;
+    await releaseVersion(ms, tag, issues, tags, base);
+    return;
+  }
+}
+
+async function releaseVersion(ms: gh.Milestone, tag: string, issues: gh.MilestoneIssue[], tags: string[], base: string): Promise<void> {
+  {
     const rel = issues.filter(isReleaseIssue);
-    if (issues.some((i) => !isReleaseIssue(i) && i.state === "OPEN")) continue;
+    if (issues.some((i) => !isReleaseIssue(i) && i.state === "OPEN")) return;
 
     if (rel.length === 0) {
       const prev = tags.map(parseVer).filter((v): v is Ver => !!v && cmp(v, parseVer(tag)!) < 0).sort(cmp).pop();
       const n = await gh.createIssue(`Release ${tag}`, releaseBody(tag, prev && fmt(prev), ms.title), [config.label, labels.release], ms.title);
       log("info", "release", `all issues of ${ms.title} are closed → opened release issue #${n}`, n);
-      continue;
+      return;
     }
-    if (rel.some((i) => i.state === "OPEN")) continue; // release PR in progress
+    if (rel.some((i) => i.state === "OPEN")) return; // release PR in progress
 
     if (await remoteTagExists(tag)) {
       await gh.closeMilestone(ms.number);
       log("info", "release", `${tag} is already tagged → closed version ${ms.title}`);
-      continue;
+      return;
     }
     const last = rel[rel.length - 1];
     // the merged release PR; if the release needed no changes (closed as verified), the current base head
@@ -277,7 +327,7 @@ export async function manageReleases(base: string): Promise<void> {
     const sha = (await gh.closingMergeCommit(last.number)) ?? (verified ? await baseHead(base) : null);
     if (!sha) {
       once(`nosha-${ms.number}`, () => log("warn", "release", `release issue #${last.number} is closed but no merged PR closed it — not tagging ${tag}`, last.number));
-      continue;
+      return;
     }
     await tagAndPush(tag, sha, `Release ${tag}`);
     await gh.closeMilestone(ms.number);
