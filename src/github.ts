@@ -304,6 +304,30 @@ export function isFailed(c: any): boolean {
   return ["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"].includes(v);
 }
 
+export function isCancelled(c: any): boolean {
+  return String(c.conclusion ?? c.state ?? "").toUpperCase() === "CANCELLED";
+}
+
+/** A tag-triggered release build is queued or running (it needs every runner it can get). */
+export async function releaseBuildRunning(): Promise<boolean> {
+  const runs = JSON.parse(await gh("run", "list", "-R", config.repo, "--event", "push", "--limit", "30", "--json", "status,headBranch"));
+  return runs.some((r: any) => r.status !== "completed" && /^v\d/.test(r.headBranch));
+}
+
+/** Re-run the cancelled workflow runs of a commit; returns how many were restarted. */
+export async function rerunCancelled(sha: string): Promise<number> {
+  const runs = JSON.parse(await gh("run", "list", "-R", config.repo, "--commit", sha, "--limit", "50", "--json", "databaseId,conclusion,workflowName"));
+  const latest = new Map<string, any>(); // gh lists newest first: only the latest run per workflow counts
+  for (const r of runs) if (!latest.has(r.workflowName)) latest.set(r.workflowName, r);
+  let n = 0;
+  for (const r of latest.values()) {
+    if (r.conclusion !== "cancelled") continue;
+    await gh("run", "rerun", String(r.databaseId), "-R", config.repo);
+    n++;
+  }
+  return n;
+}
+
 export function isPending(c: any): boolean {
   if (c.__typename === "StatusContext") return ["PENDING", "EXPECTED"].includes(String(c.state).toUpperCase());
   return String(c.status ?? "").toUpperCase() !== "COMPLETED";

@@ -179,6 +179,19 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
 
     const checks = pr.statusCheckRollup ?? [];
     if (checks.some(gh.isPending)) continue;
+    const failed = checks.filter(gh.isFailed);
+    if (failed.length && failed.every(gh.isCancelled)) {
+      // cancelled is not a code failure (a human freed the runners, or a newer run took over): run CI again,
+      // but not while a release build needs the runners
+      if (await gh.releaseBuildRunning().catch(() => true)) {
+        once(`cancel-wait-${pr.number}-${pr.headRefOid}`, () => log("info", tag, `PR ${pr.url}: CI was cancelled → re-running it after the release build`, n));
+        continue;
+      }
+      const k = await gh.rerunCancelled(pr.headRefOid).catch((e) => (log("warn", tag, `re-run failed: ${e.message}`, n), 0));
+      if (k) log("info", tag, `PR ${pr.url}: CI was cancelled → re-ran ${k} workflow(s)`, n);
+      recentPush.set(n, Date.now());
+      continue;
+    }
     if (checks.some(gh.isFailed)) {
       const attempts = await gh.countPRComments(pr.number, CI_MARK);
       // NONA_CI_FIX_ATTEMPTS=0 (default): never give up — the current version cannot ship until its PRs are green
