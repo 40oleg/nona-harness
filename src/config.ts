@@ -69,8 +69,8 @@ export const config = {
   autoRelease: env("NONA_AUTO_RELEASE", "true") === "true",
   /** squash | merge | rebase — falls back to what the repo allows. */
   mergeMethod: env("NONA_MERGE_METHOD", "squash") as "squash" | "merge" | "rebase",
-  /** How many times an agent may try to fix failing CI on a PR before giving up. */
-  ciFixAttempts: Number(env("NONA_CI_FIX_ATTEMPTS", "2")),
+  /** How many times an agent may try to fix failing CI on a PR before giving up; 0 = never give up. */
+  ciFixAttempts: Number(env("NONA_CI_FIX_ATTEMPTS", "0")),
   /** A PR with no CI checks at all is merged after this many minutes. */
   noCiWaitMin: Number(env("NONA_NO_CI_WAIT", "10")),
   /**

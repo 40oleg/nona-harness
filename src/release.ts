@@ -181,7 +181,8 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
     if (checks.some(gh.isPending)) continue;
     if (checks.some(gh.isFailed)) {
       const attempts = await gh.countPRComments(pr.number, CI_MARK);
-      if (attempts < config.ciFixAttempts) {
+      // NONA_CI_FIX_ATTEMPTS=0 (default): never give up — the current version cannot ship until its PRs are green
+      if (config.ciFixAttempts <= 0 || attempts < config.ciFixAttempts) {
         jobs.push({ issue: n, kind: "ci-fix", run: () => branchJob(n, "ci-fix", pr, ctx, attempts + 1) });
       } else {
         const issue = await gh.getIssue(n);
@@ -213,6 +214,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
       await gh.mergePR(pr);
       log("info", tag, `✔ merged ${pr.url} (CI: ${checks.length ? `${checks.length} check(s) green` : "none"})`, n);
       await gh.updateStatus(n, { state: "done", phase: "merged", note: `Merged: ${pr.url}` }).catch(() => {});
+      await gh.setLabels(n, [labels.done], [labels.failed]).catch(() => {}); // an earlier give-up no longer applies
     } catch (e: any) {
       once(`merge-${pr.number}-${pr.headRefOid}`, () => log("warn", tag, `merge failed: ${e.message}`, n));
     }
@@ -247,11 +249,15 @@ ${rules}`);
       await commitAll(ws, `nona: #${n} merge ${ctx.base}`);
     } else {
       const failing = (pr.statusCheckRollup ?? []).filter(gh.isFailed).map((c: any) => c.name ?? c.context).join(", ");
-      ilog.info(`PR ${pr.url}: CI failed (${failing}) → fix attempt ${attempt}/${config.ciFixAttempts}`);
-      await gh.commentPR(pr.number, `${CI_MARK} (${failing}). Fix attempt ${attempt}/${config.ciFixAttempts}.`);
+      const of = config.ciFixAttempts > 0 ? `/${config.ciFixAttempts}` : "";
+      ilog.info(`PR ${pr.url}: CI failed (${failing}) → fix attempt ${attempt}${of}`);
+      await gh.commentPR(pr.number, `${CI_MARK} (${failing}). Fix attempt ${attempt}${of}.`);
       const logs = await gh.failedChecksLog(pr);
+      const earlier = attempt > 1
+        ? `\n${attempt - 1} earlier fix attempt(s) on this branch did not make CI green — read \`git log\` of this branch first, do not repeat what they tried, and find the real cause (if the failure also happens on origin/${ctx.base}, fix it here anyway).\n`
+        : "";
       await run(`ci-fix ${attempt}`, attempt === 1 ? "sonnet" : "opus", `CI fails on this branch (PR for issue #${n} "${issue.title}" in ${config.repo}). Failing checks: ${failing}.
-
+${earlier}
 Logs of the failed jobs (tail):
 \`\`\`
 ${logs || "(no logs available — inspect the workflow files and reproduce locally)"}
