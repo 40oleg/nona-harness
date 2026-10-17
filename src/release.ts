@@ -4,6 +4,7 @@ import {
   baseHead, commitAll, createWorkspace, hasConflicts, mergeBaseInto, push, remoteTagExists, removeWorkspace, tagAndPush,
 } from "./git.js";
 import * as gh from "./github.js";
+import * as lead from "./leadtime.js";
 import { forIssue, log, setPhase, type IssueLog } from "./log.js";
 import { MODEL, type Tier } from "./models.js";
 import { StopError } from "./pipeline.js";
@@ -290,6 +291,18 @@ ${rules}`);
 
 // ---- releases -------------------------------------------------------------------------------
 
+/** Lead time of every issue of a just-released version: logged, appended to leadtime.csv, posted on the release issue. */
+async function reportLeadTime(tag: string, releasedAt: number, issues: gh.MilestoneIssue[], releaseIssue: number): Promise<void> {
+  try {
+    const lt = lead.leadTimes(issues, releasedAt);
+    const file = lead.record(tag, releasedAt, lt);
+    log("info", "release", `⏱ lead time ${lead.summary(tag, lt)}  (${file})`, releaseIssue);
+    await gh.comment({ number: releaseIssue } as gh.Issue, lead.markdown(tag, releasedAt, lt)).catch(() => {});
+  } catch (e) {
+    log("warn", "release", `lead time for ${tag} not recorded: ${(e as Error).message}`, releaseIssue);
+  }
+}
+
 function releaseBody(tag: string, prev: string | undefined, milestone: string): string {
   return `Prepare the release **${tag}**. Every other issue of version \`${milestone}\` is closed.
 
@@ -352,5 +365,6 @@ async function releaseVersion(ms: gh.Milestone, tag: string, issues: gh.Mileston
     await gh.closeMilestone(ms.number);
     await gh.comment({ number: last.number } as gh.Issue, `🤖 nona tagged \`${tag}\` at ${sha.slice(0, 7)}; the release workflow takes it from here. Version \`${ms.title}\` closed.`).catch(() => {});
     log("info", "release", `🚀 tagged ${tag} at ${sha.slice(0, 7)} and closed version ${ms.title}`, last.number);
+    await reportLeadTime(tag, Date.now(), issues.filter((i) => !isReleaseIssue(i)), last.number);
   }
 }

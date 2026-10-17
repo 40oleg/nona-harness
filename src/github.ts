@@ -222,11 +222,13 @@ export interface MilestoneIssue {
   title: string;
   state: "OPEN" | "CLOSED";
   labels: { name: string }[];
+  /** ISO time the issue was opened. */
+  createdAt: string;
 }
 
 export async function issuesInMilestone(title: string): Promise<MilestoneIssue[]> {
   return JSON.parse(await gh("issue", "list", "-R", config.repo, "--milestone", title, "--state", "all",
-    "--json", "number,title,state,labels", "--limit", "500"));
+    "--json", "number,title,state,labels,createdAt", "--limit", "500"));
 }
 
 export async function createIssue(title: string, body: string, issueLabels: string[], milestone?: string): Promise<number> {
