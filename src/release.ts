@@ -140,6 +140,14 @@ function once(key: string, fn: () => void): void {
   fn();
 }
 
+/** Close a release PR and its release issue whose version is already tagged. */
+async function closeStaleRelease(prNumber: number, issue: number, tag: string): Promise<void> {
+  const note = `nona: \`${tag}\` is already tagged, so this release PR is no longer needed.`;
+  await gh.closePR(prNumber, note);
+  await gh.closeIssue(issue, note);
+  log("info", `#${issue}`, `${tag} is already tagged → closed release PR #${prNumber} and issue #${issue}`, issue);
+}
+
 export interface JobCtx {
   base: string;
   mode: () => AuthMode;
@@ -159,12 +167,21 @@ export interface Job {
 export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Promise<Job[]> {
   const jobs: Job[] = [];
   const current = await currentVersion();
+  let tags: string[] | undefined;
   for (const pr of await gh.listHarnessPRs()) {
     const n = Number(pr.headRefName.split("-").pop());
     const tag = `#${n}`;
     if (busy(n) || pr.isDraft) continue;
     // versions ship in order: a PR of a later version is not merged (nor fixed/updated) until its version is current
     const ms = await milestoneOf(n);
+    if (ms && ms !== current && (tags ??= await gh.listTags().catch(() => [])).includes(tagFor(ms))) {
+      // the version was tagged without this PR (e.g. by hand): a leftover release PR would wait forever
+      const iss = await gh.getIssue(n).catch(() => null);
+      if (iss && iss.state === "OPEN" && isReleaseIssue(iss)) {
+        await closeStaleRelease(pr.number, n, tagFor(ms)).catch((e) => log("warn", tag, `closing stale release PR failed: ${e.message}`, n));
+        continue;
+      }
+    }
     if (!current || ms !== current) {
       once(`hold-${pr.number}-${ms}-${current}`, () =>
         log("info", tag, `PR ${pr.url} is for ${ms ?? "no version"}, current version is ${current ?? "none"} → waiting`, n));

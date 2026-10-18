@@ -335,6 +335,17 @@ export function isPending(c: any): boolean {
   return String(c.status ?? "").toUpperCase() !== "COMPLETED";
 }
 
+/** Close a PR with a comment and delete its branch. */
+export async function closePR(prNumber: number, body: string): Promise<void> {
+  await gh("pr", "close", String(prNumber), "-R", config.repo, "--comment", body, "--delete-branch");
+}
+
+/** Close an issue as not planned with a comment, releasing the harness claim. */
+export async function closeIssue(issueNumber: number, body: string): Promise<void> {
+  await gh("issue", "edit", String(issueNumber), "-R", config.repo, ...unclaim()).catch(() => {});
+  await gh("issue", "close", String(issueNumber), "-R", config.repo, "--reason", "not planned", "--comment", body);
+}
+
 export async function commentPR(prNumber: number, body: string): Promise<void> {
   await gh("pr", "comment", String(prNumber), "-R", config.repo, "--body", body);
 }
