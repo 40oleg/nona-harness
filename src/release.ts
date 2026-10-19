@@ -119,6 +119,57 @@ async function milestoneOf(n: number): Promise<string | null> {
   return title;
 }
 
+/**
+ * Versions ship in order, so every open issue of the current version must get done. Issues there
+ * without the harness label are adopted (trusted author, nobody on it); ones claimed by someone else
+ * that have not moved for NONA_FOREIGN_STALE_HOURS go to the next version instead of blocking it.
+ */
+export async function tendCurrentVersion(current: string): Promise<void> {
+  if (!config.adoptVersionIssues) return;
+  const trusted = await gh.trustedUsers();
+  const open = (await gh.issuesInMilestone(current)).filter((i) => i.state === "OPEN" && !isReleaseIssue(i));
+  for (const i of open) {
+    if (i.labels.some((l) => l.name === config.label)) continue;
+    const m = await gh.issueMeta(i.number);
+    if (m.isPR) continue;
+    const tag = `#${i.number}`;
+    const claimed = m.assignees.length > 0 || (!!config.claimLabel && m.labels.includes(config.claimLabel));
+    if (!claimed) {
+      if (!trusted.has(m.author)) {
+        once(`adopt-untrusted-${i.number}`, () => log("warn", "versions", `${tag} in ${current} is by ${m.author}, not trusted → not adopting; it blocks ${current} until someone handles it`, i.number));
+        continue;
+      }
+      await gh.addLabel(i.number, config.label);
+      await gh.comment({ number: i.number } as gh.Issue, `🤖 nona: this issue is in the current version \`${current}\` and nobody is on it, so the harness takes it (label \`${config.label}\`). Versions ship in order; ${current} cannot be released before it is done.`).catch(() => {});
+      log("info", "versions", `${tag} adopted: open in current version ${current} with nobody on it`, i.number);
+      continue;
+    }
+    const last = Math.max(m.updatedAt, await gh.lastPRActivity(i.number).catch(() => 0));
+    const idleH = (Date.now() - last) / 3_600_000;
+    if (idleH < config.foreignStaleHours) {
+      once(`foreign-${i.number}-${current}`, () => log("info", "versions", `${tag} in ${current} is claimed by someone else (active ${idleH.toFixed(1)}h ago) → waiting for it`, i.number));
+      continue;
+    }
+    const next = await nextVersion(current);
+    await gh.setMilestone(i.number, next);
+    await gh.comment({ number: i.number } as gh.Issue, `🤖 nona: moved to \`${next}\`: this issue is claimed by someone else and has not moved for ${Math.floor(idleH)} h, and it was holding up the release of \`${current}\`.`).catch(() => {});
+    log("info", "versions", `${tag} moved ${current} → ${next}: claimed by someone else, idle ${Math.floor(idleH)}h`, i.number);
+  }
+}
+
+/** The open version right after `title`, created if there is none. */
+async function nextVersion(title: string): Promise<string> {
+  const v = parseVer(title)!;
+  const later = (await gh.listMilestones("open"))
+    .filter((m) => parseVer(m.title) && cmp(parseVer(m.title)!, v) > 0)
+    .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!));
+  if (later.length) return later[0].title;
+  const t = fmt([v[0], v[1] + 1, 0]);
+  await gh.createMilestone(t);
+  log("info", "versions", `created version ${t}`);
+  return t;
+}
+
 /** A release issue may only be worked on once every other issue of its version is closed. */
 export async function releaseGate(issue: gh.Issue, ilog: IssueLog): Promise<boolean> {
   if (!isReleaseIssue(issue)) return true;

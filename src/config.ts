@@ -89,6 +89,17 @@ export const config = {
   trustedUsers: (process.env.NONA_TRUSTED_USERS ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
   /** Comment a trusted user posts to approve an issue written by someone else. */
   approveCommand: env("NONA_APPROVE_COMMAND", "/nona approve"),
+  /**
+   * Versions ship in order, so an issue of the current version without the harness label would block
+   * it forever. Adopt those (trusted author, nobody on it): the harness label is added and they are
+   * worked on like any other.
+   */
+  adoptVersionIssues: env("NONA_ADOPT_VERSION_ISSUES", "true") === "true",
+  /**
+   * An issue of the current version claimed by someone else (claim label or assignee) that has not
+   * changed for this many hours is moved to the next version instead of blocking the release.
+   */
+  foreignStaleHours: Number(env("NONA_FOREIGN_STALE_HOURS", "12")),
   /** Max issues per version (milestone), not counting its release issue. */
   versionSize: Number(env("NONA_VERSION_SIZE", "6")),
   /** When a step runs out of turns or time, its partial work is kept and a new agent continues it this many times. */

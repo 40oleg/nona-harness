@@ -213,6 +213,37 @@ export async function setMilestone(issueNumber: number, title: string): Promise<
   await gh("issue", "edit", String(issueNumber), "-R", config.repo, "--milestone", title);
 }
 
+export interface IssueMeta {
+  number: number;
+  title: string;
+  author: string;
+  assignees: string[];
+  labels: string[];
+  updatedAt: number;
+  isPR: boolean;
+}
+
+export async function issueMeta(n: number): Promise<IssueMeta> {
+  const i = JSON.parse(await gh("api", `repos/${config.repo}/issues/${n}`));
+  return {
+    number: i.number,
+    title: i.title,
+    author: String(i.user?.login ?? "").toLowerCase(),
+    assignees: (i.assignees ?? []).map((a: any) => String(a.login).toLowerCase()),
+    labels: (i.labels ?? []).map((l: any) => l.name),
+    updatedAt: Date.parse(i.updated_at),
+    isPR: !!i.pull_request,
+  };
+}
+
+/** Last activity on an issue's open linked PRs (a claimed issue whose PR still moves is not stale). */
+export async function lastPRActivity(n: number): Promise<number> {
+  const out = await gh("pr", "list", "-R", config.repo, "--state", "open", "--search", `${n} in:body`, "--json", "updatedAt,body", "--limit", "20");
+  const prs = JSON.parse(out || "[]") as { updatedAt: string; body: string }[];
+  const re = new RegExp(`(close[sd]?|fix(e[sd])?|resolve[sd]?)\\s+#${n}\\b`, "i");
+  return Math.max(0, ...prs.filter((p) => re.test(p.body ?? "")).map((p) => Date.parse(p.updatedAt)));
+}
+
 export async function addLabel(issueNumber: number, label: string): Promise<void> {
   await gh("issue", "edit", String(issueNumber), "-R", config.repo, "--add-label", label);
 }

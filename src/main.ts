@@ -7,7 +7,7 @@ import * as gh from "./github.js";
 import { activity, fmtDuration, forIssue, log, logDir, setPhase } from "./log.js";
 import { MODEL } from "./models.js";
 import { runPipeline, StopError } from "./pipeline.js";
-import { currentVersion, ensureMilestone, maintainPRs, manageReleases, releaseGate, type JobCtx } from "./release.js";
+import { currentVersion, ensureMilestone, tendCurrentVersion, maintainPRs, manageReleases, releaseGate, type JobCtx } from "./release.js";
 
 const once = process.argv.includes("--once");
 const running = new Map<number, Promise<void>>();
@@ -155,6 +155,7 @@ async function tick(base: string): Promise<void> {
   const free = config.maxParallel - running.size;
   const issues: gh.Issue[] = [];
   let current = await currentVersion();
+  if (current) await tendCurrentVersion(current).catch((e) => log("warn", "versions", `tending ${current} failed: ${e.message}`));
   for (const i of await gh.listFreeIssues()) {
     if (running.has(i.number)) continue;
     // only work given by trusted users (author, or a trusted "/nona approve" comment)
