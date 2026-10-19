@@ -173,12 +173,20 @@ export async function defaultBranch(): Promise<string> {
   return gh("repo", "view", config.repo, "--json", "defaultBranchRef", "-q", ".defaultBranchRef.name");
 }
 
+/** Labels a pull request takes over from its issue (AGENTS.md: the PR has its issue's type label). */
+const PR_LABELS = new Set(["bug", "enhancement", "documentation", "complex"]);
+
 export async function openPR(issue: Issue, branch: string, base: string, body: string, draft = false): Promise<string> {
+  // the PR takes the type label and the milestone (version) of its issue
+  const prLabels = (issue.labels ?? []).map((l) => l.name).filter((l) => PR_LABELS.has(l));
+  const milestone = issue.milestone?.title;
   return gh(
     "pr", "create", "-R", config.repo,
     "--head", branch, "--base", base,
     "--title", `[nona] ${issue.title}`,
     "--body", `Closes #${issue.number}\n\n${body}`.slice(0, 60000),
+    ...prLabels.flatMap((l) => ["--label", l]),
+    ...(milestone ? ["--milestone", milestone] : []),
     ...(draft ? ["--draft"] : []),
   );
 }
