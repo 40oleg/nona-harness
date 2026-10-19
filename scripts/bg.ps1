@@ -10,9 +10,13 @@ param(
 $root = Split-Path -Parent $PSScriptRoot
 $log = Join-Path $root ".nona\logs\nona.log"
 
+# only this checkout's harness: another clone (e.g. a branch checkout elsewhere)
+# may run its own instance and must not count as, or be stopped as, this one
+$rootRx = [regex]::Escape($root)
+
 function Get-Harness {
   Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-    Where-Object { $_.CommandLine -match 'src[\\/]main\.ts' -and $_.CommandLine -notmatch '--once' }
+    Where-Object { $_.CommandLine -match 'src[\\/]main\.ts' -and $_.CommandLine -notmatch '--once' -and $_.CommandLine -match $rootRx }
 }
 
 function Stop-Harness {
