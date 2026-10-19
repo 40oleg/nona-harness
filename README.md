@@ -156,6 +156,9 @@ To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue tak
 | `NONA_MERGE_METHOD`     | `squash`       | `squash` \| `merge` \| `rebase` (falls back to what the repo allows) |
 | `NONA_CI_FIX_ATTEMPTS`  | `0`            | agent attempts to fix failing CI before giving up; `0` = keep fixing until green (sonnet first, then opus) |
 | `NONA_NO_CI_WAIT`       | `10`           | minutes to wait for checks to appear before merging a PR without CI |
+| `NONA_ADOPT_VERSION_ISSUES` | `true`   | issues of the current version without the harness label (trusted author, nobody on them) get it and are worked on |
+| `NONA_FOREIGN_STALE_HOURS` | `12`      | an issue of the current version claimed by someone else and idle this long moves to the next version |
+| `NONA_VERSION_RETRIES`  | `3`            | a failed issue of the current version is re-queued this many times (continuing its branch) |
 | `NONA_VERSION_SIZE`     | `6`            | max issues per version (release issue not counted) |
 | `NONA_AUTO_RELEASE`     | `true`         | release PR → merge → tag → close milestone when a version is complete |
 | `NONA_CLAIM_LABEL`      | —              | the repo's own "taken" label (e.g. `blocked`), set on claim, respected when picking |

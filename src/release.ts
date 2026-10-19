@@ -129,6 +129,10 @@ export async function tendCurrentVersion(current: string): Promise<void> {
   const trusted = await gh.trustedUsers();
   const open = (await gh.issuesInMilestone(current)).filter((i) => i.state === "OPEN" && !isReleaseIssue(i));
   for (const i of open) {
+    if (i.labels.some((l) => l.name === labels.failed)) {
+      await retryFailed(i.number, current);
+      continue;
+    }
     if (i.labels.some((l) => l.name === config.label)) continue;
     const m = await gh.issueMeta(i.number);
     if (m.isPR) continue;
@@ -155,6 +159,23 @@ export async function tendCurrentVersion(current: string): Promise<void> {
     await gh.comment({ number: i.number } as gh.Issue, `🤖 nona: moved to \`${next}\`: this issue is claimed by someone else and has not moved for ${Math.floor(idleH)} h, and it was holding up the release of \`${current}\`.`).catch(() => {});
     log("info", "versions", `${tag} moved ${current} → ${next}: claimed by someone else, idle ${Math.floor(idleH)}h`, i.number);
   }
+}
+
+const RETRY_MARK = "🤖 nona: retrying";
+
+/**
+ * A failed issue of the current version blocks its release, so it goes back to the queue (up to
+ * NONA_VERSION_RETRIES times). Its pushed branch is kept: the next run continues from it.
+ */
+async function retryFailed(n: number, current: string): Promise<void> {
+  const tries = await gh.countPRComments(n, RETRY_MARK);
+  if (tries >= config.versionRetries) {
+    once(`retry-max-${n}`, () => log("warn", "versions", `#${n} failed ${tries + 1} times and blocks ${current} — needs a human (remove ${labels.failed} to try again)`, n));
+    return;
+  }
+  await gh.comment({ number: n } as gh.Issue, `${RETRY_MARK} (${tries + 1}/${config.versionRetries}): this issue blocks the release of \`${current}\`, so the harness tries again, continuing from the pushed branch.`).catch(() => {});
+  await gh.setLabels(n, [], [labels.failed]);
+  log("info", "versions", `#${n} failed but blocks ${current} → retry ${tries + 1}/${config.versionRetries}`, n);
 }
 
 /** The open version right after `title`, created if there is none. */

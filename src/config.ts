@@ -100,6 +100,8 @@ export const config = {
    * changed for this many hours is moved to the next version instead of blocking the release.
    */
   foreignStaleHours: Number(env("NONA_FOREIGN_STALE_HOURS", "12")),
+  /** A failed issue of the current version blocks the release: it is retried this many times. */
+  versionRetries: Number(env("NONA_VERSION_RETRIES", "3")),
   /** Max issues per version (milestone), not counting its release issue. */
   versionSize: Number(env("NONA_VERSION_SIZE", "6")),
   /** When a step runs out of turns or time, its partial work is kept and a new agent continues it this many times. */
