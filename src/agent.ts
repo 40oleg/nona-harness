@@ -50,6 +50,20 @@ export const NETWORK_TEXT = /ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDO
 
 const BILLING_TEXT = /credit balance is too low|insufficient credits|billing_error/i;
 const READ_ONLY_DENY = ["Edit", "Write", "NotebookEdit"];
+/**
+ * A headless agent that starts a background task (Bash run_in_background, Monitor) ends its turn
+ * waiting for a notification and then sits idle until the agent timeout (seen: ci-fix idle 1h+).
+ * Deny those tools and let foreground commands run long instead.
+ */
+const ALWAYS_DENY = ["Monitor"];
+const AGENT_ENV: Record<string, string> = {
+  CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
+  BASH_MAX_TIMEOUT_MS: String(60 * 60_000),
+};
+
+function deniedTools(o: RunOptions): string[] {
+  return [...ALWAYS_DENY, ...(o.readOnly ? READ_ONLY_DENY : [])];
+}
 
 function oneLine(s: unknown, max = 110): string {
   const t = String(s ?? "").replace(/\s+/g, " ").trim();
@@ -148,10 +162,10 @@ function runCli(o: RunOptions, signal: AbortSignal, t: Tracker): Promise<void> {
     "--max-turns", String(o.maxTurns ?? config.maxTurns),
     "--dangerously-skip-permissions",
     "--settings", JSON.stringify(agentSettings()),
-    ...(o.readOnly ? ["--disallowedTools", READ_ONLY_DENY.join(",")] : []),
+    "--disallowedTools", deniedTools(o).join(","),
   ];
   // Without an API key in the env the CLI falls back to the claude.ai login.
-  const env = { ...process.env };
+  const env = { ...process.env, ...AGENT_ENV };
   delete env.ANTHROPIC_API_KEY;
   delete env.ANTHROPIC_AUTH_TOKEN;
 
