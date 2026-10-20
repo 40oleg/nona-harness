@@ -338,7 +338,8 @@ async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCt
     if (!r.ok) throw new Error(`${label} failed: ${r.text}`);
     return r;
   };
-  const rules = `- Keep resource use low: run only tests relevant to the change, at most ${config.testConcurrency} parallel workers; never the whole suite.
+  const rules = `- This is a fresh worktree without node_modules: run \`npm ci\` before building or testing, and verify the fix locally before committing.
+- Keep resource use low: run only tests relevant to the change, at most ${config.testConcurrency} parallel workers; never the whole suite.
 - Commit with a clear message. Do NOT push and do NOT open a PR.`;
   try {
     if (kind === "conflicts") {
