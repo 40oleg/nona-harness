@@ -53,8 +53,19 @@ export async function ensureLabels(): Promise<void> {
     [labels.failed, "d93f0b"],
     [labels.release, "5319e7"],
   ];
+  // Runs once at startup: a transient GitHub error (HTTP 5xx, network) here used to
+  // abort the whole harness. `--force` makes the call idempotent, so retry it.
   for (const [name, color] of defs) {
-    await gh("label", "create", name, "-R", config.repo, "--color", color, "--force");
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await gh("label", "create", name, "-R", config.repo, "--color", color, "--force");
+        break;
+      } catch (e: any) {
+        const transient = /HTTP 5\d\d|timed out|ECONNRESET|ETIMEDOUT|EAI_AGAIN|connection reset/i.test(e.message);
+        if (!transient || attempt >= 6) throw e;
+        await new Promise((r) => setTimeout(r, Math.min(60, 5 * 2 ** (attempt - 1)) * 1000));
+      }
+    }
   }
 }
 
