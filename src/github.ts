@@ -298,7 +298,26 @@ export interface PrInfo {
 export async function listHarnessPRs(): Promise<PrInfo[]> {
   const prs: PrInfo[] = JSON.parse(await gh("pr", "list", "-R", config.repo, "--state", "open", "--limit", "100",
     "--json", "number,url,headRefName,headRefOid,isDraft,mergeable,mergeStateStatus,createdAt,statusCheckRollup"));
-  return prs.filter((p) => /^nona\/issue-\d+$/.test(p.headRefName));
+  return prs
+    .filter((p) => /^nona\/issue-\d+$/.test(p.headRefName))
+    .map((p) => ({ ...p, statusCheckRollup: latestChecks(p.statusCheckRollup ?? []) }));
+}
+
+/**
+ * The rollup lists a check once per workflow run on the head commit, so a cancelled or failed
+ * run that a later run of the same workflow superseded still shows up next to the new result.
+ * Keep only the newest entry per (workflow, check name), so a re-run that went green counts as green.
+ */
+export function latestChecks(checks: any[]): any[] {
+  const key = (c: any) => c.__typename === "StatusContext" ? `status:${c.context}` : `${c.workflowName ?? ""}\u0000${c.name ?? ""}`;
+  const at = (c: any) => Date.parse(c.startedAt ?? c.completedAt ?? c.createdAt ?? "") || 0;
+  const latest = new Map<string, any>();
+  for (const c of checks) {
+    const k = key(c);
+    const prev = latest.get(k);
+    if (!prev || at(c) >= at(prev)) latest.set(k, c);
+  }
+  return [...latest.values()];
 }
 
 let allowedMethods: string[] | null = null;
