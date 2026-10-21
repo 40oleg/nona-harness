@@ -55,11 +55,20 @@ export async function ensureMilestone(issue: gh.Issue, ilog: IssueLog): Promise<
     }
   }
 
+  // the first free minor version after the latest tag: a far-ahead milestone made by hand (e.g. v0.30.0
+  // for parked work) must not make the harness skip or fill ahead of every version in between
+  const tags = (await gh.listTags()).map(parseVer).filter((v): v is Ver => !!v).sort(cmp);
+  const taken = new Set([...all.map((m) => tagFor(m.title)), ...tags.map(fmt)]);
+  const lastTag = tags[tags.length - 1] ?? [0, 0, 0];
+  let gap: Ver = [lastTag[0], lastTag[1] + 1, 0];
+  while (taken.has(fmt(gap))) gap = [gap[0], gap[1] + 1, 0];
+
   if (!title) {
     const open = all
       .filter((m) => m.state === "open" && parseVer(m.title))
       .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!));
     for (const m of open) {
+      if (cmp(parseVer(m.title)!, gap) > 0) break; // a free version comes first
       const issues = await gh.issuesInMilestone(m.title);
       if (issues.some(isReleaseIssue) || frozen.has(m.title)) continue; // release started → frozen
       // GitHub lists lag behind edits, so also count what we assigned ourselves
@@ -73,12 +82,7 @@ export async function ensureMilestone(issue: gh.Issue, ilog: IssueLog): Promise<
   }
 
   if (!title) {
-    const known = [...(await gh.listTags()), ...all.map((m) => m.title)]
-      .map(parseVer)
-      .filter((v): v is Ver => !!v)
-      .sort(cmp);
-    const last = known[known.length - 1] ?? [0, 0, 0];
-    title = fmt([last[0], last[1] + 1, 0]);
+    title = fmt(gap);
     await gh.createMilestone(title);
     log("info", "versions", `created version ${title}`);
   }
