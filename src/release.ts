@@ -127,7 +127,10 @@ async function milestoneOf(n: number): Promise<string | null> {
 export async function tendCurrentVersion(current: string): Promise<void> {
   if (!config.adoptVersionIssues) return;
   const trusted = await gh.trustedUsers();
-  const open = (await gh.issuesInMilestone(current)).filter((i) => i.state === "OPEN" && !isReleaseIssue(i));
+  const members = (await gh.issuesInMilestone(current)).filter((i) => !isReleaseIssue(i));
+  const open = members.filter((i) => i.state === "OPEN");
+  /** Stale issues claimed by someone else: moved out only if something else in the version can ship. */
+  const stale: { n: number; idleH: number }[] = [];
   for (const i of open) {
     if (i.labels.some((l) => l.name === labels.failed)) {
       await retryFailed(i.number, current);
@@ -154,10 +157,23 @@ export async function tendCurrentVersion(current: string): Promise<void> {
       once(`foreign-${i.number}-${current}`, () => log("info", "versions", `${tag} in ${current} is claimed by someone else (active ${idleH.toFixed(1)}h ago) → waiting for it`, i.number));
       continue;
     }
+    stale.push({ n: i.number, idleH });
+  }
+  if (!stale.length) return;
+  // Moving only helps when the rest of the version can ship. If every issue left in it is a stale
+  // foreign claim, moving them just leaves an empty version behind and repeats the move to the next
+  // one every NONA_FOREIGN_STALE_HOURS - so they stay and the version waits for them.
+  if (members.every((i) => stale.some((s) => s.n === i.number))) {
+    const list = stale.map((s) => `#${s.n}`).join(", ");
+    once(`foreign-only-${current}-${list}`, () =>
+      log("info", "versions", `${current} has only issues claimed by someone else (${list}) → not moving them, waiting`));
+    return;
+  }
+  for (const { n, idleH } of stale) {
     const next = await nextVersion(current);
-    await gh.setMilestone(i.number, next);
-    await gh.comment({ number: i.number } as gh.Issue, `🤖 nona: moved to \`${next}\`: this issue is claimed by someone else and has not moved for ${Math.floor(idleH)} h, and it was holding up the release of \`${current}\`.`).catch(() => {});
-    log("info", "versions", `${tag} moved ${current} → ${next}: claimed by someone else, idle ${Math.floor(idleH)}h`, i.number);
+    await gh.setMilestone(n, next);
+    await gh.comment({ number: n } as gh.Issue, `🤖 nona: moved to \`${next}\`: this issue is claimed by someone else and has not moved for ${Math.floor(idleH)} h, and it was holding up the release of \`${current}\`.`).catch(() => {});
+    log("info", "versions", `#${n} moved ${current} → ${next}: claimed by someone else, idle ${Math.floor(idleH)}h`, n);
   }
 }
 
