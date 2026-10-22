@@ -103,6 +103,7 @@ function resourceRules(): string {
     "- This machine is shared with a person using it. Keep CPU and memory use low.",
     `- Limit parallelism of anything you run to ${n}: e.g. \`node --test --test-concurrency=${n} …\`, \`jest -w ${n}\`, \`vitest --maxWorkers=${n}\`, \`pytest -n ${n}\`, \`make -j${n}\`.`,
     "- Never start two heavy commands at once, and do not leave background processes running when you finish.",
+    "- Stay inside this checkout: never create links or junctions to, install into, or modify files outside the current directory (in particular the harness's own node_modules). If node_modules is missing, run `npm ci` here.",
   ];
   if (config.testPolicy === "targeted") {
     lines.push(
