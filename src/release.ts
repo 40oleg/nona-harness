@@ -448,7 +448,20 @@ export async function manageReleases(base: string): Promise<void> {
 async function releaseVersion(ms: gh.Milestone, tag: string, issues: gh.MilestoneIssue[], tags: string[], base: string): Promise<void> {
   {
     const rel = issues.filter(isReleaseIssue);
-    if (issues.some((i) => !isReleaseIssue(i) && i.state === "OPEN")) return;
+    const leftover = issues.filter((i) => !isReleaseIssue(i) && i.state === "OPEN");
+    const released =
+      leftover.length > 0 && rel.length > 0 && rel.every((i) => i.state !== "OPEN") && !!(await gh.closingMergeCommit(rel[rel.length - 1].number));
+    if (leftover.length && !released) return;
+    if (leftover.length) {
+      // The release PR is already merged, so the content of this version is fixed. Issues put into it
+      // after that (by hand, or a claim moved back) cannot ship in it and must not keep it untagged.
+      const next = await nextVersion(ms.title);
+      for (const i of leftover) {
+        await gh.setMilestone(i.number, next);
+        await gh.comment({ number: i.number } as gh.Issue, `nona: moved to \`${next}\`: the release of \`${ms.title}\` is already merged, so this cannot ship in it.`).catch(() => {});
+        log("info", "release", `#${i.number} moved ${ms.title} -> ${next}: still open after the ${tag} release PR was merged`, i.number);
+      }
+    }
 
     if (rel.length === 0) {
       const prev = tags.map(parseVer).filter((v): v is Ver => !!v && cmp(v, parseVer(tag)!) < 0).sort(cmp).pop();
