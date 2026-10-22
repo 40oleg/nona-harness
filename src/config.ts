@@ -100,6 +100,11 @@ export const config = {
    * changed for this many hours is moved to the next version instead of blocking the release.
    */
   foreignStaleHours: Number(env("NONA_FOREIGN_STALE_HOURS", "12")),
+  /**
+   * Issues of this many versions after the current one may be started while the current one waits
+   * (CI, release build), so free agents are not idle. Merges and releases still go strictly in order.
+   */
+  workAhead: Number(env("NONA_WORK_AHEAD", "2")),
   /** A failed issue of the current version blocks the release: it is retried this many times. */
   versionRetries: Number(env("NONA_VERSION_RETRIES", "3")),
   /** Max issues per version (milestone), not counting its release issue. */

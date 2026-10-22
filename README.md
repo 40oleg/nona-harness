@@ -62,7 +62,7 @@ Rules live in `src/models.ts` — change the tables there to re-route.
 ## Versions, auto-merge and releases
 
 - **Versions are GitHub milestones** (`v0.13.0`). Every queued issue without one gets the nearest open version whose release has not started yet and that has fewer than `NONA_VERSION_SIZE` (6) issues; if there is none, a new next-minor version is created after the latest tag/version. A "Release X" issue goes to version vX.
-- **Versions ship in order.** The *current version* is the lowest open version that is not tagged yet. Only its issues are started and only its PRs are merged; issues and PRs of later versions wait until it is tagged. Releases happen one at a time in the same order.
+- **Versions ship in order.** The *current version* is the lowest open version that is not tagged yet. Only its PRs are merged; its issues are started first, and issues of the next `NONA_WORK_AHEAD` versions may be started early so agents are not idle; issues and PRs of later versions wait until it is tagged. Releases happen one at a time in the same order.
 - **Auto-merge** (`NONA_AUTO_MERGE`): the harness merges its own non-draft PRs when every CI check is green (a PR with no checks after `NONA_NO_CI_WAIT` minutes). Failing CI → an agent fixes it on the branch until it is green (sonnet first, then opus; `NONA_CI_FIX_ATTEMPTS` can cap it); conflicts with the base branch → an agent merges and resolves them; a branch that is just behind is updated. Draft PRs (review not approved) are left for a human.
 - **Auto-release** (`NONA_AUTO_RELEASE`): when every issue of a version is closed, the harness opens a "Release vX" issue (label `<label>:release`). An agent prepares the release PR (version bump, changelog) the same way as the previous release; after it is merged the harness pushes the tag `vX` on the merge commit — which starts a tag-triggered release workflow — and closes the milestone.
 - **Lead time** is measured from the moment an issue was opened until the version containing it is *released* (tagged), not until its PR is merged. When the harness tags a version it logs the median/max lead time, appends one row per issue to `.nona/leadtime.csv` and posts a table on the release issue. `node scripts/leadtime.mjs [owner/repo] [--issues]` reports it for every tagged version from GitHub (release time = tag date).
@@ -158,6 +158,7 @@ To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue tak
 | `NONA_NO_CI_WAIT`       | `10`           | minutes to wait for checks to appear before merging a PR without CI |
 | `NONA_ADOPT_VERSION_ISSUES` | `true`   | issues of the current version without the harness label (trusted author, nobody on them) get it and are worked on |
 | `NONA_FOREIGN_STALE_HOURS` | `12`      | an issue of the current version claimed by someone else and idle this long moves to the next version |
+| `NONA_WORK_AHEAD`       | `2`            | issues of this many later versions may be started while the current one waits; they are merged only in order |
 | `NONA_VERSION_RETRIES`  | `3`            | a failed issue of the current version is re-queued this many times (continuing its branch) |
 | `NONA_VERSION_SIZE`     | `6`            | max issues per version (release issue not counted) |
 | `NONA_AUTO_RELEASE`     | `true`         | release PR → merge → tag → close milestone when a version is complete |

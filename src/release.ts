@@ -113,6 +113,18 @@ export async function currentVersion(): Promise<string | undefined> {
   return undefined;
 }
 
+/** The next `k` open, untagged versions after `current` (issues there may be started early). */
+export async function versionsAhead(current: string, k: number): Promise<string[]> {
+  if (k <= 0) return [];
+  const tags = new Set(await gh.listTags());
+  const cur = parseVer(current)!;
+  return (await gh.listMilestones("open"))
+    .filter((m) => parseVer(m.title) && cmp(parseVer(m.title)!, cur) > 0 && !tags.has(tagFor(m.title)))
+    .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!))
+    .slice(0, k)
+    .map((m) => m.title);
+}
+
 /** Milestone of an issue, cached for a few minutes (one lookup per PR per poll would be too many). */
 const msCache = new Map<number, { title: string | null; at: number }>();
 async function milestoneOf(n: number): Promise<string | null> {

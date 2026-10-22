@@ -7,7 +7,7 @@ import * as gh from "./github.js";
 import { activity, fmtDuration, forIssue, log, logDir, setPhase } from "./log.js";
 import { MODEL } from "./models.js";
 import { runPipeline, StopError } from "./pipeline.js";
-import { currentVersion, ensureMilestone, tendCurrentVersion, maintainPRs, manageReleases, releaseGate, type JobCtx } from "./release.js";
+import { currentVersion, ensureMilestone, isReleaseIssue, tendCurrentVersion, versionsAhead, maintainPRs, manageReleases, releaseGate, type JobCtx } from "./release.js";
 
 const once = process.argv.includes("--once");
 const running = new Map<number, Promise<void>>();
@@ -156,6 +156,8 @@ async function tick(base: string): Promise<void> {
   const issues: gh.Issue[] = [];
   let current = await currentVersion();
   if (current) await tendCurrentVersion(current).catch((e) => log("warn", "versions", `tending ${current} failed: ${e.message}`));
+  // the current version first, then up to NONA_WORK_AHEAD later ones (merged only when their turn comes)
+  const order = current ? [current, ...(await versionsAhead(current, config.workAhead).catch(() => []))] : [];
   for (const i of await gh.listFreeIssues()) {
     if (running.has(i.number)) continue;
     // only work given by trusted users (author, or a trusted "/nona approve" comment)
@@ -169,13 +171,21 @@ async function tick(base: string): Promise<void> {
     // a release waits until every other issue of its version is closed
     if (!(await releaseGate(i, forIssue(i.number)).catch(() => false))) continue;
     // versions ship in order: only issues of the current version are started
-    current ??= i.milestone?.title;
-    if (i.milestone?.title !== current) {
-      skipOnce(`ver-${i.number}-${current}`, () => log("info", "poll", `#${i.number} waits: it is for ${i.milestone?.title ?? "no version"}, current version is ${current}`, i.number));
+    if (!current) {
+      current = i.milestone?.title;
+      if (current) order.push(current);
+    }
+    const title = i.milestone?.title ?? "";
+    // a release is prepared only for the current version (its changelog must follow the previous release)
+    const allowed = isReleaseIssue(i) ? title === current : order.includes(title);
+    if (!allowed) {
+      skipOnce(`ver-${i.number}-${current}`, () => log("info", "poll", `#${i.number} waits: it is for ${title || "no version"}, current version is ${current}`, i.number));
       continue;
     }
     issues.push(i);
   }
+  // current version first, then the next ones in order
+  issues.sort((a, b) => order.indexOf(a.milestone?.title ?? "") - order.indexOf(b.milestone?.title ?? "") || a.number - b.number);
   lastPoll = free > 0 ? `${issues.length} free issue(s)` : `all slots busy, ${issues.length} waiting`;
   if (free <= 0) return;
   if (issues.length) log("info", "poll", `${issues.length} free issue(s), taking ${Math.min(free, issues.length)}`);
