@@ -279,9 +279,21 @@ export interface MilestoneIssue {
   createdAt: string;
 }
 
+/**
+ * Issues (not PRs) of a version, open and closed. Read with the REST issues API by milestone number:
+ * `gh issue list --milestone` now and then came back empty for a version that still had open issues,
+ * and the harness then took the next version as the current one and started its issues.
+ */
 export async function issuesInMilestone(title: string): Promise<MilestoneIssue[]> {
-  return JSON.parse(await gh("issue", "list", "-R", config.repo, "--milestone", title, "--state", "all",
-    "--json", "number,title,state,labels,createdAt", "--limit", "500"));
+  const ms =
+    (await listMilestones("open")).find((m) => m.title === title) ??
+    (await listMilestones("all")).find((m) => m.title === title);
+  if (!ms) return [];
+  const out = await gh(
+    "api", "--paginate", `repos/${config.repo}/issues?milestone=${ms.number}&state=all&per_page=100`,
+    "--jq", ".[] | select(.pull_request == null) | {number, title, state: (.state | ascii_upcase), labels: [.labels[] | {name}], createdAt: .created_at}",
+  );
+  return out.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as MilestoneIssue);
 }
 
 export async function createIssue(title: string, body: string, issueLabels: string[], milestone?: string): Promise<number> {
