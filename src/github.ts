@@ -25,11 +25,14 @@ export async function listFreeIssues(): Promise<Issue[]> {
     `-label:"${labels.failed}"`,
     ...(config.claimLabel ? [`-label:"${config.claimLabel}"`] : []),
     "no:assignee",
+    // oldest first and no small cap: with a long queue the newest issues used to push the current
+    // version's issues out of the list, and the harness sat idle
+    "sort:created-asc",
   ].join(" ");
   const out = await gh(
     "issue", "list", "-R", config.repo,
     "--state", "open", "--search", search,
-    "--json", ISSUE_FIELDS, "--limit", "50",
+    "--json", ISSUE_FIELDS, "--limit", "1000",
   );
   const issues = JSON.parse(out || "[]") as Issue[];
   return issues.sort((a, b) => a.number - b.number);
@@ -39,7 +42,7 @@ export async function listFreeIssues(): Promise<Issue[]> {
 export async function listWip(): Promise<Issue[]> {
   const out = await gh(
     "issue", "list", "-R", config.repo, "--state", "open", "--label", labels.wip,
-    "--json", "number,title,body,url", "--limit", "50",
+    "--json", "number,title,body,url", "--limit", "200",
   );
   return JSON.parse(out || "[]") as Issue[];
 }
