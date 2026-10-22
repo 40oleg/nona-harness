@@ -488,6 +488,6 @@ async function releaseVersion(ms: gh.Milestone, tag: string, issues: gh.Mileston
     await gh.closeMilestone(ms.number);
     await gh.comment({ number: last.number } as gh.Issue, `🤖 nona tagged \`${tag}\` at ${sha.slice(0, 7)}; the release workflow takes it from here. Version \`${ms.title}\` closed.`).catch(() => {});
     log("info", "release", `🚀 tagged ${tag} at ${sha.slice(0, 7)} and closed version ${ms.title}`, last.number);
-    await reportLeadTime(tag, Date.now(), issues.filter((i) => !isReleaseIssue(i)), last.number);
+    await reportLeadTime(tag, Date.now(), issues.filter((i) => !isReleaseIssue(i) && i.state !== "OPEN"), last.number);
   }
 }
