@@ -2,7 +2,7 @@ import { constants as osConstants, hostname, setPriority } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { NETWORK_TEXT, type AuthMode } from "./agent.js";
 import { config } from "./config.js";
-import { commitsAhead, createWorkspace, diffStat, ensureClone, push, removeWorkspace } from "./git.js";
+import { changedFiles, commitsAhead, createWorkspace, diffStat, ensureClone, push, removeWorkspace } from "./git.js";
 import * as gh from "./github.js";
 import { activity, fmtDuration, forIssue, log, logDir, setPhase } from "./log.js";
 import { MODEL } from "./models.js";
@@ -72,7 +72,11 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
     ilog.info(`diff:\n${await diffStat(ws)}`);
     await push(ws);
     // An interrupted run may already have opened the PR.
-    const prUrl = (await gh.findOpenPR(ws.branch)) ?? (await gh.openPR(issue, ws.branch, base, out.body, out.draft));
+    const ci = gh.ciLabels(issue, await changedFiles(ws).catch(() => []));
+    if (ci.length) ilog.info(`CI labels: ${ci.join(", ")}`);
+    const existing = await gh.findOpenPR(ws.branch);
+    if (existing) await gh.addPRLabels(existing, ci);
+    const prUrl = existing ?? (await gh.openPR(issue, ws.branch, base, out.body, out.draft, ci));
     await gh.markDone(issue, prUrl);
     doneCount++;
     ilog.info(`✔ ${out.draft ? "draft " : ""}PR ${prUrl}`);

@@ -190,9 +190,33 @@ export async function defaultBranch(): Promise<string> {
 /** Labels a pull request takes over from its issue (AGENTS.md: the PR has its issue's type label). */
 const PR_LABELS = new Set(["bug", "enhancement", "documentation", "complex"]);
 
-export async function openPR(issue: Issue, branch: string, base: string, body: string, draft = false): Promise<string> {
+/**
+ * CI labels a pull request needs (AGENTS.md, #353, #372): `full-ci` when it touches code
+ * generation or runtime of a target other than linux-x64/win32-x64, the loaders, self-hosting
+ * or packaging, or when its issue asks for the label; `gc-stress` when it touches the collector,
+ * allocation or GC roots, or its issue asks for it. Without them the platform suites never run on
+ * the PR and a fix for a red `main` merges untested.
+ */
+export function ciLabels(issue: Issue, files: string[]): string[] {
+  const text = `${issue.title}\n${issue.body ?? ""}`;
+  const asks = (label: string) => new RegExp("`" + label + "`|\\b" + label + " label", "i").test(text);
+  const fullCi = /^(src\/backend\/(arm64|bsd|darwin|macho)\/|src\/.*loader|scripts\/(bootstrap-selfhost|verify-selfhost|native-cli-smoke|package-native-cli)|tests\/selfhost-|\.github\/workflows\/(self-hosting|native-platforms|release)\.yml|package(-lock)?\.json$)/;
+  const gcStress = /^src\/runtime\/(gc|memory|heap-layout|roots?|alloc[a-z-]*)\.ts$/;
+  const out: string[] = [];
+  if (asks("full-ci") || files.some((f) => fullCi.test(f))) out.push("full-ci");
+  if (asks("gc-stress") || files.some((f) => gcStress.test(f))) out.push("gc-stress");
+  return out;
+}
+
+/** Add labels to an existing PR (best effort; a missing label must not fail publishing). */
+export async function addPRLabels(prUrl: string, add: string[]): Promise<void> {
+  if (add.length === 0) return;
+  await gh("pr", "edit", prUrl, "-R", config.repo, ...add.flatMap((l) => ["--add-label", l])).catch(() => {});
+}
+
+export async function openPR(issue: Issue, branch: string, base: string, body: string, draft = false, extraLabels: string[] = []): Promise<string> {
   // the PR takes the type label and the milestone (version) of its issue
-  const prLabels = (issue.labels ?? []).map((l) => l.name).filter((l) => PR_LABELS.has(l));
+  const prLabels = [...(issue.labels ?? []).map((l) => l.name).filter((l) => PR_LABELS.has(l)), ...extraLabels];
   const milestone = issue.milestone?.title;
   return gh(
     "pr", "create", "-R", config.repo,

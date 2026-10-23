@@ -91,6 +91,11 @@ export async function diffStat(ws: Workspace): Promise<string> {
   return git(ws.dir, "diff", "--stat", `origin/${ws.base}...HEAD`);
 }
 
+/** Paths the branch changes relative to base. */
+export async function changedFiles(ws: Workspace): Promise<string[]> {
+  return (await git(ws.dir, "diff", "--name-only", `origin/${ws.base}...HEAD`)).split(/\r?\n/).filter(Boolean);
+}
+
 /** One line per commit + diffstat of what the branch already has on top of base. */
 export async function priorWork(ws: Workspace): Promise<string> {
   const logs = await git(ws.dir, "log", "--format=%h %ad %s", "--date=format:%Y-%m-%d %H:%M", `origin/${ws.base}..HEAD`);
