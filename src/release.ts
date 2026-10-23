@@ -292,6 +292,12 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
     if (!current || ms !== current) {
       once(`hold-${pr.number}-${ms}-${current}`, () =>
         log("info", tag, `PR ${pr.url} is for ${ms ?? "no version"}, current version is ${current ?? "none"} → waiting`, n));
+      // a later version's CI would take the shared runners from the current version's PRs: cancel it now,
+      // it is re-run (see the cancelled-CI re-run below) once this PR's version becomes current
+      if (ms && current && (pr.statusCheckRollup ?? []).some(gh.isPending)) {
+        const k = await gh.cancelPending(pr.headRefOid).catch((e) => (log("warn", tag, `cancelling CI failed: ${e.message}`, n), 0));
+        if (k) log("info", tag, `PR ${pr.url}: cancelled ${k} CI run(s) until ${ms} is current`, n);
+      }
       continue;
     }
     if (Date.now() - (recentPush.get(n) ?? 0) < pushGraceMs()) continue; // just pushed: checks still describe the old head

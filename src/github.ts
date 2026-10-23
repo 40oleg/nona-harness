@@ -414,6 +414,18 @@ export async function rerunCancelled(sha: string): Promise<number> {
   return n;
 }
 
+/** Cancel the queued or running workflow runs of a commit; returns how many were cancelled. */
+export async function cancelPending(sha: string): Promise<number> {
+  const runs = JSON.parse(await gh("run", "list", "-R", config.repo, "--commit", sha, "--limit", "50", "--json", "databaseId,status"));
+  let n = 0;
+  for (const r of runs) {
+    if (r.status === "completed") continue;
+    await gh("run", "cancel", String(r.databaseId), "-R", config.repo).catch(() => {});
+    n++;
+  }
+  return n;
+}
+
 export function isPending(c: any): boolean {
   if (c.__typename === "StatusContext") return ["PENDING", "EXPECTED"].includes(String(c.state).toUpperCase());
   return String(c.status ?? "").toUpperCase() !== "COMPLETED";
