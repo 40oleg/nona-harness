@@ -167,7 +167,10 @@ export async function tendCurrentVersion(current: string): Promise<void> {
       log("info", "versions", `${tag} adopted: open in current version ${current} with nobody on it`, i.number);
       continue;
     }
-    const last = Math.max(m.updatedAt, await gh.lastPRActivity(i.number).catch(() => 0));
+    // with an open PR, the PR's activity is what counts: the issue's own update time is bumped by the
+    // harness itself every time it moves the issue, which kept #368 "fresh" and stalled each release 12 h
+    const prAt = await gh.lastPRActivity(i.number).catch(() => 0);
+    const last = prAt > 0 ? prAt : m.updatedAt;
     const idleH = (Date.now() - last) / 3_600_000;
     if (idleH < config.foreignStaleHours) {
       once(`foreign-${i.number}-${current}`, () => log("info", "versions", `${tag} in ${current} is claimed by someone else (active ${idleH.toFixed(1)}h ago) → waiting for it`, i.number));
