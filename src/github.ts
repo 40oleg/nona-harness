@@ -14,7 +14,8 @@ export interface Issue {
 
 const ISSUE_FIELDS = "number,title,body,url,labels,milestone,author";
 
-const gh = (...args: string[]) => sh("gh", args);
+/** GitHub calls never take minutes; a hung one (dropped connection) is killed and retried next poll. */
+const gh = (...args: string[]) => sh("gh", args, undefined, 3 * 60_000);
 
 /** Open issues with the harness label that nobody is working on yet. */
 export async function listFreeIssues(): Promise<Issue[]> {

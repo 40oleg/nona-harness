@@ -46,7 +46,7 @@ function agentSettings(): Record<string, unknown> {
 }
 
 /** Transient connectivity failures: retry later instead of failing the issue. */
-export const NETWORK_TEXT = /ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up|Can't reach the API server|error connecting to api\.github\.com|Could not resolve host|TLS handshake timeout|unable to access 'https:\/\/github\.com|network is unreachable|getaddrinfo/i;
+export const NETWORK_TEXT = /ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up|Can't reach the API server|error connecting to api\.github\.com|Could not resolve host|TLS handshake timeout|unable to access 'https:\/\/github\.com|network is unreachable|getaddrinfo|timed out after \d+s \(network/i;
 
 const BILLING_TEXT = /credit balance is too low|insufficient credits|billing_error/i;
 const READ_ONLY_DENY = ["Edit", "Write", "NotebookEdit"];
