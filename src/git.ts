@@ -66,8 +66,19 @@ export function removeWorkspace(ws: Workspace): Promise<void> {
   });
 }
 
+/**
+ * Agents sometimes switch to a branch of their own (e.g. following the target repo's branch naming)
+ * and commit there. Point the harness branch at the current HEAD and check it out again, keeping
+ * the working tree, so the commits are not lost when the harness pushes its own branch.
+ */
+export async function reattach(ws: Workspace): Promise<void> {
+  const current = (await git(ws.dir, "rev-parse", "--abbrev-ref", "HEAD").catch(() => "")).trim();
+  if (current !== ws.branch) await git(ws.dir, "checkout", "-B", ws.branch);
+}
+
 /** Commit anything the agent left uncommitted. Returns true if something was committed. */
 export async function commitAll(ws: Workspace, message: string): Promise<boolean> {
+  await reattach(ws);
   const status = await git(ws.dir, "status", "--porcelain");
   if (!status) return false;
   await git(ws.dir, "add", "-A");
@@ -78,6 +89,7 @@ export async function commitAll(ws: Workspace, message: string): Promise<boolean
 
 /** Number of commits on the branch beyond base. */
 export async function commitsAhead(ws: Workspace): Promise<number> {
+  await reattach(ws);
   return Number(await git(ws.dir, "rev-list", "--count", `origin/${ws.base}..HEAD`));
 }
 
@@ -115,6 +127,7 @@ export async function pushProgress(ws: Workspace): Promise<void> {
 }
 
 export async function push(ws: Workspace): Promise<void> {
+  await reattach(ws);
   await git(ws.dir, "push", "--force", "-u", "origin", ws.branch);
 }
 
