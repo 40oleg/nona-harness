@@ -113,6 +113,8 @@ export const config = {
   stepContinuations: Number(env("NONA_STEP_CONTINUATIONS", "2")),
   /** Pause after a network failure (GitHub / API unreachable), minutes. */
   networkPauseMin: Number(env("NONA_NETWORK_PAUSE", "5")),
+  /** Windows: keep the computer from sleeping on idle while the harness runs. */
+  preventSleep: env("NONA_PREVENT_SLEEP", "true") === "true",
   /** Claude Code CLI used in subscription mode. */
   claudeBin: env("NONA_CLAUDE_BIN", "claude"),
   /** Pause after hitting a subscription limit when the reset time is unknown. */

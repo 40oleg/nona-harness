@@ -166,6 +166,7 @@ To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue tak
 | `NONA_GIT_AUTHOR`       | `nona <…>`     | author/committer of every commit, `Name <email>` |
 | `NONA_AGENT_ATTRIBUTION`| `false`        | let agents add Co-Authored-By / session trailers |
 | `NONA_MODEL_*`          | aliases        | model id per tier: `HAIKU`, `SONNET`, `OPUS`, `FABLE` |
+| `NONA_PREVENT_SLEEP`    | `true`         | Windows: keep the computer from sleeping on idle while the harness runs (lid close / Sleep still work) |
 | `NONA_CLAUDE_BIN`       | `claude`       | CLI used in subscription mode |
 | `NONA_WORKDIR`          | `.nona`        | `repos/<owner>__<name>/` (clone + worktrees) and `logs/` |
 

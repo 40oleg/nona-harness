@@ -1,4 +1,5 @@
 import { constants as osConstants, hostname, setPriority } from "node:os";
+import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { NETWORK_TEXT, type AuthMode } from "./agent.js";
 import { config } from "./config.js";
@@ -232,6 +233,26 @@ function lowerPriority(): void {
   }
 }
 
+/**
+ * Keep Windows from going to sleep on idle while the harness runs (on battery the laptop slept after
+ * 15 min and froze agents, CI fixes and merges for hours). Closing the lid or choosing Sleep still
+ * works. A helper process holds ES_SYSTEM_REQUIRED and dies with the harness.
+ */
+function preventSleep(): void {
+  if (process.platform !== "win32" || !config.preventSleep) return;
+  const ps = `Add-Type -Name P -Namespace W -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);';` +
+    `[W.P]::SetThreadExecutionState([uint32]2147483649) | Out-Null; while ($true) { Start-Sleep 3600 }`;
+  try {
+    const child = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { stdio: "ignore", windowsHide: true });
+    child.on("error", (e) => log("warn", "nona", `could not keep the computer awake: ${e.message}`));
+    const stop = () => { try { child.kill(); } catch { /* already gone */ } };
+    process.on("exit", stop);
+    log("info", "nona", "keeping the computer awake while running (NONA_PREVENT_SLEEP=false to allow sleep)");
+  } catch (e: any) {
+    log("warn", "nona", `could not keep the computer awake: ${e.message}`);
+  }
+}
+
 function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -279,6 +300,7 @@ async function githubHeartbeat(): Promise<void> {
 
 async function main(): Promise<void> {
   lowerPriority();
+  preventSleep();
   log("info", "nona", `repo=${config.repo} label=${config.label} parallel=${config.maxParallel} auth=${config.auth} mode=${mode} review=${config.review}`);
   log("info", "nona", `resources: priority=${config.priority} tests=${config.testPolicy} test-concurrency=${config.testConcurrency}`);
   log("info", "nona", `github status: every ${config.ghHeartbeatMin} min, wip issues older than ${config.staleMin} min are taken over`);
