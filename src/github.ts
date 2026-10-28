@@ -432,8 +432,18 @@ export async function rerunCancelled(sha: string): Promise<number> {
   for (const r of runs) if (!latest.has(r.workflowName)) latest.set(r.workflowName, r);
   let n = 0;
   for (const r of latest.values()) {
-    if (r.conclusion !== "cancelled") continue;
-    await gh("run", "rerun", String(r.databaseId), "-R", config.repo);
+    if (r.conclusion === "cancelled") {
+      await gh("run", "rerun", String(r.databaseId), "-R", config.repo);
+      n++;
+      continue;
+    }
+    // a run whose only bad jobs were cancelled (e.g. "The job was not acquired by Runner") concludes
+    // "failure", not "cancelled": re-run just its failed/cancelled jobs
+    if (r.conclusion !== "failure") continue;
+    const jobs: any[] = JSON.parse(await gh("run", "view", String(r.databaseId), "-R", config.repo, "--json", "jobs")).jobs ?? [];
+    const bad = jobs.filter((j) => ["failure", "cancelled", "timed_out", "startup_failure"].includes(String(j.conclusion)));
+    if (!bad.length || !bad.every((j) => j.conclusion === "cancelled")) continue;
+    await gh("run", "rerun", String(r.databaseId), "-R", config.repo, "--failed");
     n++;
   }
   return n;
