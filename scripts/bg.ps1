@@ -9,6 +9,8 @@ param(
 )
 $root = Split-Path -Parent $PSScriptRoot
 $log = Join-Path $root ".nona\logs\nona.log"
+# stderr of the hidden process: crashes that never reach nona.log
+$err = Join-Path $root ".nona\logs\bg-stderr.log"
 
 # only this checkout's harness: another clone (e.g. a branch checkout elsewhere)
 # may run its own instance and must not count as, or be stopped as, this one
@@ -35,7 +37,7 @@ function Stop-Harness {
 function Start-Harness {
   if (@(Get-Harness).Count) { "already running (pid $((Get-Harness).ProcessId -join ', '))"; return }
   $envSet = if ($Parallel -gt 0) { "`$env:NONA_MAX_PARALLEL='$Parallel'; " } else { "" }
-  $cmd = "${envSet}Set-Location '$root'; npm start *> `$null"
+  $cmd = "${envSet}Set-Location '$root'; npm start 1> `$null 2>> '$err'"
   Start-Process powershell -WindowStyle Hidden -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $cmd
   Start-Sleep 8
   if (@(Get-Harness).Count) { "started in background (pid $((Get-Harness).ProcessId -join ', ')); logs: npm run logs" }
@@ -50,5 +52,6 @@ switch ($Action) {
     $p = @(Get-Harness)
     if ($p.Count) { "running (pid $($p.ProcessId -join ', '))" } else { "not running" }
     if (Test-Path $log) { Get-Content $log -Tail 5 -Encoding UTF8 }
+    if ((Test-Path $err) -and (Get-Item $err).Length) { "--- $err (last lines)"; Get-Content $err -Tail 5 }
   }
 }
