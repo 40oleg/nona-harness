@@ -12,7 +12,7 @@ mock.module("../src/sh.ts", { namedExports: {
     assert.ok(responses.length, `unexpected request ${args.join(" ")}`);
     const next = responses.shift();
     if (next instanceof Error) throw next;
-    return JSON.stringify(next);
+    return typeof next === "string" ? next : JSON.stringify(next);
   },
 } });
 const github = await import("../src/github.js");
@@ -47,4 +47,22 @@ test("malformed tag or workflow metadata cannot become successful release eviden
   await assert.rejects(github.tagCommit("v0.34.0"), /tag|commit|SHA/i);
   responses = [{ workflow_runs: null }];
   await assert.rejects(github.releaseWorkflowRuns("a".repeat(40)), /workflow/i);
+});
+
+test("missing requested milestone is unavailable evidence rather than an empty issue list", async () => {
+  responses = [[], []];
+  await assert.rejects(github.issuesInMilestone("v0.34.0"), /milestone.*v0\.34\.0/i);
+});
+for (const [name, counts] of [
+  ["populated", { open_issues: 1, closed_issues: 0 }],
+  ["unknown", { open_issues: undefined, closed_issues: 0 }],
+] as const) {
+  test(`empty issue response cannot prove a milestone with ${name} counters empty`, async () => {
+    responses = [[{ number: 28, title: "v0.34.0", state: "open", ...counts }], ""];
+    await assert.rejects(github.issuesInMilestone("v0.34.0"), /milestone.*v0\.34\.0/i);
+  });
+}
+test("explicit zero milestone counters permit a genuinely empty issue response", async () => {
+  responses = [[{ number: 28, title: "v0.34.0", state: "open", open_issues: 0, closed_issues: 0 }], ""];
+  assert.deepEqual(await github.issuesInMilestone("v0.34.0"), []);
 });

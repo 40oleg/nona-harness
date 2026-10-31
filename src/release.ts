@@ -98,19 +98,45 @@ export async function ensureMilestone(issue: gh.Issue, ilog: IssueLog): Promise<
 }
 
 const requiresReleaseEvidence = (title: string) => cmp(parseVer(title)!, parseVer(config.releaseEnforcementFloor)!) >= 0;
+const isReleaseAnchor = (title: string) => config.releaseEnforcementFloorConfigured && tagFor(title) === tagFor(config.releaseEnforcementFloor);
+
+/** Missing known versions hold their place; inspect them only when earlier versions are finished. */
+function* orderedMilestones(milestones: gh.Milestone[], tags: Iterable<string>): Generator<gh.Milestone> {
+  const versions: { title: string; milestone?: gh.Milestone }[] = milestones
+    .filter((ms) => parseVer(ms.title) && (ms.state === "open" || requiresReleaseEvidence(ms.title)))
+    .map((milestone) => ({ title: milestone.title, milestone }));
+  const known = new Set(versions.map((version) => tagFor(version.title)));
+  const required = [...tags].filter((tag) => parseVer(tag) && requiresReleaseEvidence(tag)).map(tagFor);
+  if (config.releaseEnforcementFloorConfigured) required.push(tagFor(config.releaseEnforcementFloor));
+  for (const title of required) {
+    if (known.has(title)) continue;
+    versions.push({ title });
+    known.add(title);
+  }
+  versions.sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!));
+  for (const version of versions) {
+    if (!version.milestone) throw new Error(`Milestone ${version.title} is unavailable; cannot verify release completion`);
+    yield version.milestone;
+  }
+}
+
+/** An empty members response cannot override populated or unavailable snapshot counters. */
+function verifyMilestoneMembers(ms: gh.Milestone, issues: gh.MilestoneIssue[]): void {
+  if (issues.length === 0 && (ms.open_issues !== 0 || ms.closed_issues !== 0))
+    throw new Error(`Milestone ${ms.title} returned no issues without verified zero snapshot counters`);
+}
 
 /** The oldest unfinished version, including prematurely closed milestones at the enforcement floor. */
 export async function currentVersion(): Promise<string | undefined> {
   const tags = new Set(await gh.listTags());
-  const versions = (await gh.listMilestones("all"))
-    .filter((m) => parseVer(m.title) && (m.state === "open" || requiresReleaseEvidence(m.title)))
-    .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!));
+  const versions = orderedMilestones(await gh.listMilestones("all"), tags);
   for (const m of versions) {
     const strict = requiresReleaseEvidence(m.title);
     const tagged = tags.has(tagFor(m.title));
     if (!strict && tagged) continue; // historical compatibility before the explicit floor
     const issues = await gh.issuesInMilestone(m.title);
-    if (issues.length === 0 && !assigned.has(m.title) && m.state === "open" && !tagged) continue;
+    verifyMilestoneMembers(m, issues);
+    if (issues.length === 0 && !assigned.has(m.title) && m.state === "open" && !tagged && !isReleaseAnchor(m.title)) continue;
     if (strict && tagged) {
       const status = await readReleaseStatus(tagFor(m.title));
       if (status.complete && m.state === "closed" && !issues.some((i) => i.state === "OPEN")) continue;
@@ -402,9 +428,7 @@ function releaseBody(tag: string, prev: string | undefined, milestone: string): 
  */
 export async function manageReleases(base: string): Promise<void> {
   const tags = await gh.listTags();
-  const versions = (await gh.listMilestones("all"))
-    .filter((m) => parseVer(m.title) && (m.state === "open" || requiresReleaseEvidence(m.title)))
-    .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!));
+  const versions = orderedMilestones(await gh.listMilestones("all"), tags);
   for (const ms of versions) {
     const tag = tagFor(ms.title);
     const strict = requiresReleaseEvidence(ms.title);
@@ -413,7 +437,8 @@ export async function manageReleases(base: string): Promise<void> {
       continue;
     }
     const issues = await gh.issuesInMilestone(ms.title);
-    if (issues.length === 0 && ms.state === "open" && !tags.includes(tag)) continue;
+    verifyMilestoneMembers(ms, issues);
+    if (issues.length === 0 && ms.state === "open" && !tags.includes(tag) && !isReleaseAnchor(ms.title)) continue;
     if (strict && tags.includes(tag)) {
       const status = await readReleaseStatus(tag);
       if (!status.complete || issues.some((i) => i.state === "OPEN")) {

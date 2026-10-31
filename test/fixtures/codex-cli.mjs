@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 
 let input = "";
@@ -14,7 +14,9 @@ emit({ type: "turn.started" });
 if (request.scenario === "wait") {
   if (request.descendant) {
     const descendant = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore", windowsHide: true });
-    writeFileSync(request.descendant, String(descendant.pid));
+    const ready = request.descendant + ".tmp";
+    writeFileSync(ready, String(descendant.pid));
+    renameSync(ready, request.descendant);
   }
   emit({ type: "item.started", item: { id: "work", type: "command_execution", command: "fixture-only", status: "in_progress" } });
   setInterval(() => {}, 1000);

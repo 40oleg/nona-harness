@@ -26,6 +26,7 @@ test("default startup grants no work-ahead", () => {
   const result = load();
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).workAhead, 0);
+  assert.equal(JSON.parse(result.stdout).releaseEnforcementFloorConfigured, false);
 });
 for (const overrides of [
   { NONA_RELEASE_ENFORCEMENT_FLOOR: "latest" },
@@ -47,6 +48,7 @@ test("committed Nona settings configure all nine required uploads and the histor
   assert.equal(result.status, 0, result.stderr);
   const settings = JSON.parse(result.stdout);
   assert.equal(settings.releaseEnforcementFloor, "v0.34.0");
+  assert.equal(settings.releaseEnforcementFloorConfigured, true);
   assert.equal(settings.releaseWorkflow, "release.yml");
   assert.deepEqual(settings.releaseRequiredAssets, [
     "nona-{version}-win32-x64.zip", "nona-{version}-linux-x64.tar.gz",

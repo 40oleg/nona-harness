@@ -313,12 +313,15 @@ export async function issuesInMilestone(title: string): Promise<MilestoneIssue[]
   const ms =
     (await listMilestones("open")).find((m) => m.title === title) ??
     (await listMilestones("all")).find((m) => m.title === title);
-  if (!ms) return [];
+  if (!ms) throw new Error(`Requested milestone ${title} is unavailable; cannot verify its issues`);
   const out = await gh(
     "api", "--paginate", `repos/${config.repo}/issues?milestone=${ms.number}&state=all&per_page=100`,
     "--jq", ".[] | select(.pull_request == null) | {number, title, state: (.state | ascii_upcase), labels: [.labels[] | {name}], createdAt: .created_at}",
   );
-  return out.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as MilestoneIssue);
+  const issues = out.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as MilestoneIssue);
+  if (issues.length === 0 && (ms.open_issues !== 0 || ms.closed_issues !== 0))
+    throw new Error(`Milestone ${title} returned no issues without verified zero counters`);
+  return issues;
 }
 
 export async function createIssue(title: string, body: string, issueLabels: string[], milestone?: string): Promise<number> {

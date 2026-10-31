@@ -30,6 +30,7 @@ if (!["auto", "api", "subscription"].includes(auth)) {
 
 const workAhead = Number(env("NONA_WORK_AHEAD", "0"));
 if (workAhead !== 0) throw new Error("NONA_WORK_AHEAD must be 0: finish the current release before starting another milestone");
+const releaseEnforcementFloorConfigured = process.env.NONA_RELEASE_ENFORCEMENT_FLOOR !== undefined;
 const releaseEnforcementFloor = env("NONA_RELEASE_ENFORCEMENT_FLOOR", "v0.0.0");
 if (!/^v?\d+\.\d+\.\d+$/.test(releaseEnforcementFloor))
   throw new Error("NONA_RELEASE_ENFORCEMENT_FLOOR must be a version such as v0.34.0");
@@ -100,6 +101,8 @@ export const config = {
   autoRelease: env("NONA_AUTO_RELEASE", "true") === "true",
   /** Before this version, historical tagged releases retain the old completion convention. */
   releaseEnforcementFloor,
+  /** An explicitly configured floor is a known release anchor; the generic fallback is only a threshold. */
+  releaseEnforcementFloorConfigured,
   /** Tag-push workflow required to succeed on the peeled tag commit. */
   releaseWorkflow,
   /** Exact uploaded asset names; {tag} includes v, {version} does not. */
