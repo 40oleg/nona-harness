@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, before, test } from "node:test";
+import { after, before, mock, test } from "node:test";
 import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -31,6 +31,13 @@ function run(scenario: string, extras: Record<string, unknown> = {}, options: Re
     cwd: directory, model: "", mode: "codex" as any,
     signal: new AbortController().signal, ...options,
   });
+}
+function isSafeDescendantPid(pid: number): boolean {
+  return Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid;
+}
+function signalDescendant(pid: number, signal?: NodeJS.Signals | number): boolean {
+  assert.ok(isSafeDescendantPid(pid), "refusing to signal an invalid or self PID");
+  return process.kill(pid, signal);
 }
 
 test("Codex provider returns final text and real token usage without a fabricated dollar cost", async () => {
@@ -99,24 +106,47 @@ test("Codex unsupported model participates in the existing model fallback", asyn
   assert.equal(result.ok, false);
   assert.equal(result.error, "model_not_found");
 });
+test("incomplete or invalid PID-file contents never reach native process signalling", () => {
+  const sent: { pid: number; signal?: string | number }[] = [];
+  const kill = mock.method(process, "kill", (pid: number, signal?: string | number) => { sent.push({ pid, signal }); return true; });
+  try {
+    for (const contents of ["", "0", "not-a-pid", "-1", "1.5", String(process.pid), String(Number.MAX_SAFE_INTEGER + 1)]) {
+      try { signalDescendant(Number(contents), 0); } catch { /* rejected before signalling */ }
+    }
+    assert.deepEqual(sent, [], "an empty read becomes PID 0; no unsafe PID may reach process.kill");
+    const validPid = process.pid + 1;
+    signalDescendant(validPid, 0);
+    assert.deepEqual(sent, [{ pid: validPid, signal: 0 }], "valid descendant probes must reach the native boundary");
+  } finally {
+    kill.mock.restore();
+  }
+});
 test("Codex abort terminates the real child and its descendant", async () => {
   const descendant = join(directory, "descendant.pid");
   const controller = new AbortController();
   const pending = run("wait", { descendant }, { signal: controller.signal });
-  for (let attempt = 0; attempt < 100 && !existsSync(descendant); attempt++) await pause(20);
-  assert.ok(existsSync(descendant), "fixture child must be running before abort");
-  const pid = Number(readFileSync(descendant, "utf8"));
+  let pid: number | undefined;
   try {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (existsSync(descendant)) {
+        const candidate = Number(readFileSync(descendant, "utf8"));
+        if (isSafeDescendantPid(candidate)) { pid = candidate; break; }
+      }
+      await pause(20);
+    }
+    assert.ok(pid !== undefined, "fixture child must publish a valid positive non-self PID before abort");
     controller.abort();
     const result = await pending;
     assert.equal(result.ok, false);
     for (let attempt = 0; attempt < 100; attempt++) {
-      try { process.kill(pid, 0); } catch { return; }
+      try { signalDescendant(pid, 0); } catch { return; }
       await pause(20);
     }
     assert.fail("Codex descendant survived cancellation");
   } finally {
-    try { process.kill(pid); } catch {}
+    controller.abort();
+    await pending.catch(() => {});
+    if (pid !== undefined) try { signalDescendant(pid); } catch {}
   }
 });
 test("Codex timeout returns failure and the timeout marker", async () => {
