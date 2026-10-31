@@ -324,6 +324,13 @@ export async function issuesInMilestone(title: string): Promise<MilestoneIssue[]
   return issues;
 }
 
+/** REST issues include PRs; counters and issue-only lists cannot prove there is no open member. */
+export async function milestoneHasNoOpenMembers(number: number): Promise<boolean> {
+  const members = JSON.parse(await gh("api", `repos/${config.repo}/issues?milestone=${number}&state=open&per_page=1`));
+  if (!Array.isArray(members)) throw new Error(`Invalid open milestone member metadata for ${number}`);
+  return members.length === 0;
+}
+
 export async function createIssue(title: string, body: string, issueLabels: string[], milestone?: string): Promise<number> {
   const url = await gh("issue", "create", "-R", config.repo, "--title", title, "--body", body,
     ...issueLabels.flatMap((l) => ["--label", l]), ...(milestone ? ["--milestone", milestone] : []));

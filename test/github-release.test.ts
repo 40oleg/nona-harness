@@ -66,3 +66,22 @@ test("explicit zero milestone counters permit a genuinely empty issue response",
   responses = [[{ number: 28, title: "v0.34.0", state: "open", open_issues: 0, closed_issues: 0 }], ""];
   assert.deepEqual(await github.issuesInMilestone("v0.34.0"), []);
 });
+test("completion membership query explicitly proves empty using bounded REST data that includes PRs", async () => {
+  responses = [[]];
+  assert.equal(await github.milestoneHasNoOpenMembers(28), true);
+  assert.deepEqual(requests, [["api", "repos/40oleg/github-fixture/issues?milestone=28&state=open&per_page=1"]]);
+});
+test("an open PR prevents the completion membership query from proving empty", async () => {
+  responses = [[{ number: 611, state: "open", pull_request: { url: "https://api.github.com/repos/40oleg/github-fixture/pulls/611" } }]];
+  assert.equal(await github.milestoneHasNoOpenMembers(28), false);
+});
+for (const response of [null, { items: [] }, "not-json"]) {
+  test(`malformed open membership response ${JSON.stringify(response)} is unavailable evidence`, async () => {
+    responses = [response];
+    await assert.rejects(github.milestoneHasNoOpenMembers(28));
+  });
+}
+test("unavailable open membership response propagates to the completion caller", async () => {
+  responses = [new Error("gh api unavailable (HTTP 503)")];
+  await assert.rejects(github.milestoneHasNoOpenMembers(28), /503/);
+});
