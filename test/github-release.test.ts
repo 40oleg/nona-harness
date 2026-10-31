@@ -37,15 +37,57 @@ test("missing release is incomplete while unavailable release metadata propagate
   responses = [new Error("gh api failed: unavailable (HTTP 503)")];
   await assert.rejects(github.releaseForTag("v0.34.0"), /503/);
 });
+const successfulWorkflowRun = { id: 10, run_attempt: 1, run_started_at: "2026-10-31T01:00:00Z", head_sha: "a".repeat(40), head_branch: "v0.34.0", event: "push", status: "completed", conclusion: "success" };
+
 test("release workflow query is bounded and scoped to configured workflow, push event and commit", async () => {
-  responses = [{ workflow_runs: [{ id: 10, run_attempt: 1, run_started_at: "2026-10-31T01:00:00Z", head_sha: "a".repeat(40), head_branch: "v0.34.0", event: "push", status: "completed", conclusion: "success" }] }];
+  responses = [{ total_count: 1, workflow_runs: [successfulWorkflowRun] }];
   assert.equal((await github.releaseWorkflowRuns("a".repeat(40)))[0].id, 10);
   assert.equal(requests[0][1], `repos/40oleg/github-fixture/actions/workflows/release.yml/runs?head_sha=${"a".repeat(40)}&event=push&per_page=100`);
 });
+test("complete empty workflow evidence is returned without another API request", async () => {
+  responses = [{ total_count: 0, workflow_runs: [] }];
+  assert.deepEqual(await github.releaseWorkflowRuns("a".repeat(40)), []);
+  assert.equal(requests.length, 1);
+});
+
+test("a complete workflow page at the 100-run bound is accepted", async () => {
+  responses = [{ total_count: 100, workflow_runs: Array.from({ length: 100 }, (_, i) => ({ ...successfulWorkflowRun, id: i + 1 })) }];
+  assert.equal((await github.releaseWorkflowRuns("a".repeat(40))).length, 100);
+  assert.equal(requests.length, 1);
+});
+
+for (const [name, count, length] of [
+  ["partial page", 2, 1],
+  ["underreported count", 0, 1],
+  ["truncated over-limit result", 101, 100],
+  ["complete over-limit result", 101, 101],
+] as const) {
+  test(`${name} cannot expose an earlier successful run as complete workflow evidence`, async () => {
+    responses = [{ total_count: count, workflow_runs: Array.from({ length }, (_, i) => ({ ...successfulWorkflowRun, id: i + 1 })) }];
+    await assert.rejects(github.releaseWorkflowRuns("a".repeat(40)), /workflow/i);
+    assert.equal(requests.length, 1);
+  });
+}
+
+for (const [name, count] of [
+  ["missing", undefined],
+  ["null", null],
+  ["negative", -1],
+  ["fractional", 1.5],
+  ["string", "1"],
+  ["unsafe integer", Number.MAX_SAFE_INTEGER + 1],
+] as const) {
+  test(`${name} workflow total count is unavailable release evidence`, async () => {
+    responses = [{ total_count: count, workflow_runs: [successfulWorkflowRun] }];
+    await assert.rejects(github.releaseWorkflowRuns("a".repeat(40)), /workflow/i);
+    assert.equal(requests.length, 1);
+  });
+}
+
 test("malformed tag or workflow metadata cannot become successful release evidence", async () => {
   responses = [{ object: { type: "commit", sha: "not-a-sha" } }];
   await assert.rejects(github.tagCommit("v0.34.0"), /tag|commit|SHA/i);
-  responses = [{ workflow_runs: null }];
+  responses = [{ total_count: 0, workflow_runs: null }];
   await assert.rejects(github.releaseWorkflowRuns("a".repeat(40)), /workflow/i);
 });
 

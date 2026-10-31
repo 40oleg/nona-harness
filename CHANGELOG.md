@@ -14,6 +14,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Require complete workflow evidence within the single 100-run page; partial, oversized or unknown run counts hold release completion without extra API crawling (#49).
 - Verify an explicitly empty REST open-member response, including pull requests, before release advancement, final milestone closure or tagging. Open, malformed or unavailable membership evidence holds completion without blocking current-version CI repair (#47).
 - Require zero open work and known nonnegative milestone counters before release advancement, final milestone closure or tagging, even when every returned issue is closed; current-version CI repair remains available while completion is held (#45).
 - Fail closed when a requested milestone disappears from metadata or an empty member response contradicts populated/unknown counters. Enforced tags and an explicitly configured release floor retain their place even when the initial milestone list omits them; incomplete evidence can no longer skip, prepare or finalize a release (#43).
