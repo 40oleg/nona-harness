@@ -304,6 +304,41 @@ const pr = (n: number, conclusion = "failure") => ({
 });
 const ctx = { base: "main", mode: () => "codex" as const, signal: new AbortController().signal };
 
+for (const [name, counts] of [
+  ["positive open", { open_issues: 1, closed_issues: 1 }],
+  ["unknown open", { open_issues: undefined, closed_issues: 1 }],
+  ["unknown closed", { open_issues: 0, closed_issues: undefined }],
+  ["nonnumeric open", { open_issues: "0", closed_issues: 1 }],
+  ["negative closed", { open_issues: 0, closed_issues: -1 }],
+] as const) {
+  test(`${name} counters keep a published closed version current and allow its CI repair`, async () => {
+    Object.assign(fixture.milestones[1], counts, { state: "closed" });
+    fixture.prs = [pr(341)];
+    const jobs = await releases.maintainPRs(() => false, ctx);
+    assert.deepEqual(jobs.map((job) => [job.issue, job.kind]), [[341, "ci-fix"]]);
+    assert.equal(await releases.currentVersion(), "v0.34.0");
+    assert.deepEqual(fixture.actions, []);
+  });
+  test(`${name} counters prevent final milestone closure despite nonempty all-closed members`, async () => {
+    Object.assign(fixture.milestones[1], counts);
+    await releases.manageReleases("main");
+    assert.deepEqual(fixture.actions, []);
+    assert.equal(fixture.milestones[1].state, "open");
+  });
+  test(`${name} counters on a closed published milestone prevent preparing the next release`, async () => {
+    Object.assign(fixture.milestones[1], counts, { state: "closed" });
+    fixture.members["v0.35.0"] = [member(351)];
+    await releases.manageReleases("main");
+    assert.deepEqual(fixture.actions, []);
+  });
+  test(`${name} counters prevent tagging despite a closed merged release issue`, async () => {
+    Object.assign(fixture.milestones[1], counts);
+    fixture.tags = ["v0.33.0"];
+    await releases.manageReleases("main");
+    assert.deepEqual(fixture.actions, []);
+  });
+}
+
 test("current CI repair works with auto-merge off and future PRs are preserved", async () => {
   fixture.release = null;
   fixture.prs = [pr(341), pr(351), pr(342, "success")];
