@@ -1,20 +1,24 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { query } from "@anthropic-ai/claude-agent-sdk";
 import { config } from "./config.js";
+import { runCodex } from "./codex-agent.js";
 import { addCost, fmtDuration, touch, type IssueLog } from "./log.js";
 
 /**
  * api          — Agent SDK, billed to ANTHROPIC_API_KEY (Console credits).
  * subscription — `claude -p` CLI with the local claude.ai login (Pro/Max limits), no API key.
+ * codex        — `codex exec` CLI with its saved login; token usage without invented dollar cost.
  */
-export type AuthMode = "api" | "subscription";
+export type AuthMode = "api" | "subscription" | "codex";
 
 export interface AgentResult {
   ok: boolean;
   /** Final assistant text (or the error text). */
   text: string;
   costUsd: number;
+  /** False when only tokens, not dollar charges, are available. */
+  costKnown?: boolean;
+  usage?: Record<string, number>;
   turns: number;
   /** billing: API credits ran out. rate_limit: usage limit hit. network: API / GitHub unreachable. */
   stop?: "billing" | "rate_limit" | "network";
@@ -135,6 +139,7 @@ class Tracker {
 }
 
 async function runSdk(o: RunOptions, abortController: AbortController, t: Tracker): Promise<void> {
+  const { query } = await import("@anthropic-ai/claude-agent-sdk");
   const run = query({
     prompt: o.prompt,
     options: {
@@ -201,6 +206,7 @@ export async function runAgent(o: RunOptions): Promise<AgentResult> {
   const abortController = new AbortController();
   const onAbort = () => abortController.abort();
   o.signal.addEventListener("abort", onAbort, { once: true });
+  if (o.signal.aborted) abortController.abort();
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
@@ -209,10 +215,12 @@ export async function runAgent(o: RunOptions): Promise<AgentResult> {
   }, config.agentTimeoutMin * 60_000);
 
   const started = Date.now();
-  o.log.info(`${o.label} · start [${o.model}] (${o.mode}${o.readOnly ? ", read-only" : ""})`);
+  o.log.info(`${o.label} · start [${o.model || "configured default"}] (${o.mode}${o.readOnly ? ", read-only" : ""})`);
   let err: unknown;
+  let codexResult: AgentResult | undefined;
   try {
-    if (o.mode === "api") await runSdk(o, abortController, t);
+    if (config.provider === "codex") codexResult = await runCodex(o, abortController.signal);
+    else if (o.mode === "api") await runSdk(o, abortController, t);
     else await runCli(o, abortController.signal, t);
   } catch (e) {
     err = e;
@@ -220,12 +228,17 @@ export async function runAgent(o: RunOptions): Promise<AgentResult> {
     clearTimeout(timer);
     o.signal.removeEventListener("abort", onAbort);
   }
-  const r = t.finish(timedOut ? new Error(`timed out after ${config.agentTimeoutMin} min`) : err);
+  const r = codexResult ?? t.finish(timedOut ? new Error(`timed out after ${config.agentTimeoutMin} min`) : err);
+  if (config.provider === "codex") r.costKnown = false;
+  if (timedOut) {
+    r.ok = false;
+    r.text = `timed out after ${config.agentTimeoutMin} min`;
+  }
   r.timedOut = timedOut;
   addCost(o.issue, r.costUsd);
   const extra = r.stop ? ` stop=${r.stop}` : r.error ? ` error=${r.error}` : "";
   (r.ok ? o.log.info : o.log.warn)(
-    `${o.label} · done ok=${r.ok} turns=${r.turns} ${fmtDuration(Date.now() - started)} $${r.costUsd.toFixed(2)}${extra}`,
+    `${o.label} · done ok=${r.ok} turns=${r.turns} ${fmtDuration(Date.now() - started)} ${r.costKnown === false ? "cost=unreported" : "$" + r.costUsd.toFixed(2)}${extra}`,
   );
   return r;
 }

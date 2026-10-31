@@ -13,12 +13,23 @@ function env(name: string, fallback?: string): string {
   return v;
 }
 
+const provider = env("NONA_PROVIDER", "claude");
+if (!["claude", "codex"].includes(provider))
+  throw new Error("NONA_PROVIDER must be claude | codex");
+const codexArgs: unknown = provider === "codex" ? JSON.parse(process.env.NONA_CODEX_ARGS || "[]") : [];
+if (!Array.isArray(codexArgs) || !codexArgs.every((arg) => typeof arg === "string"))
+  throw new Error("NONA_CODEX_ARGS must be a JSON array of command prefix strings");
+
 const auth = env("NONA_AUTH", "subscription");
 if (!["auto", "api", "subscription"].includes(auth)) {
   throw new Error(`NONA_AUTH must be auto | api | subscription, got "${auth}"`);
 }
 
 export const config = {
+  /** Codex reuses its saved CLI login; the Claude transport remains the default. */
+  provider: provider as "claude" | "codex",
+  codexBin: env("NONA_CODEX_BIN", "codex"),
+  codexArgs: codexArgs as string[],
   /** Target repository, "owner/name". */
   repo: env("NONA_REPO"),
   /** Issues with this label are candidates for the harness. */

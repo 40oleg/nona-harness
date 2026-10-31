@@ -89,9 +89,32 @@ Agents build and test the target repo locally. A full test suite (e.g. `node --t
 
 ## Requirements
 
+### Codex CLI provider
+
+Set `NONA_PROVIDER=codex` to run the same issue/worktree/planning/review/PR pipeline through `codex exec` instead of Claude. It reuses `codex login` authentication; no Claude login, Claude CLI or Anthropic API key is needed for this provider. The default remains `claude` for existing installations.
+
+~~~env
+NONA_REPO=40oleg/nona
+NONA_PROVIDER=codex
+NONA_MAX_PARALLEL=3
+NONA_TEST_POLICY=targeted
+NONA_TEST_CONCURRENCY=1
+NONA_AUTO_MERGE=false
+NONA_AUTO_RELEASE=false
+NONA_ADOPT_VERSION_ISSUES=false
+~~~
+
+Use `NONA_CODEX_BIN` for the executable path. On Windows, point it to the installed native `codex.exe` rather than a PowerShell/`.cmd` shim. Alternatively set the executable to Node and `NONA_CODEX_ARGS` to a JSON array containing the installed `bin/codex.js` path. Arguments and stdin are passed without a shell. `NONA_CODEX_MODEL` supplies an optional common model; otherwise Codex retains its configured default. Existing `NONA_MODEL_HAIKU/SONNET/OPUS/FABLE` overrides still work, but must contain Codex-compatible model IDs with this provider. The tier names are routing roles, not a requirement to use Anthropic models.
+
+The adapter consumes JSONL completion/failure/usage events and the last-message file. Nonzero exit, missing completion, malformed protocol, cancellation and timeout cannot become a successful result. Token usage is retained when reported; dollar cost is logged as unreported, not estimated as zero. `NONA_MAX_TURNS` is a Claude-specific limit: Codex reports CLI turns and is bounded by `NONA_AGENT_TIMEOUT`, without a fabricated equivalent flag.
+
+Read-only planning/review uses the read-only filesystem sandbox; implementation uses workspace-write. Approval prompts are disabled for unattended operation, and nested Codex multi-agent dispatch is disabled to respect the worker limit. Network access and protected Git metadata may be restricted by the Codex sandbox; report those checks as pending and let the parent harness perform Git publication. A read-only filesystem sandbox does not authorize external writes through configured tools; planning/review instructions still prohibit those actions.
+
+Run the small fake-process adapter suite with `npm test` and `npm run typecheck`. Unit tests never contact a model service. Abort/timeout tests terminate an owned child process tree and need ordinary host process-control permissions.
+
 - Node.js ≥ 22, git
 - [`gh`](https://cli.github.com) logged in (`gh auth login`) with push + issue/PR rights on the target repo
-- `ANTHROPIC_API_KEY` and/or a logged-in `claude` CLI (see Billing)
+- For the Claude provider: `ANTHROPIC_API_KEY` and/or a logged-in `claude` CLI (see Billing). For Codex: a logged-in `codex` CLI.
 
 ## Install & run
 
