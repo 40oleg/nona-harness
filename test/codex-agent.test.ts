@@ -10,6 +10,7 @@ process.env.NONA_REPO = "40oleg/provider-fixture";
 process.env.NONA_PROVIDER = "codex";
 process.env.NONA_CODEX_BIN = process.execPath;
 process.env.NONA_CODEX_ARGS = JSON.stringify([resolve("test/fixtures/codex-cli.mjs")]);
+process.env.NONA_CODEX_CONFIG = JSON.stringify(['windows.sandbox="mxc"', "sandbox_workspace_write.network_access=true"]);
 process.env.NONA_WORKDIR = join(directory, "harness");
 let runAgent: typeof import("../src/agent.js").runAgent;
 let config: typeof import("../src/config.js").config;
@@ -53,6 +54,8 @@ test("Codex invocation honors read-only and avoids Claude model aliases and flag
   assert.ok(args.includes("--ephemeral"));
   assert.ok(args.includes("approval_policy=\"never\""));
   assert.ok(args.includes("features.multi_agent=false"));
+  assert.ok(args.includes('windows.sandbox="mxc"'), "Codex configuration must reach exec rather than launcher arguments");
+  assert.ok(args.includes("sandbox_workspace_write.network_access=true"));
   assert.ok(!args.includes("--model"));
   assert.ok(!args.includes("--max-turns"));
   assert.ok(!args.includes("--dangerously-skip-permissions"));

@@ -46,6 +46,7 @@ export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<Agen
   const args = [
     ...config.codexArgs, "exec", "--json", "--ephemeral", "--color", "never",
     "--sandbox", o.readOnly ? "read-only" : "workspace-write",
+    ...config.codexConfig.flatMap((entry) => ["-c", entry]),
     "-c", 'approval_policy="never"', "-c", "features.multi_agent=false",
     "--output-last-message", output,
     ...(o.model ? ["--model", o.model] : []), "-",
