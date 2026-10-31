@@ -43,7 +43,7 @@ export async function listFreeIssues(): Promise<Issue[]> {
 export async function listWip(): Promise<Issue[]> {
   const out = await gh(
     "issue", "list", "-R", config.repo, "--state", "open", "--label", labels.wip,
-    "--json", "number,title,body,url", "--limit", "200",
+    "--json", "number,title,body,url,milestone", "--limit", "200",
   );
   return JSON.parse(out || "[]") as Issue[];
 }
@@ -331,6 +331,61 @@ export async function createIssue(title: string, body: string, issueLabels: stri
 export async function listTags(): Promise<string[]> {
   const out = await gh("api", "--paginate", `repos/${config.repo}/tags?per_page=100`, "--jq", ".[].name");
   return out.split("\n").filter(Boolean);
+}
+
+async function optionalMetadata(endpoint: string): Promise<any | null> {
+  try { return JSON.parse(await gh("api", endpoint)); }
+  catch (e: any) {
+    if (/\bHTTP 404\b/.test(String(e.message))) return null;
+    throw e;
+  }
+}
+
+/** Resolve lightweight and annotated tags to the commit used by Actions, never the tag object. */
+export async function tagCommit(tag: string): Promise<string | null> {
+  let ref = await optionalMetadata(`repos/${config.repo}/git/ref/tags/${encodeURIComponent(tag)}`);
+  if (!ref) return null;
+  const seen = new Set<string>();
+  for (let depth = 0; depth < 10; depth++) {
+    const object = ref.object;
+    if (!object || !/^[a-f\d]{40}$/i.test(object.sha)) throw new Error(`Invalid tag commit SHA for ${tag}`);
+    if (object.type === "commit") return object.sha;
+    if (object.type !== "tag" || seen.has(object.sha)) throw new Error(`Invalid annotated tag chain for ${tag}`);
+    seen.add(object.sha);
+    ref = await optionalMetadata(`repos/${config.repo}/git/tags/${object.sha}`);
+    if (!ref) return null;
+  }
+  throw new Error(`Annotated tag chain is too deep for ${tag}`);
+}
+
+export interface ReleaseMetadata {
+  id: number;
+  tag_name: string;
+  draft: boolean;
+  published_at: string | null;
+  assets: { name: string; state: string; size: number }[];
+}
+
+export async function releaseForTag(tag: string): Promise<ReleaseMetadata | null> {
+  return optionalMetadata(`repos/${config.repo}/releases/tags/${encodeURIComponent(tag)}`);
+}
+
+export interface ReleaseWorkflowRun {
+  id: number;
+  run_attempt: number;
+  run_started_at: string;
+  head_sha: string;
+  head_branch: string;
+  event: string;
+  status: string;
+  conclusion: string | null;
+}
+
+/** The latest bounded set for this exact commit and configured workflow; manual dry runs do not count. */
+export async function releaseWorkflowRuns(sha: string): Promise<ReleaseWorkflowRun[]> {
+  const result = JSON.parse(await gh("api", `repos/${config.repo}/actions/workflows/${encodeURIComponent(config.releaseWorkflow)}/runs?head_sha=${encodeURIComponent(sha)}&event=push&per_page=100`));
+  if (!Array.isArray(result.workflow_runs)) throw new Error("Invalid release workflow metadata");
+  return result.workflow_runs;
 }
 
 export interface PrInfo {
