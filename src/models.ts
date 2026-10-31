@@ -1,14 +1,15 @@
 import { log } from "./log.js";
+import { config } from "./config.js";
 
 /** Model tiers, cheapest → strongest. */
 export type Tier = "haiku" | "sonnet" | "opus" | "fable";
 
 /** Model id passed to the agent per tier. Aliases resolve to the latest model the CLI/SDK knows. */
 export const MODEL: Record<Tier, string> = {
-  haiku: process.env.NONA_MODEL_HAIKU || "haiku",
-  sonnet: process.env.NONA_MODEL_SONNET || "sonnet",
-  opus: process.env.NONA_MODEL_OPUS || "opus",
-  fable: process.env.NONA_MODEL_FABLE || "claude-fable-5-1",
+  haiku: process.env.NONA_MODEL_HAIKU || (config.provider === "codex" ? process.env.NONA_CODEX_MODEL || "" : "haiku"),
+  sonnet: process.env.NONA_MODEL_SONNET || (config.provider === "codex" ? process.env.NONA_CODEX_MODEL || "" : "sonnet"),
+  opus: process.env.NONA_MODEL_OPUS || (config.provider === "codex" ? process.env.NONA_CODEX_MODEL || "" : "opus"),
+  fable: process.env.NONA_MODEL_FABLE || (config.provider === "codex" ? process.env.NONA_CODEX_MODEL || "" : "claude-fable-5-1"),
 };
 
 /** How hard a single subtask is, as judged by the planner. */

@@ -9,6 +9,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- Optional Codex CLI provider for the existing issue-to-PR pipeline, with saved CLI login, structured completion/error handling, process-tree cancellation and honest usage reporting (#39).
 - Lead time tracking: issue opened → released in a tagged version. Recorded on every release (log, `.nona/leadtime.csv`, comment on the release issue); `scripts/leadtime.mjs` reports it for all tagged versions.
 
 ## v0.1.0 - 2026-10-15

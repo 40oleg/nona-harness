@@ -15,6 +15,7 @@ const running = new Map<number, Promise<void>>();
 const shutdown = new AbortController();
 
 let mode: AuthMode =
+  config.provider === "codex" ? "codex" :
   config.auth === "subscription" || (config.auth === "auto" && !process.env.ANTHROPIC_API_KEY)
     ? "subscription"
     : "api";
@@ -105,7 +106,7 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
   } finally {
     const a = activity.get(issue.number);
     totalCost += a?.costUsd ?? 0;
-    ilog.info(`finished in ${fmtDuration(Date.now() - started)}, cost $${(a?.costUsd ?? 0).toFixed(2)}`);
+    ilog.info(`finished in ${fmtDuration(Date.now() - started)}, ${startedIn === "codex" ? "cost unreported" : "cost $" + (a?.costUsd ?? 0).toFixed(2)}`);
     activity.delete(issue.number);
     await removeWorkspace(ws);
   }
@@ -127,7 +128,7 @@ function startJob(job: { issue: number; kind: string; run: () => Promise<void> }
     .finally(() => {
       const a = activity.get(job.issue);
       totalCost += a?.costUsd ?? 0;
-      ilog.info(`${job.kind} finished in ${fmtDuration(Date.now() - started)}, cost $${(a?.costUsd ?? 0).toFixed(2)}`);
+      ilog.info(`${job.kind} finished in ${fmtDuration(Date.now() - started)}, ${mode === "codex" ? "cost unreported" : "cost $" + (a?.costUsd ?? 0).toFixed(2)}`);
       activity.delete(job.issue);
       running.delete(job.issue);
     });
@@ -207,14 +208,14 @@ function heartbeat(): void {
   const now = Date.now();
   const head =
     `♥ mode=${mode} running=${running.size}/${config.maxParallel} done=${doneCount} failed=${failedCount} ` +
-    `spent=$${totalCost.toFixed(2)} | last poll: ${lastPoll}` +
+    `${mode === "codex" ? "cost=unreported" : "spent=$" + totalCost.toFixed(2)} | last poll: ${lastPoll}` +
     (running.size < config.maxParallel && nextPollAt > now ? `, next in ${fmtDuration(nextPollAt - now)}` : "");
   log("info", "status", head);
   for (const a of activity.values()) {
     const quiet = now - a.lastEventAt;
     const line =
       `  #${a.issue} ${a.phase} [${a.model}] ${fmtDuration(now - a.phaseStartedAt)} in phase, ` +
-      `${fmtDuration(now - a.startedAt)} total, $${a.costUsd.toFixed(2)} | last: ${a.lastEvent} (${fmtDuration(quiet)} ago)`;
+      `${fmtDuration(now - a.startedAt)} total, ${mode === "codex" ? "cost=unreported" : "$" + a.costUsd.toFixed(2)} | last: ${a.lastEvent} (${fmtDuration(quiet)} ago)`;
     log("info", "status", line);
     if (quiet > config.stallWarnMin * 60_000) {
       log("warn", "status", `#${a.issue} no agent events for ${fmtDuration(quiet)} — may be stuck (timeout at ${config.agentTimeoutMin}m)`, a.issue);
@@ -301,7 +302,7 @@ async function githubHeartbeat(): Promise<void> {
 async function main(): Promise<void> {
   lowerPriority();
   preventSleep();
-  log("info", "nona", `repo=${config.repo} label=${config.label} parallel=${config.maxParallel} auth=${config.auth} mode=${mode} review=${config.review}`);
+  log("info", "nona", `repo=${config.repo} label=${config.label} parallel=${config.maxParallel} provider=${config.provider} auth=${config.auth} mode=${mode} review=${config.review}`);
   log("info", "nona", `resources: priority=${config.priority} tests=${config.testPolicy} test-concurrency=${config.testConcurrency}`);
   log("info", "nona", `github status: every ${config.ghHeartbeatMin} min, wip issues older than ${config.staleMin} min are taken over`);
   log("info", "nona", `commits as ${process.env.GIT_AUTHOR_NAME} <${process.env.GIT_AUTHOR_EMAIL}>${config.claimLabel ? `, claim label "${config.claimLabel}"` : ""}${config.repoEnvFile ? ` (repo settings: ${config.repoEnvFile})` : ""}`);
@@ -337,7 +338,7 @@ async function main(): Promise<void> {
   await Promise.allSettled(running.values());
   clearInterval(hb);
   clearInterval(ghHb);
-  log("info", "nona", `bye — done=${doneCount} failed=${failedCount} spent=$${totalCost.toFixed(2)}`);
+  log("info", "nona", `bye — done=${doneCount} failed=${failedCount} ${mode === "codex" ? "cost=unreported" : "spent=$" + totalCost.toFixed(2)}`);
 }
 
 // Anything that escapes the normal flow still ends up in the log file.
