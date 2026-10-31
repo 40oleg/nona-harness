@@ -28,6 +28,22 @@ if (!["auto", "api", "subscription"].includes(auth)) {
   throw new Error(`NONA_AUTH must be auto | api | subscription, got "${auth}"`);
 }
 
+const workAhead = Number(env("NONA_WORK_AHEAD", "0"));
+if (workAhead !== 0) throw new Error("NONA_WORK_AHEAD must be 0: finish the current release before starting another milestone");
+const releaseEnforcementFloor = env("NONA_RELEASE_ENFORCEMENT_FLOOR", "v0.0.0");
+if (!/^v?\d+\.\d+\.\d+$/.test(releaseEnforcementFloor))
+  throw new Error("NONA_RELEASE_ENFORCEMENT_FLOOR must be a version such as v0.34.0");
+const releaseWorkflow = env("NONA_RELEASE_WORKFLOW", "release.yml");
+if (!/^[\w.-]+\.ya?ml$/.test(releaseWorkflow))
+  throw new Error("NONA_RELEASE_WORKFLOW must be a workflow filename such as release.yml");
+let releaseRequiredAssets: unknown;
+try { releaseRequiredAssets = JSON.parse(process.env.NONA_RELEASE_REQUIRED_ASSETS ?? "[]"); }
+catch { throw new Error("NONA_RELEASE_REQUIRED_ASSETS must be a JSON array of asset name templates"); }
+if (!Array.isArray(releaseRequiredAssets) || !releaseRequiredAssets.every((name) =>
+  typeof name === "string" && name.trim() === name && name.length > 0 &&
+  !/[{}\/\\*?]/.test(name.replaceAll("{tag}", "").replaceAll("{version}", ""))))
+  throw new Error("NONA_RELEASE_REQUIRED_ASSETS must contain exact asset names with optional {tag} / {version} placeholders");
+
 export const config = {
   /** Codex reuses its saved CLI login; the Claude transport remains the default. */
   provider: provider as "claude" | "codex",
@@ -80,13 +96,19 @@ export const config = {
   staleMin: Number(env("NONA_STALE_AFTER", "75")),
   /** Merge the harness's own PRs once CI is green (draft PRs are never merged). */
   autoMerge: env("NONA_AUTO_MERGE", "true") === "true",
-  /** When every issue of a version (milestone) is closed: release PR → merge → tag → close milestone. */
+  /** Release PR → tag → verify published release/workflow/assets → close milestone. */
   autoRelease: env("NONA_AUTO_RELEASE", "true") === "true",
+  /** Before this version, historical tagged releases retain the old completion convention. */
+  releaseEnforcementFloor,
+  /** Tag-push workflow required to succeed on the peeled tag commit. */
+  releaseWorkflow,
+  /** Exact uploaded asset names; {tag} includes v, {version} does not. */
+  releaseRequiredAssets: releaseRequiredAssets as string[],
   /** squash | merge | rebase — falls back to what the repo allows. */
   mergeMethod: env("NONA_MERGE_METHOD", "squash") as "squash" | "merge" | "rebase",
   /** How many times an agent may try to fix failing CI on a PR before giving up; 0 = never give up. */
   ciFixAttempts: Number(env("NONA_CI_FIX_ATTEMPTS", "0")),
-  /** A PR with no CI checks at all is merged after this many minutes. */
+  /** Legacy setting name: grace after pushes while checks may still describe the old head. Never permits merging without CI. */
   noCiWaitMin: Number(env("NONA_NO_CI_WAIT", "10")),
   /**
    * Extra label the target repo uses to claim issues (e.g. "blocked" when its AGENTS.md says so).
@@ -110,16 +132,10 @@ export const config = {
    * worked on like any other.
    */
   adoptVersionIssues: env("NONA_ADOPT_VERSION_ISSUES", "true") === "true",
-  /**
-   * An issue of the current version claimed by someone else (claim label or assignee) that has not
-   * changed for this many hours is moved to the next version instead of blocking the release.
-   */
+  /** Deprecated compatibility setting: claimed blockers now stay in their milestone regardless of age. */
   foreignStaleHours: Number(env("NONA_FOREIGN_STALE_HOURS", "12")),
-  /**
-   * Issues of this many versions after the current one may be started while the current one waits
-   * (CI, release build), so free agents are not idle. Merges and releases still go strictly in order.
-   */
-  workAhead: Number(env("NONA_WORK_AHEAD", "2")),
+  /** Strict serial releases: nonzero work-ahead is rejected at startup. */
+  workAhead,
   /** A failed issue of the current version blocks the release: it is retried this many times. */
   versionRetries: Number(env("NONA_VERSION_RETRIES", "3")),
   /** Max issues per version (milestone), not counting its release issue. */

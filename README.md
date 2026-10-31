@@ -62,10 +62,11 @@ Rules live in `src/models.ts` — change the tables there to re-route.
 ## Versions, auto-merge and releases
 
 - **Versions are GitHub milestones** (`v0.13.0`). Every queued issue without one gets the nearest open version whose release has not started yet and that has fewer than `NONA_VERSION_SIZE` (6) issues; if there is none, a new next-minor version is created after the latest tag/version. A "Release X" issue goes to version vX.
-- **Versions ship in order.** The *current version* is the lowest open version that is not tagged yet. Only its PRs are merged; its issues are started first, and issues of the next `NONA_WORK_AHEAD` versions may be started early so agents are not idle; issues and PRs of later versions wait until it is tagged. Releases happen one at a time in the same order.
-- **Auto-merge** (`NONA_AUTO_MERGE`): the harness merges its own non-draft PRs when every CI check is green (a PR with no checks after `NONA_NO_CI_WAIT` minutes). Failing CI → an agent fixes it on the branch until it is green (sonnet first, then opus; `NONA_CI_FIX_ATTEMPTS` can cap it); conflicts with the base branch → an agent merges and resolves them; a branch that is just behind is updated. Draft PRs (review not approved) are left for a human.
-- **Auto-release** (`NONA_AUTO_RELEASE`): when every issue of a version is closed, the harness opens a "Release vX" issue (label `<label>:release`). An agent prepares the release PR (version bump, changelog) the same way as the previous release; after it is merged the harness pushes the tag `vX` on the merge commit — which starts a tag-triggered release workflow — and closes the milestone.
-- **Lead time** is measured from the moment an issue was opened until the version containing it is *released* (tagged), not until its PR is merged. When the harness tags a version it logs the median/max lead time, appends one row per issue to `.nona/leadtime.csv` and posts a table on the release issue. `node scripts/leadtime.mjs [owner/repo] [--issues]` reports it for every tagged version from GitHub (release time = tag date).
+- **Versions ship strictly in order.** The *current version* is the lowest unfinished milestone with issues. Only its issues, PR maintenance and release preparation may run. `NONA_WORK_AHEAD=0` is the default and nonzero values stop startup. Already-created future PRs are preserved until their milestone becomes current.
+- **Release completion** requires a published non-draft GitHub release, the latest matching tag-push attempt of `NONA_RELEASE_WORKFLOW` completed successfully on the exact peeled tag commit, every configured required asset uploaded with a positive size, all milestone issues closed and the milestone itself closed. Workflow attempts are ordered by their actual start time so rerunning an older run cannot leave a previous success authoritative; missing attempt metadata blocks. A tag, merged release PR, manual workflow dry run or unavailable metadata cannot advance the gate. Evidence reads are shared for at most 15 seconds in a bounded cache. Closed-but-incomplete milestones also block. `NONA_RELEASE_ENFORCEMENT_FLOOR` preserves historical conventions below an explicit version; the committed Nona settings enforce this from `v0.34.0` and require all eight native archives plus `SHA256SUMS`.
+- **PR maintenance** runs for the current version even with `NONA_AUTO_MERGE=false`: failing CI gets a repair agent (sonnet first, then opus; `NONA_CI_FIX_ATTEMPTS` can cap it), conflicts get resolved, and branches behind the base get updated. Draft PRs are left for a human. **Auto-merge** separately permits merging current non-draft PRs with at least one successful CI check and no pending, failed or unknown outcomes. Skipped/neutral checks may accompany successful checks; absent or entirely skipped/neutral checks always wait for validation.
+- **Auto-release** (`NONA_AUTO_RELEASE`): when every issue of the current version is closed, the harness opens a "Release vX" issue (label `<label>:release`). An agent prepares its version bump and changelog; after merge the harness pushes `vX` on the merge commit to start publication. The milestone stays current until release evidence is verified; only then is it closed. With auto-release disabled, an owner must finish publication and close the milestone before the next one can start.
+- **Lead time** is measured from issue creation to the published release time. On verified publication the harness logs median/max lead time, appends `.nona/leadtime.csv` and posts a table on the release issue. The historical `node scripts/leadtime.mjs [owner/repo] [--issues]` report uses tag dates as its release-time approximation.
 - **Verification tasks**: when every step reports that nothing has to change (e.g. "check that library X works" and it does), the issue is closed with the agents' report instead of failing for lack of changes.
 
 ## Per-repository settings
@@ -81,7 +82,7 @@ NONA_GIT_AUTHOR=helgus <oleg.merkulov701@gmail.com>
 
 While an issue is being worked on, the harness keeps one **status comment** on it (edited in place, so no notification spam): state, phase, model, host and the time of the last update. It is refreshed every `NONA_GH_HEARTBEAT` minutes (30). After every step the branch `nona/issue-N` is pushed, so finished work survives a crash.
 
-On startup and on every poll the harness looks at issues labelled `<label>:wip`. One is considered **abandoned** when its status is older than `NONA_STALE_AFTER` minutes (75), it has no status comment, or it was run on this machine by a process that no longer exists. Abandoned issues go back to the queue; the next run starts from the pushed branch and the planner decides: **continue** (keep the commits, plan only what is left) or **redo** (reset the branch, start over). If the earlier run had already opened the PR, it is reused.
+On startup and on every poll the harness looks at current-milestone issues labelled `<label>:wip`; later and historical claims remain untouched. One is considered **abandoned** when its status is older than `NONA_STALE_AFTER` minutes (75), it has no status comment, or it was run on this machine by a process that no longer exists. Abandoned issues go back to the queue; the next run starts from the pushed branch and the planner decides: **continue** (keep the commits, plan only what is left) or **redo** (reset the branch, start over). If the earlier run had already opened the PR, it is reused. Version tending preserves other workers' claims and milestones regardless of age; their blockers must be resolved before release completion.
 
 ## Running on your own machine
 
@@ -112,7 +113,7 @@ The adapter consumes JSONL completion/failure/usage events and the last-message 
 
 Read-only planning/review uses the read-only filesystem sandbox; implementation uses workspace-write. Approval prompts are disabled for unattended operation, and nested Codex multi-agent dispatch is disabled to respect the worker limit. Network access and protected Git metadata may be restricted by the Codex sandbox; report those checks as pending and let the parent harness perform Git publication. A read-only filesystem sandbox does not authorize external writes through configured tools; planning/review instructions still prohibit those actions.
 
-Run the small fake-process adapter suite with `npm test` and `npm run typecheck`. Unit tests never contact a model service. Abort/timeout tests terminate an owned child process tree and need ordinary host process-control permissions.
+Run the small serial suite with `npm test` and `npm run typecheck`. Adapter tests use fake child processes; release-gate integration tests use Node's experimental module mocks at external boundaries and exercise the real poll loop. Tests never contact GitHub or a model service. Abort/timeout tests terminate an owned child process tree and need ordinary host process-control permissions.
 
 - Node.js ≥ 22, git
 - [`gh`](https://cli.github.com) logged in (`gh auth login`) with push + issue/PR rights on the target repo
@@ -177,16 +178,19 @@ To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue tak
 | `NONA_PRIORITY`         | `below_normal` | OS priority of the harness and everything it spawns: `low` \| `below_normal` \| `normal` |
 | `NONA_GH_HEARTBEAT`     | `30`           | minutes between status-comment updates on GitHub |
 | `NONA_STALE_AFTER`      | `75`           | a wip issue whose status is older than this (min) is taken over |
-| `NONA_AUTO_MERGE`       | `true`         | merge own PRs when CI is green |
+| `NONA_AUTO_MERGE`       | `true`         | permit current-version merges when CI is green; CI repair/branch maintenance also run when false |
 | `NONA_MERGE_METHOD`     | `squash`       | `squash` \| `merge` \| `rebase` (falls back to what the repo allows) |
 | `NONA_CI_FIX_ATTEMPTS`  | `0`            | agent attempts to fix failing CI before giving up; `0` = keep fixing until green (sonnet first, then opus) |
-| `NONA_NO_CI_WAIT`       | `10`           | minutes to wait for checks to appear before merging a PR without CI |
+| `NONA_NO_CI_WAIT`       | `10`           | legacy name for the grace period after a push while checks may describe the old head; never permits merging without CI |
 | `NONA_ADOPT_VERSION_ISSUES` | `true`   | issues of the current version without the harness label (trusted author, nobody on them) get it and are worked on |
-| `NONA_FOREIGN_STALE_HOURS` | `12`      | an issue of the current version claimed by someone else and idle this long moves to the next version |
-| `NONA_WORK_AHEAD`       | `2`            | issues of this many later versions may be started while the current one waits; they are merged only in order |
+| `NONA_FOREIGN_STALE_HOURS` | `12`      | deprecated compatibility setting; claimed blockers stay in their milestone regardless of age |
+| `NONA_WORK_AHEAD`       | `0`            | strict serial releases; any nonzero or invalid value rejects startup |
+| `NONA_RELEASE_ENFORCEMENT_FLOOR` | `v0.0.0` | enforce full publication evidence from this version; Nona settings use `v0.34.0` |
+| `NONA_RELEASE_WORKFLOW` | `release.yml`  | workflow filename that must succeed on the exact tag commit in a tag-push run |
+| `NONA_RELEASE_REQUIRED_ASSETS` | `[]`     | JSON array of exact uploaded asset names, with optional `{tag}` / `{version}` placeholders; Nona settings require nine uploads |
 | `NONA_VERSION_RETRIES`  | `3`            | a failed issue of the current version is re-queued this many times (continuing its branch) |
 | `NONA_VERSION_SIZE`     | `6`            | max issues per version (release issue not counted) |
-| `NONA_AUTO_RELEASE`     | `true`         | release PR → merge → tag → close milestone when a version is complete |
+| `NONA_AUTO_RELEASE`     | `true`         | current issues closed → release PR → tag → verify publication/workflow/assets → close milestone |
 | `NONA_CLAIM_LABEL`      | —              | the repo's own "taken" label (e.g. `blocked`), set on claim, respected when picking |
 | `NONA_GIT_AUTHOR`       | `nona <…>`     | author/committer of every commit, `Name <email>` |
 | `NONA_AGENT_ATTRIBUTION`| `false`        | let agents add Co-Authored-By / session trailers |

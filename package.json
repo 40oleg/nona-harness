@@ -10,7 +10,7 @@
     "logs": "node scripts/logs.mjs",
     "queue": "node scripts/queue.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts",
+    "test": "node --import tsx --experimental-test-module-mocks --test --test-concurrency=1 test/*.test.ts",
     "bg": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bg.ps1 start",
     "bg:stop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bg.ps1 stop",
     "bg:restart": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bg.ps1 restart",

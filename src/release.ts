@@ -8,6 +8,7 @@ import * as lead from "./leadtime.js";
 import { forIssue, log, setPhase, type IssueLog } from "./log.js";
 import { MODEL, type Tier } from "./models.js";
 import { StopError } from "./pipeline.js";
+import { readReleaseStatus } from "./release-status.js";
 
 // ---- versions -------------------------------------------------------------------------------
 
@@ -96,33 +97,29 @@ export async function ensureMilestone(issue: gh.Issue, ilog: IssueLog): Promise<
   return title;
 }
 
-/**
- * The version being worked on: the lowest open, not yet tagged version that has issues. Versions ship
- * strictly in order — only its issues are started and only its PRs are merged; later versions wait.
- */
+const requiresReleaseEvidence = (title: string) => cmp(parseVer(title)!, parseVer(config.releaseEnforcementFloor)!) >= 0;
+
+/** The oldest unfinished version, including prematurely closed milestones at the enforcement floor. */
 export async function currentVersion(): Promise<string | undefined> {
   const tags = new Set(await gh.listTags());
-  const open = (await gh.listMilestones("open"))
-    .filter((m) => parseVer(m.title))
+  const versions = (await gh.listMilestones("all"))
+    .filter((m) => parseVer(m.title) && (m.state === "open" || requiresReleaseEvidence(m.title)))
     .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!));
-  for (const m of open) {
-    if (tags.has(tagFor(m.title))) continue;
-    if ((await gh.issuesInMilestone(m.title)).length === 0 && !assigned.has(m.title)) continue;
+  for (const m of versions) {
+    const strict = requiresReleaseEvidence(m.title);
+    const tagged = tags.has(tagFor(m.title));
+    if (!strict && tagged) continue; // historical compatibility before the explicit floor
+    const issues = await gh.issuesInMilestone(m.title);
+    if (issues.length === 0 && !assigned.has(m.title) && m.state === "open" && !tagged) continue;
+    if (strict && tagged) {
+      const status = await readReleaseStatus(tagFor(m.title));
+      if (status.complete && m.state === "closed" && !issues.some((i) => i.state === "OPEN")) continue;
+      const why = status.complete ? "milestone or its issues are still open" : status.reason;
+      once(`release-wait-${m.title}-${why}`, () => log("info", "versions", `${m.title} remains current: ${why}`));
+    }
     return m.title;
   }
   return undefined;
-}
-
-/** The next `k` open, untagged versions after `current` (issues there may be started early). */
-export async function versionsAhead(current: string, k: number): Promise<string[]> {
-  if (k <= 0) return [];
-  const tags = new Set(await gh.listTags());
-  const cur = parseVer(current)!;
-  return (await gh.listMilestones("open"))
-    .filter((m) => parseVer(m.title) && cmp(parseVer(m.title)!, cur) > 0 && !tags.has(tagFor(m.title)))
-    .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!))
-    .slice(0, k)
-    .map((m) => m.title);
 }
 
 /** Milestone of an issue, cached for a few minutes (one lookup per PR per poll would be too many). */
@@ -137,18 +134,21 @@ async function milestoneOf(n: number): Promise<string | null> {
 
 /**
  * Versions ship in order, so every open issue of the current version must get done. Issues there
- * without the harness label are adopted (trusted author, nobody on it); ones claimed by someone else
- * that have not moved for NONA_FOREIGN_STALE_HOURS go to the next version instead of blocking it.
+ * without the harness label are adopted (trusted author, nobody on it). Claimed issues remain
+ * blockers regardless of age; completing the release never authorizes moving another worker's work.
  */
 export async function tendCurrentVersion(current: string): Promise<void> {
   if (!config.adoptVersionIssues) return;
   const trusted = await gh.trustedUsers();
   const members = (await gh.issuesInMilestone(current)).filter((i) => !isReleaseIssue(i));
   const open = members.filter((i) => i.state === "OPEN");
-  /** Stale issues claimed by someone else: moved out only if something else in the version can ship. */
-  const stale: { n: number; idleH: number }[] = [];
   for (const i of open) {
     if (i.labels.some((l) => l.name === labels.failed)) {
+      const m = await gh.issueMeta(i.number);
+      if (m.isPR || m.assignees.length > 0 || (!!config.claimLabel && m.labels.includes(config.claimLabel))) {
+        once(`retry-claimed-${i.number}-${current}`, () => log("info", "versions", `#${i.number} in ${current} is claimed → preserving its failure state and waiting`, i.number));
+        continue;
+      }
       await retryFailed(i.number, current);
       continue;
     }
@@ -167,32 +167,7 @@ export async function tendCurrentVersion(current: string): Promise<void> {
       log("info", "versions", `${tag} adopted: open in current version ${current} with nobody on it`, i.number);
       continue;
     }
-    // with an open PR, the PR's activity is what counts: the issue's own update time is bumped by the
-    // harness itself every time it moves the issue, which kept #368 "fresh" and stalled each release 12 h
-    const prAt = await gh.lastPRActivity(i.number).catch(() => 0);
-    const last = prAt > 0 ? prAt : m.updatedAt;
-    const idleH = (Date.now() - last) / 3_600_000;
-    if (idleH < config.foreignStaleHours) {
-      once(`foreign-${i.number}-${current}`, () => log("info", "versions", `${tag} in ${current} is claimed by someone else (active ${idleH.toFixed(1)}h ago) → waiting for it`, i.number));
-      continue;
-    }
-    stale.push({ n: i.number, idleH });
-  }
-  if (!stale.length) return;
-  // Moving only helps when the rest of the version can ship. If every issue left in it is a stale
-  // foreign claim, moving them just leaves an empty version behind and repeats the move to the next
-  // one every NONA_FOREIGN_STALE_HOURS - so they stay and the version waits for them.
-  if (members.every((i) => stale.some((s) => s.n === i.number))) {
-    const list = stale.map((s) => `#${s.n}`).join(", ");
-    once(`foreign-only-${current}-${list}`, () =>
-      log("info", "versions", `${current} has only issues claimed by someone else (${list}) → not moving them, waiting`));
-    return;
-  }
-  for (const { n, idleH } of stale) {
-    const next = await nextVersion(current);
-    await gh.setMilestone(n, next);
-    await gh.comment({ number: n } as gh.Issue, `🤖 nona: moved to \`${next}\`: this issue is claimed by someone else and has not moved for ${Math.floor(idleH)} h, and it was holding up the release of \`${current}\`.`).catch(() => {});
-    log("info", "versions", `#${n} moved ${current} → ${next}: claimed by someone else, idle ${Math.floor(idleH)}h`, n);
+    once(`foreign-${i.number}-${current}`, () => log("info", "versions", `${tag} in ${current} is claimed by someone else → waiting; its claim and milestone are preserved`, i.number));
   }
 }
 
@@ -211,19 +186,6 @@ async function retryFailed(n: number, current: string): Promise<void> {
   await gh.comment({ number: n } as gh.Issue, `${RETRY_MARK} (${tries + 1}/${config.versionRetries}): this issue blocks the release of \`${current}\`, so the harness tries again, continuing from the pushed branch.`).catch(() => {});
   await gh.setLabels(n, [], [labels.failed]);
   log("info", "versions", `#${n} failed but blocks ${current} → retry ${tries + 1}/${config.versionRetries}`, n);
-}
-
-/** The open version right after `title`, created if there is none. */
-async function nextVersion(title: string): Promise<string> {
-  const v = parseVer(title)!;
-  const later = (await gh.listMilestones("open"))
-    .filter((m) => parseVer(m.title) && cmp(parseVer(m.title)!, v) > 0)
-    .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!));
-  if (later.length) return later[0].title;
-  const t = fmt([v[0], v[1] + 1, 0]);
-  await gh.createMilestone(t);
-  log("info", "versions", `created version ${t}`);
-  return t;
 }
 
 /** A release issue may only be worked on once every other issue of its version is closed. */
@@ -247,14 +209,6 @@ function once(key: string, fn: () => void): void {
   fn();
 }
 
-/** Close a release PR and its release issue whose version is already tagged. */
-async function closeStaleRelease(prNumber: number, issue: number, tag: string): Promise<void> {
-  const note = `nona: \`${tag}\` is already tagged, so this release PR is no longer needed.`;
-  await gh.closePR(prNumber, note);
-  await gh.closeIssue(issue, note);
-  log("info", `#${issue}`, `${tag} is already tagged → closed release PR #${prNumber} and issue #${issue}`, issue);
-}
-
 export interface JobCtx {
   base: string;
   mode: () => AuthMode;
@@ -274,32 +228,22 @@ export interface Job {
 export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Promise<Job[]> {
   const jobs: Job[] = [];
   const current = await currentVersion();
-  let tags: string[] | undefined;
   for (const pr of await gh.listHarnessPRs()) {
     const n = Number(pr.headRefName.split("-").pop());
     const tag = `#${n}`;
     if (busy(n) || pr.isDraft) continue;
     // versions ship in order: a PR of a later version is not merged (nor fixed/updated) until its version is current
     const ms = await milestoneOf(n);
-    if (ms && ms !== current && (tags ??= await gh.listTags().catch(() => [])).includes(tagFor(ms))) {
-      // the version was tagged without this PR (e.g. by hand): a leftover release PR would wait forever
-      const iss = await gh.getIssue(n).catch(() => null);
-      if (iss && iss.state === "OPEN" && isReleaseIssue(iss)) {
-        await closeStaleRelease(pr.number, n, tagFor(ms)).catch((e) => log("warn", tag, `closing stale release PR failed: ${e.message}`, n));
-        continue;
-      }
-    }
     if (!current || ms !== current) {
       once(`hold-${pr.number}-${ms}-${current}`, () =>
         log("info", tag, `PR ${pr.url} is for ${ms ?? "no version"}, current version is ${current ?? "none"} → waiting`, n));
-      // a later version's CI would take the shared runners from the current version's PRs: cancel it now,
-      // it is re-run (see the cancelled-CI re-run below) once this PR's version becomes current
-      if (ms && current && (pr.statusCheckRollup ?? []).some(gh.isPending)) {
-        const k = await gh.cancelPending(pr.headRefOid).catch((e) => (log("warn", tag, `cancelling CI failed: ${e.message}`, n), 0));
-        if (k) log("info", tag, `PR ${pr.url}: cancelled ${k} CI run(s) until ${ms} is current`, n);
-      }
       continue;
     }
+    // Cached future holds are cheap; permission to change a current PR must use fresh metadata.
+    const currentIssue = await gh.getIssue(n);
+    const liveMilestone = currentIssue.milestone?.title ?? null;
+    msCache.set(n, { title: liveMilestone, at: Date.now() });
+    if (liveMilestone !== current) continue;
     if (Date.now() - (recentPush.get(n) ?? 0) < pushGraceMs()) continue; // just pushed: checks still describe the old head
 
     if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
@@ -341,9 +285,8 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
     }
 
     if (checks.length === 0) {
-      // no checks yet: only merge when the *head commit* is old enough that CI would have shown up by now
-      const headAt = await gh.commitDate(pr.headRefOid).catch(() => Date.now());
-      if ((Date.now() - headAt) / 60_000 < config.noCiWaitMin) continue;
+      once(`no-ci-${pr.number}-${pr.headRefOid}`, () => log("warn", tag, `PR ${pr.url} has no CI checks → waiting for validation`, n));
+      continue;
     }
     if (pr.mergeStateStatus === "BEHIND") {
       log("info", tag, `PR ${pr.url} is behind ${ctx.base} → updating branch`, n);
@@ -352,6 +295,12 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
     }
     if (pr.mergeStateStatus === "BLOCKED") {
       once(`blocked-${pr.number}-${pr.headRefOid}`, () => log("warn", tag, `PR ${pr.url} is blocked by branch protection (required review?) — not merging`, n));
+      continue;
+    }
+    if (!config.autoMerge) continue; // repair/update permission never implies merge permission
+    const outcomes = checks.map((check: any) => String(check.conclusion ?? check.state ?? "").toUpperCase());
+    if (!outcomes.includes("SUCCESS") || outcomes.some((outcome) => !["SUCCESS", "SKIPPED", "NEUTRAL"].includes(outcome))) {
+      once(`unverified-ci-${pr.number}-${pr.headRefOid}-${outcomes.join(",")}`, () => log("warn", tag, `PR ${pr.url} has no positive successful CI evidence or has unknown check outcomes → waiting`, n));
       continue;
     }
     try {
@@ -369,8 +318,12 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
 /** Fix a harness PR in place: resolve merge conflicts with base, or make failing CI pass. */
 async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCtx, attempt = 1): Promise<void> {
   const ilog = forIssue(n);
-  setPhase(n, kind);
   const issue = await gh.getIssue(n);
+  if (issue.milestone?.title !== await currentVersion()) {
+    ilog.info("version changed before PR maintenance started → waiting");
+    return;
+  }
+  setPhase(n, kind);
   const ws = await createWorkspace(n, ctx.base);
   const run = async (label: string, tier: Tier, prompt: string) => {
     setPhase(n, label, tier);
@@ -444,24 +397,37 @@ function releaseBody(tag: string, prev: string | undefined, milestone: string): 
 }
 
 /**
- * For every open version whose issues are all closed: open a release issue; once that is closed by a
- * merged PR, tag the merge commit (starting the tag-triggered release workflow) and close the version.
+ * Work only on the oldest unfinished version. Tagging starts publication; only verified publication
+ * and closed issues permit final milestone closure and advancement on the next poll.
  */
 export async function manageReleases(base: string): Promise<void> {
   const tags = await gh.listTags();
-  const open = (await gh.listMilestones("open"))
-    .filter((m) => parseVer(m.title))
+  const versions = (await gh.listMilestones("all"))
+    .filter((m) => parseVer(m.title) && (m.state === "open" || requiresReleaseEvidence(m.title)))
     .sort((a, b) => cmp(parseVer(a.title)!, parseVer(b.title)!));
-  // only the lowest unreleased version is released; the next one waits for its tag
-  for (const ms of open) {
+  for (const ms of versions) {
     const tag = tagFor(ms.title);
-    if (tags.includes(tag)) {
-      await gh.closeMilestone(ms.number);
-      log("info", "release", `${tag} is already tagged → closed version ${ms.title}`);
+    const strict = requiresReleaseEvidence(ms.title);
+    if (!strict && tags.includes(tag)) {
+      if (ms.state === "open") await gh.closeMilestone(ms.number);
       continue;
     }
     const issues = await gh.issuesInMilestone(ms.title);
-    if (issues.length === 0) continue;
+    if (issues.length === 0 && ms.state === "open" && !tags.includes(tag)) continue;
+    if (strict && tags.includes(tag)) {
+      const status = await readReleaseStatus(tag);
+      if (!status.complete || issues.some((i) => i.state === "OPEN")) {
+        const why = status.complete ? "milestone still has open issues" : status.reason;
+        once(`publish-wait-${tag}-${why}`, () => log("info", "release", `${tag}: waiting for release completion — ${why}`));
+        return;
+      }
+      if (ms.state === "closed") continue;
+      await gh.closeMilestone(ms.number);
+      log("info", "release", `✔ ${tag} publication verified → closed version ${ms.title}`);
+      const rel = issues.filter(isReleaseIssue).pop();
+      if (rel) await reportLeadTime(tag, status.publishedAt!, issues.filter((i) => !isReleaseIssue(i)), rel.number);
+      return;
+    }
     await releaseVersion(ms, tag, issues, tags, base);
     return;
   }
@@ -471,19 +437,7 @@ async function releaseVersion(ms: gh.Milestone, tag: string, issues: gh.Mileston
   {
     const rel = issues.filter(isReleaseIssue);
     const leftover = issues.filter((i) => !isReleaseIssue(i) && i.state === "OPEN");
-    const released =
-      leftover.length > 0 && rel.length > 0 && rel.every((i) => i.state !== "OPEN") && !!(await gh.closingMergeCommit(rel[rel.length - 1].number));
-    if (leftover.length && !released) return;
-    if (leftover.length) {
-      // The release PR is already merged, so the content of this version is fixed. Issues put into it
-      // after that (by hand, or a claim moved back) cannot ship in it and must not keep it untagged.
-      const next = await nextVersion(ms.title);
-      for (const i of leftover) {
-        await gh.setMilestone(i.number, next);
-        await gh.comment({ number: i.number } as gh.Issue, `nona: moved to \`${next}\`: the release of \`${ms.title}\` is already merged, so this cannot ship in it.`).catch(() => {});
-        log("info", "release", `#${i.number} moved ${ms.title} -> ${next}: still open after the ${tag} release PR was merged`, i.number);
-      }
-    }
+    if (leftover.length) return; // a merged release PR never authorizes moving blockers out of its milestone
 
     if (rel.length === 0) {
       const prev = tags.map(parseVer).filter((v): v is Ver => !!v && cmp(v, parseVer(tag)!) < 0).sort(cmp).pop();
@@ -494,8 +448,7 @@ async function releaseVersion(ms: gh.Milestone, tag: string, issues: gh.Mileston
     if (rel.some((i) => i.state === "OPEN")) return; // release PR in progress
 
     if (await remoteTagExists(tag)) {
-      await gh.closeMilestone(ms.number);
-      log("info", "release", `${tag} is already tagged → closed version ${ms.title}`);
+      log("info", "release", `${tag} already exists → waiting to verify publication`);
       return;
     }
     const last = rel[rel.length - 1];
@@ -507,9 +460,7 @@ async function releaseVersion(ms: gh.Milestone, tag: string, issues: gh.Mileston
       return;
     }
     await tagAndPush(tag, sha, `Release ${tag}`);
-    await gh.closeMilestone(ms.number);
-    await gh.comment({ number: last.number } as gh.Issue, `🤖 nona tagged \`${tag}\` at ${sha.slice(0, 7)}; the release workflow takes it from here. Version \`${ms.title}\` closed.`).catch(() => {});
-    log("info", "release", `🚀 tagged ${tag} at ${sha.slice(0, 7)} and closed version ${ms.title}`, last.number);
-    await reportLeadTime(tag, Date.now(), issues.filter((i) => !isReleaseIssue(i) && i.state !== "OPEN"), last.number);
+    await gh.comment({ number: last.number } as gh.Issue, `🤖 nona tagged \`${tag}\` at ${sha.slice(0, 7)}. Version \`${ms.title}\` remains current until the published release, exact tag workflow and required uploads are verified and the milestone is closed.`).catch(() => {});
+    log("info", "release", `🚀 tagged ${tag} at ${sha.slice(0, 7)}; waiting for verified publication`, last.number);
   }
 }

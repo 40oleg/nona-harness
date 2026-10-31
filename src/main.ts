@@ -8,7 +8,7 @@ import * as gh from "./github.js";
 import { activity, fmtDuration, forIssue, log, logDir, setPhase } from "./log.js";
 import { MODEL } from "./models.js";
 import { runPipeline, StopError } from "./pipeline.js";
-import { currentVersion, ensureMilestone, isReleaseIssue, tendCurrentVersion, versionsAhead, maintainPRs, manageReleases, releaseGate, type JobCtx } from "./release.js";
+import { currentVersion, ensureMilestone, tendCurrentVersion, maintainPRs, manageReleases, releaseGate, type JobCtx } from "./release.js";
 
 const once = process.argv.includes("--once");
 const running = new Map<number, Promise<void>>();
@@ -148,22 +148,18 @@ async function tick(base: string): Promise<void> {
     lastPoll = `paused until ${new Date(pausedUntil).toLocaleTimeString()}`;
     return;
   }
-  await recoverStale().catch((e) => log("warn", "poll", `stale check failed: ${e.message}`));
-  if (config.autoMerge) {
-    const jobs = await maintainPRs((n) => running.has(n), jobCtx(base)).catch((e) => {
-      log("warn", "merge", `PR check failed: ${e.message}`);
-      return [];
-    });
-    for (const job of jobs.slice(0, Math.max(0, config.maxParallel - running.size))) startJob(job);
-  }
+  await recoverStale(await currentVersion()).catch((e) => log("warn", "poll", `stale check failed: ${e.message}`));
+  const jobs = await maintainPRs((n) => running.has(n), jobCtx(base)).catch((e) => {
+    log("warn", "maintenance", `PR check failed: ${e.message}`);
+    return [];
+  });
+  for (const job of jobs.slice(0, Math.max(0, config.maxParallel - running.size))) startJob(job);
   if (config.autoRelease) await manageReleases(base).catch((e) => log("warn", "release", `release check failed: ${e.message}`));
   // queue scan runs even when all slots are busy, so versions are assigned as soon as issues appear
   const free = config.maxParallel - running.size;
   const issues: gh.Issue[] = [];
   let current = await currentVersion();
   if (current) await tendCurrentVersion(current).catch((e) => log("warn", "versions", `tending ${current} failed: ${e.message}`));
-  // the current version first, then up to NONA_WORK_AHEAD later ones (merged only when their turn comes)
-  const order = current ? [current, ...(await versionsAhead(current, config.workAhead).catch(() => []))] : [];
   for (const i of await gh.listFreeIssues()) {
     if (running.has(i.number)) continue;
     // only work given by trusted users (author, or a trusted "/nona approve" comment)
@@ -174,24 +170,19 @@ async function tick(base: string): Promise<void> {
     }
     // every queued issue gets its version up front, so the release plan is visible on GitHub
     if (!i.milestone) await ensureMilestone(i, forIssue(i.number)).catch((e) => log("warn", "versions", `#${i.number}: ${e.message}`));
-    // a release waits until every other issue of its version is closed
-    if (!(await releaseGate(i, forIssue(i.number)).catch(() => false))) continue;
-    // versions ship in order: only issues of the current version are started
-    if (!current) {
-      current = i.milestone?.title;
-      if (current) order.push(current);
-    }
+    // A newly assigned issue may create the first milestone. Re-read authoritative state;
+    // never infer the current version from whichever queued issue happens to appear first.
+    if (!current) current = await currentVersion();
     const title = i.milestone?.title ?? "";
-    // a release is prepared only for the current version (its changelog must follow the previous release)
-    const allowed = isReleaseIssue(i) ? title === current : order.includes(title);
-    if (!allowed) {
+    if (!current || title !== current) {
       skipOnce(`ver-${i.number}-${current}`, () => log("info", "poll", `#${i.number} waits: it is for ${title || "no version"}, current version is ${current}`, i.number));
       continue;
     }
+    // A release waits until every other issue of its version is closed.
+    if (!(await releaseGate(i, forIssue(i.number)).catch(() => false))) continue;
     issues.push(i);
   }
-  // current version first, then the next ones in order
-  issues.sort((a, b) => order.indexOf(a.milestone?.title ?? "") - order.indexOf(b.milestone?.title ?? "") || a.number - b.number);
+  issues.sort((a, b) => a.number - b.number);
   lastPoll = free > 0 ? `${issues.length} free issue(s)` : `all slots busy, ${issues.length} waiting`;
   if (free <= 0) return;
   if (issues.length) log("info", "poll", `${issues.length} free issue(s), taking ${Math.min(free, issues.length)}`);
@@ -268,9 +259,11 @@ function pidAlive(pid: number): boolean {
  * when its status comment is older than NONA_STALE_AFTER, or it ran on this machine and its process
  * is gone. Work it already pushed is resumed (or redone) by the next run.
  */
-async function recoverStale(): Promise<void> {
+async function recoverStale(current: string | undefined): Promise<void> {
+  if (!current) return;
   for (const issue of await gh.listWip()) {
     if (running.has(issue.number)) continue;
+    if (issue.milestone?.title !== current) continue;
     const st = await gh.readStatus(issue.number).catch(() => null);
     const age = st?.ts ? Date.now() - Date.parse(st.ts) : Infinity;
     // ours but not running (e.g. its release failed while offline) counts as dead too

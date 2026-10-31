@@ -12,6 +12,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Optional Codex CLI provider for the existing issue-to-PR pipeline, with saved CLI login, structured completion/error handling, process-tree cancellation and honest usage reporting (#39).
 - Lead time tracking: issue opened → released in a tagged version. Recorded on every release (log, `.nona/leadtime.csv`, comment on the release issue); `scripts/leadtime.mjs` reports it for all tagged versions.
 
+### Fixed
+
+- Enforce serial release completion for issue dispatch, PR maintenance and release preparation (#41). Nonzero `NONA_WORK_AHEAD` overrides now reject startup. Tags alone cannot unlock a later milestone: require a published non-draft release, successful configured workflow on the exact peeled tag commit, all required nonempty uploaded assets and final milestone closure. Closed-but-incomplete milestones remain current; Nona enforcement starts at v0.34.0 with all eight native archives and SHA256SUMS required.
+- Repair current-version CI and branch conflicts independently of auto-merge permission. Preserve future and historical PRs while release evidence is missing, and keep milestones open after tagging until publication is verified. Record lead time using publication time when finalizing a verified release.
+- Order workflow evidence by rerun attempt start time, require positive successful CI evidence before auto-merging any PR, restrict stale-claim recovery to the current milestone and preserve other workers' claimed blockers instead of moving or retrying them.
+
 ## v0.1.0 - 2026-10-15
 
 ### Added
