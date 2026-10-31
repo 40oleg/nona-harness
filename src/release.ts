@@ -126,10 +126,16 @@ function verifyMilestoneMembers(ms: gh.Milestone, issues: gh.MilestoneIssue[]): 
     throw new Error(`Milestone ${ms.title} returned no issues without verified zero snapshot counters`);
 }
 
-/** Issue-only responses cannot overrule open PRs or unavailable milestone counters. */
-function milestoneWorkClosed(ms: gh.Milestone, issues: gh.MilestoneIssue[]): boolean {
-  return ms.open_issues === 0 && Number.isSafeInteger(ms.closed_issues) && ms.closed_issues >= 0 &&
-    !issues.some((issue) => issue.state === "OPEN");
+/** Completion additionally needs an explicit REST check that includes both issues and PRs. */
+async function milestoneWorkClosed(ms: gh.Milestone, issues: gh.MilestoneIssue[]): Promise<boolean> {
+  if (ms.open_issues !== 0 || !Number.isSafeInteger(ms.closed_issues) || ms.closed_issues < 0 ||
+    issues.some((issue) => issue.state === "OPEN")) return false;
+  try {
+    return await gh.milestoneHasNoOpenMembers(ms.number);
+  } catch (e: any) {
+    once(`open-members-unavailable-${ms.number}`, () => log("warn", "release", `${ms.title}: open issue/PR membership is unavailable; holding completion (${e.message})`));
+    return false;
+  }
 }
 
 /** The oldest unfinished version, including prematurely closed milestones at the enforcement floor. */
@@ -145,7 +151,7 @@ export async function currentVersion(): Promise<string | undefined> {
     if (issues.length === 0 && !assigned.has(m.title) && m.state === "open" && !tagged && !isReleaseAnchor(m.title)) continue;
     if (strict && tagged) {
       const status = await readReleaseStatus(tagFor(m.title));
-      if (status.complete && m.state === "closed" && milestoneWorkClosed(m, issues)) continue;
+      if (status.complete && m.state === "closed" && (await milestoneWorkClosed(m, issues))) continue;
       const why = status.complete ? "milestone closure, member states or counters are not verified" : status.reason;
       once(`release-wait-${m.title}-${why}`, () => log("info", "versions", `${m.title} remains current: ${why}`));
     }
@@ -447,8 +453,8 @@ export async function manageReleases(base: string): Promise<void> {
     if (issues.length === 0 && ms.state === "open" && !tags.includes(tag) && !isReleaseAnchor(ms.title)) continue;
     if (strict && tags.includes(tag)) {
       const status = await readReleaseStatus(tag);
-      if (!status.complete || !milestoneWorkClosed(ms, issues)) {
-        const why = status.complete ? "milestone has open work or unavailable counters" : status.reason;
+      if (!status.complete || !(await milestoneWorkClosed(ms, issues))) {
+        const why = status.complete ? "milestone has open work or unavailable completion evidence" : status.reason;
         once(`publish-wait-${tag}-${why}`, () => log("info", "release", `${tag}: waiting for release completion — ${why}`));
         return;
       }
@@ -477,8 +483,8 @@ async function releaseVersion(ms: gh.Milestone, tag: string, issues: gh.Mileston
       return;
     }
     if (rel.some((i) => i.state === "OPEN")) return; // release PR in progress
-    if (!milestoneWorkClosed(ms, issues)) {
-      once(`tag-counters-${ms.number}-${ms.open_issues}-${ms.closed_issues}`, () => log("info", "release", `${tag}: not tagging until zero open work and known milestone counters are verified`));
+    if (!(await milestoneWorkClosed(ms, issues))) {
+      once(`tag-counters-${ms.number}-${ms.open_issues}-${ms.closed_issues}`, () => log("info", "release", `${tag}: not tagging until issue/PR membership and milestone counters verify zero open work`));
       return;
     }
 

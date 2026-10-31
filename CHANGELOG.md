@@ -14,6 +14,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Verify an explicitly empty REST open-member response, including pull requests, before release advancement, final milestone closure or tagging. Open, malformed or unavailable membership evidence holds completion without blocking current-version CI repair (#47).
 - Require zero open work and known nonnegative milestone counters before release advancement, final milestone closure or tagging, even when every returned issue is closed; current-version CI repair remains available while completion is held (#45).
 - Fail closed when a requested milestone disappears from metadata or an empty member response contradicts populated/unknown counters. Enforced tags and an explicitly configured release floor retain their place even when the initial milestone list omits them; incomplete evidence can no longer skip, prepare or finalize a release (#43).
 - Enforce serial release completion for issue dispatch, PR maintenance and release preparation (#41). Nonzero `NONA_WORK_AHEAD` overrides now reject startup. Tags alone cannot unlock a later milestone: require a published non-draft release, successful configured workflow on the exact peeled tag commit, all required nonempty uploaded assets and final milestone closure. Closed-but-incomplete milestones remain current; Nona enforcement starts at v0.34.0 with all eight native archives and SHA256SUMS required.

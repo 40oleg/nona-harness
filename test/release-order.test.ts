@@ -47,6 +47,7 @@ type Fixture = {
   tagSha: string | null; error?: string; prs: any[]; queued: ReturnType<typeof issue>[];
   issueVersions?: Record<number, string>;
   createdReleaseMilestone?: string;
+  openMembership?: "open-pr" | "malformed";
   wip?: ReturnType<typeof issue>[];
   actions: string[]; queries: string[];
 };
@@ -68,6 +69,12 @@ mock.module("../src/github.ts", { namedExports: {
   listTags: async () => { checkError("tags"); return fixture.tags; },
   listMilestones: async (state = "open") => { checkError("milestones"); return fixture.milestones.filter((m) => state === "all" || m.state === state); },
   issuesInMilestone: async (title: string) => { checkError("issues"); return fixture.members[title] ?? []; },
+  milestoneHasNoOpenMembers: async (number: number) => {
+    fixture.queries.push(`open-member-number:${number}`);
+    checkError("open-members");
+    if (fixture.openMembership === "malformed") throw new Error("Invalid open milestone member metadata");
+    return fixture.openMembership !== "open-pr";
+  },
   tagCommit: async () => { checkError("tag"); return fixture.tagSha; },
   releaseForTag: async () => { checkError("release"); return fixture.release; },
   releaseWorkflowRuns: async () => { checkError("workflow"); return fixture.runs; },
@@ -303,6 +310,44 @@ const pr = (n: number, conclusion = "failure") => ({
   statusCheckRollup: [{ name: "native-platforms", status: "completed", conclusion }],
 });
 const ctx = { base: "main", mode: () => "codex" as const, signal: new AbortController().signal };
+
+for (const [name, arrange] of [
+  ["open PR", () => { fixture.openMembership = "open-pr"; }],
+  ["malformed membership", () => { fixture.openMembership = "malformed"; }],
+  ["unavailable membership", () => { fixture.error = "open-members"; }],
+] as [string, () => void][]) {
+  test(`${name} holds a published closed version current while CI repair remains available`, async () => {
+    fixture.milestones[1].state = "closed";
+    fixture.prs = [pr(341)];
+    arrange();
+    assert.deepEqual((await releases.maintainPRs(() => false, ctx)).map((job) => [job.issue, job.kind]), [[341, "ci-fix"]]);
+    assert.equal(await releases.currentVersion(), "v0.34.0");
+    assert.deepEqual(fixture.actions, []);
+    assert.ok(fixture.queries.includes("open-member-number:34"));
+  });
+  test(`${name} prevents final milestone closure despite zero counters and all closed issues`, async () => {
+    arrange();
+    await releases.manageReleases("main");
+    assert.deepEqual(fixture.actions, []);
+    assert.equal(fixture.milestones[1].state, "open");
+    assert.ok(fixture.queries.includes("open-member-number:34"));
+  });
+  test(`${name} prevents a closed published milestone from yielding to next release preparation`, async () => {
+    fixture.milestones[1].state = "closed";
+    fixture.members["v0.35.0"] = [member(351)];
+    arrange();
+    await releases.manageReleases("main");
+    assert.deepEqual(fixture.actions, []);
+    assert.ok(fixture.queries.includes("open-member-number:34"));
+  });
+  test(`${name} prevents tagging despite zero counters and a closed merged release issue`, async () => {
+    fixture.tags = ["v0.33.0"];
+    arrange();
+    await releases.manageReleases("main");
+    assert.deepEqual(fixture.actions, []);
+    assert.ok(fixture.queries.includes("open-member-number:34"));
+  });
+}
 
 for (const [name, counts] of [
   ["positive open", { open_issues: 1, closed_issues: 1 }],
