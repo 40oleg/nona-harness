@@ -391,10 +391,12 @@ export interface ReleaseWorkflowRun {
   conclusion: string | null;
 }
 
-/** The latest bounded set for this exact commit and configured workflow; manual dry runs do not count. */
+/** Require a complete bounded set for this exact commit and workflow; manual dry runs do not count. */
 export async function releaseWorkflowRuns(sha: string): Promise<ReleaseWorkflowRun[]> {
   const result = JSON.parse(await gh("api", `repos/${config.repo}/actions/workflows/${encodeURIComponent(config.releaseWorkflow)}/runs?head_sha=${encodeURIComponent(sha)}&event=push&per_page=100`));
-  if (!Array.isArray(result.workflow_runs)) throw new Error("Invalid release workflow metadata");
+  if (!Array.isArray(result?.workflow_runs) || !Number.isSafeInteger(result.total_count) ||
+    result.total_count < 0 || result.total_count > 100 || result.total_count !== result.workflow_runs.length)
+    throw new Error("Incomplete or invalid release workflow metadata");
   return result.workflow_runs;
 }
 
