@@ -46,6 +46,7 @@ type Fixture = {
   release: ReturnType<typeof published> | null; runs: ReturnType<typeof successfulRun>[];
   tagSha: string | null; error?: string; prs: any[]; queued: ReturnType<typeof issue>[];
   issueVersions?: Record<number, string>;
+  createdReleaseMilestone?: string;
   wip?: ReturnType<typeof issue>[];
   actions: string[]; queries: string[];
 };
@@ -82,7 +83,9 @@ mock.module("../src/github.ts", { namedExports: {
   releaseBuildRunning: async () => false, rerunCancelled: async () => 0,
   commitDate: async () => Date.now() - 3_600_000, updateBranch: action("update-branch"),
   closingMergeCommit: async () => sha, comment: action("comment"),
-  createIssue: async () => { fixture.actions.push("create-release"); return 900; },
+  createIssue: async (_title: string, _body: string, _labels: string[], milestone?: string) => {
+    fixture.actions.push("create-release"); fixture.createdReleaseMilestone = milestone; return 900;
+  },
   setMilestone: action("move-milestone"),
   ensureLabels: async () => {}, trustedUsers: async () => new Set(["owner"]), listWip: async () => fixture.wip ?? [],
   readStatus: async (n: number) => { fixture.queries.push(`status:${n}`); return null; },
@@ -124,6 +127,8 @@ beforeEach(() => {
   config.autoMerge = false;
   config.autoRelease = false;
   config.adoptVersionIssues = false;
+  config.releaseEnforcementFloor = "v0.34.0";
+  config.releaseEnforcementFloorConfigured = true;
 });
 
 for (const [name, alter] of [
@@ -170,9 +175,99 @@ test("published release still requires final milestone closure", async () => {
 });
 test("tagged milestone cannot bypass final closure just because its issue list is empty", async () => {
   fixture.members["v0.34.0"] = [];
+  fixture.milestones[1].closed_issues = 0;
   assert.equal(await releases.currentVersion(), "v0.34.0");
   await releases.manageReleases("main");
   assert.ok(fixture.actions.includes("close-milestone:34"));
+});
+for (const [name, counts] of [
+  ["populated", { open_issues: 1, closed_issues: 0 }],
+  ["unknown", { open_issues: undefined, closed_issues: 0 }],
+] as const) {
+  test(`empty untagged milestone with ${name} snapshot counters cannot select or prepare the next release`, async () => {
+    fixture.tags = ["v0.33.0"];
+    fixture.members["v0.34.0"] = [];
+    fixture.members["v0.35.0"] = [member(351)];
+    Object.assign(fixture.milestones[1], counts);
+    await assert.rejects(releases.currentVersion(), /milestone.*v0\.34\.0/i);
+    await assert.rejects(releases.manageReleases("main"), /milestone.*v0\.34\.0/i);
+    assert.deepEqual(fixture.actions, []);
+  });
+  for (const state of ["open", "closed"]) {
+    test(`published ${state} milestone with ${name} snapshot counters cannot finalize from empty issue evidence`, async () => {
+      fixture.members["v0.34.0"] = [];
+      fixture.members["v0.35.0"] = [member(351)];
+      Object.assign(fixture.milestones[1], counts, { state });
+      await assert.rejects(releases.currentVersion(), /milestone.*v0\.34\.0/i);
+      await assert.rejects(releases.manageReleases("main"), /milestone.*v0\.34\.0/i);
+      assert.deepEqual(fixture.actions, []);
+    });
+  }
+}
+test("genuinely empty unanchored placeholder still yields after the configured first release finishes", async () => {
+  fixture.milestones[1].state = "closed";
+  fixture.milestones[2].closed_issues = 0;
+  fixture.members["v0.35.0"] = [];
+  fixture.milestones.push(milestone(36, "v0.36.0"));
+  fixture.members["v0.36.0"] = [member(361)];
+  assert.equal(await releases.currentVersion(), "v0.36.0");
+  await releases.manageReleases("main");
+  assert.deepEqual(fixture.actions, ["create-release"]);
+  assert.equal(fixture.createdReleaseMilestone, "v0.36.0");
+});
+test("configured first release stays current even with a verified empty milestone and no tag", async () => {
+  fixture.tags = ["v0.33.0"];
+  fixture.members["v0.34.0"] = [];
+  fixture.milestones[1].closed_issues = 0;
+  assert.equal(await releases.currentVersion(), "v0.34.0");
+});
+test("configured empty first release is prepared before a ready later version", async () => {
+  fixture.tags = ["v0.33.0"];
+  fixture.members["v0.34.0"] = [];
+  fixture.milestones[1].closed_issues = 0;
+  fixture.members["v0.35.0"] = [member(351)];
+  await releases.manageReleases("main");
+  assert.deepEqual(fixture.actions, ["create-release"]);
+  assert.equal(fixture.createdReleaseMilestone, "v0.34.0");
+});
+for (const tagged of [false, true]) {
+  test(`missing configured floor milestone holds later work when its tag is ${tagged ? "present" : "absent"}`, async () => {
+    fixture.milestones = fixture.milestones.filter((m) => m.title !== "v0.34.0");
+    fixture.tags = tagged ? ["v0.33.0", "v0.34.0"] : ["v0.33.0"];
+    fixture.members["v0.35.0"] = [member(351)];
+    await assert.rejects(releases.currentVersion(), /milestone.*v0\.34\.0/i);
+    await assert.rejects(releases.manageReleases("main"), /milestone.*v0\.34\.0/i);
+    assert.deepEqual(fixture.actions, []);
+  });
+}
+test("enforced tag beyond the floor cannot lose its final milestone evidence", async () => {
+  fixture.milestones[1].state = "closed";
+  fixture.milestones = fixture.milestones.filter((m) => m.title !== "v0.35.0");
+  fixture.milestones.push(milestone(36, "v0.36.0"));
+  fixture.members["v0.36.0"] = [member(361)];
+  fixture.tags.push("v0.35.0");
+  await assert.rejects(releases.manageReleases("main"), /milestone.*v0\.35\.0/i);
+  await assert.rejects(releases.currentVersion(), /milestone.*v0\.35\.0/i);
+  assert.deepEqual(fixture.actions, []);
+});
+test("missing future milestone evidence does not block earlier current release repair", async () => {
+  fixture.release = null;
+  fixture.tags.push("v0.35.0");
+  fixture.milestones = fixture.milestones.filter((m) => m.title !== "v0.35.0");
+  fixture.prs = [pr(341)];
+  assert.equal(await releases.currentVersion(), "v0.34.0");
+  assert.deepEqual((await releases.maintainPRs(() => false, ctx)).map((job) => [job.issue, job.kind]), [[341, "ci-fix"]]);
+  await releases.manageReleases("main");
+  assert.deepEqual(fixture.actions, []);
+});
+test("generic default enforcement floor does not invent a required v0.0.0 milestone", async () => {
+  config.releaseEnforcementFloor = "v0.0.0";
+  config.releaseEnforcementFloorConfigured = false;
+  fixture.tags = [];
+  fixture.milestones = [milestone(35, "v0.35.0")];
+  assert.equal(await releases.currentVersion(), "v0.35.0");
+  await releases.manageReleases("main");
+  assert.deepEqual(fixture.actions, []);
 });
 test("all publication evidence and closed milestone unlock the next version", async () => {
   fixture.milestones[1].state = "closed";

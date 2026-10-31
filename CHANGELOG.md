@@ -14,6 +14,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Fail closed when a requested milestone disappears from metadata or an empty member response contradicts populated/unknown counters. Enforced tags and an explicitly configured release floor retain their place even when the initial milestone list omits them; incomplete evidence can no longer skip, prepare or finalize a release (#43).
 - Enforce serial release completion for issue dispatch, PR maintenance and release preparation (#41). Nonzero `NONA_WORK_AHEAD` overrides now reject startup. Tags alone cannot unlock a later milestone: require a published non-draft release, successful configured workflow on the exact peeled tag commit, all required nonempty uploaded assets and final milestone closure. Closed-but-incomplete milestones remain current; Nona enforcement starts at v0.34.0 with all eight native archives and SHA256SUMS required.
 - Repair current-version CI and branch conflicts independently of auto-merge permission. Preserve future and historical PRs while release evidence is missing, and keep milestones open after tagging until publication is verified. Record lead time using publication time when finalizing a verified release.
 - Order workflow evidence by rerun attempt start time, require positive successful CI evidence before auto-merging any PR, restrict stale-claim recovery to the current milestone and preserve other workers' claimed blockers instead of moving or retrying them.
