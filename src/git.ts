@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs";
+import { execFile } from "node:child_process";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { config } from "./config.js";
 import { sh } from "./sh.js";
 
@@ -18,6 +20,7 @@ function serialized<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 const git = (cwd: string, ...args: string[]) => sh("git", args, cwd);
+const execFileAsync = promisify(execFile);
 
 export async function ensureClone(): Promise<void> {
   await mkdir(wtRoot, { recursive: true });
@@ -149,6 +152,20 @@ export async function stageResolvedConflicts(ws: Workspace): Promise<void> {
   // views in case the agent could stage some files but not the complete merge.
   await git(ws.dir, "diff", "--check");
   await git(ws.dir, "diff", "--cached", "--check");
+  // Neither diff view includes new files. Preflight each before touching the
+  // real index; Git recognizes /dev/null on Windows as well as POSIX hosts.
+  const untracked = (await git(ws.dir, "ls-files", "--others", "--exclude-standard", "-z")).split("\0").filter(Boolean);
+  for (const path of untracked) {
+    try {
+      await execFileAsync("git", ["diff", "--no-index", "--check", "--", "/dev/null", path], { cwd: ws.dir });
+    } catch (error: any) {
+      // --no-index returns 1 for an ordinary addition even with --check. Only
+      // that exact status without diagnostics is safe; marker/errors stay fatal.
+      if (error.code !== 1 || error.stdout?.trim() || error.stderr?.trim()) {
+        throw new Error(String(error.stderr || error.stdout || error.message).trim());
+      }
+    }
+  }
   await git(ws.dir, "add", "-A");
 }
 

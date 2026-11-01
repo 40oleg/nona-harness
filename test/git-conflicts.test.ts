@@ -38,6 +38,7 @@ test("host stages marker-free merge resolutions and deletions left unindexed by 
   try {
     const resolved = "branch entry\nrelease entry\n";
     writeFileSync(join(f.dir, "CHANGELOG.md"), resolved);
+    writeFileSync(join(f.dir, "new resolution.txt"), "resolved addition\n");
     rmSync(join(f.dir, "obsolete.txt"));
     assert.equal(await hasConflicts(f.ws), true, "editing content does not clear the unmerged index");
     await stageResolvedConflicts(f.ws);
@@ -46,6 +47,7 @@ test("host stages marker-free merge resolutions and deletions left unindexed by 
     assert.equal(await commitAll(f.ws, "merge release"), true);
     assert.equal(f.git("rev-list", "--parents", "-n", "1", "HEAD").split(" ").length, 3);
     assert.equal(readFileSync(join(f.dir, "CHANGELOG.md"), "utf8"), resolved);
+    assert.equal(f.git("show", "HEAD:new resolution.txt"), "resolved addition");
     assert.equal(f.git("status", "--short"), "");
   } finally { f.cleanup(); }
 });
@@ -71,5 +73,20 @@ test("host refuses conflict markers already staged by an agent", async () => {
     await assert.rejects(stageResolvedConflicts(f.ws), /leftover conflict marker/);
     assert.equal(f.git("ls-files", "--stage"), before);
     assert.equal(f.git("rev-parse", "HEAD"), head);
+  } finally { f.cleanup(); }
+});
+
+test("host refuses conflict markers in an untracked resolution file before changing the index", async () => {
+  const f = fixture();
+  try {
+    writeFileSync(join(f.dir, "CHANGELOG.md"), "branch entry\nrelease entry\n");
+    writeFileSync(join(f.dir, "new-resolution.txt"), "<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\n");
+    const before = f.git("ls-files", "--stage");
+    const head = f.git("rev-parse", "HEAD");
+    await assert.rejects(stageResolvedConflicts(f.ws), /leftover conflict marker/);
+    assert.equal(f.git("ls-files", "--stage"), before);
+    assert.equal(f.git("rev-parse", "HEAD"), head);
+    assert.equal(f.git("ls-files", "--others", "--exclude-standard"), "new-resolution.txt");
+    assert.equal(await hasConflicts(f.ws), true);
   } finally { f.cleanup(); }
 });
