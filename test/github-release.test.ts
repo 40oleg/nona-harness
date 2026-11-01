@@ -5,10 +5,13 @@ process.env.NONA_REPO = "40oleg/github-fixture";
 process.env.NONA_WORK_AHEAD = "0";
 let responses: (unknown | Error)[];
 let requests: string[][];
+let rejectGraphQLLabelEdit: boolean;
 mock.module("../src/sh.ts", { namedExports: {
   sh: async (command: string, args: string[]) => {
     assert.equal(command, "gh");
     requests.push(args);
+    if (rejectGraphQLLabelEdit && args[0] === "pr" && args[1] === "edit")
+      throw new Error("GraphQL: Resource not accessible; token requires read:org");
     assert.ok(responses.length, `unexpected request ${args.join(" ")}`);
     const next = responses.shift();
     if (next instanceof Error) throw next;
@@ -16,7 +19,15 @@ mock.module("../src/sh.ts", { namedExports: {
   },
 } });
 const github = await import("../src/github.js");
-beforeEach(() => { responses = []; requests = []; });
+beforeEach(() => { responses = []; requests = []; rejectGraphQLLabelEdit = false; });
+
+test("REST label updates work when GraphQL PR editing requires unavailable read:org scope", async () => {
+  rejectGraphQLLabelEdit = true;
+  const headSha = "a".repeat(40);
+  responses = [{ labels: [] }, [], { labels: [{ name: "full-ci" }], headRefOid: headSha }];
+  assert.deepEqual(await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), { added: true, headSha });
+  assert.deepEqual(requests[1], ["api", "-X", "POST", "repos/40oleg/github-fixture/issues/1/labels", "-f", "labels[]=full-ci"]);
+});
 
 test("a failed CI label update prevents publication instead of being swallowed", async () => {
   responses = [{ labels: [] }, new Error("label update forbidden")];
@@ -31,8 +42,9 @@ test("a successful label edit must be followed by verified labels", async () => 
 test("verified CI label updates preserve unrelated labels", async () => {
   responses = [{ labels: [{ name: "bug" }] }, "", { labels: [{ name: "bug" }, { name: "full-ci" }, { name: "custom-owner-label" }], headRefOid: "a".repeat(40) }];
   await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]);
-  assert.ok(requests[1].includes("--add-label"));
-  assert.ok(!requests[1].includes("--remove-label"));
+  assert.equal(requests[1][0], "api");
+  assert.ok(requests[1].includes("labels[]=full-ci"));
+  assert.ok(!requests[1].includes("labels[]=bug"));
   assert.equal(requests[0][1], "view");
   assert.equal(requests[2][1], "view");
 });
@@ -44,8 +56,11 @@ test("label read-back reports a repaired label and its verified remote head", as
 });
 test("existing labels do not report a repair that would trigger redundant CI", async () => {
   const metadata = { labels: [{ name: "full-ci" }], headRefOid: "a".repeat(40) };
-  responses = [metadata, "", metadata];
+  rejectGraphQLLabelEdit = true;
+  responses = [metadata, metadata];
   assert.deepEqual(await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), { added: false, headSha: metadata.headRefOid });
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every((request) => request[0] === "pr" && request[1] === "view"));
 });
 test("a repaired label without verified remote head metadata blocks publication", async () => {
   responses = [{ labels: [] }, "", { labels: [{ name: "full-ci" }] }];
@@ -54,7 +69,7 @@ test("a repaired label without verified remote head metadata blocks publication"
 for (const headRefOid of [undefined, null, "", "not-a-commit", "a".repeat(39)]) {
   test(`already-present CI labels require a valid remote head: ${JSON.stringify(headRefOid)}`, async () => {
     const metadata = { labels: [{ name: "full-ci" }], headRefOid };
-    responses = [metadata, "", metadata];
+    responses = [metadata, metadata];
     await assert.rejects(github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), /Invalid PR head SHA/);
   });
 }
@@ -62,6 +77,17 @@ test("no required CI labels means no metadata mutation or refresh", async () => 
   assert.deepEqual(await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", []), { added: false });
   assert.deepEqual(requests, []);
 });
+
+for (const url of [
+  "https://github.com/other/repo/pull/1", "http://github.com/40oleg/github-fixture/pull/1",
+  "https://github.com/40oleg/github-fixture/issues/1", "https://github.com/40oleg/github-fixture/pull/0",
+  "https://github.com/40oleg/github-fixture/pull/99999999999999999", "https://github.com/40oleg/github-fixture/pull/1?other=2",
+]) {
+  test(`label updates reject a mismatched or ambiguous PR URL: ${url}`, async () => {
+    await assert.rejects(github.addPRLabels(url, ["full-ci"]), /Invalid PR URL/);
+    assert.deepEqual(requests, []);
+  });
+}
 
 const publicationIssue = { number: 1, title: "fix", body: "", url: "https://example.test/issue/1",
   labels: [{ name: "bug" }, { name: "complex" }], milestone: { number: 35, title: "v0.35.0" } };
