@@ -233,7 +233,7 @@ export async function addPRLabels(prUrl: string, add: string[]): Promise<{ added
   const added = add.some((name) => !present.has(name));
   await gh("pr", "edit", prUrl, "-R", config.repo, ...add.flatMap((l) => ["--add-label", l]));
   const after = await verifyPRLabels(prUrl, add);
-  if (added && !/^[a-f\d]{40}$/i.test(after.headRefOid ?? ""))
+  if (!/^[a-f\d]{40}$/i.test(after.headRefOid ?? ""))
     throw new Error(`Invalid PR head SHA after repairing labels for ${prUrl}`);
   return { added, headSha: after.headRefOid };
 }

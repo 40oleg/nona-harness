@@ -3,14 +3,14 @@ import * as gh from "./github.js";
 import type { IssueLog } from "./log.js";
 import { sh } from "./sh.js";
 
-async function prepareLabels(issue: gh.Issue, ws: Workspace) {
+async function prepareLabels(issue: gh.Issue, ws: Workspace, finalPublication = false) {
   // Unknown changed paths cannot safely imply that no additional validation is required.
   const ci = gh.ciLabels(issue, await changedFiles(ws));
   const existing = await gh.findOpenPR(ws.branch);
   let refresh = false;
   if (existing) {
     const update = await gh.addPRLabels(existing, ci);
-    if (update.added) {
+    if (update.added || (finalPublication && ci.length > 0)) {
       const localHead = await sh("git", ["rev-parse", "HEAD"], ws.dir);
       if (!/^[a-f\d]{40}$/i.test(localHead)) throw new Error("Invalid local Git head while repairing CI labels");
       refresh = localHead === update.headSha;
@@ -42,7 +42,10 @@ export async function pushWithVerifiedLabels(issue: gh.Issue, ws: Workspace): Pr
 /** Publish only after CI labels are known and verified before the relevant PR synchronize event. */
 export async function publishPR(issue: gh.Issue, ws: Workspace, base: string,
   out: { body: string; draft?: boolean }, ilog: Pick<IssueLog, "info">): Promise<string> {
-  const { ci, existing, refresh } = await prepareLabels(issue, ws);
+  // A prior attempt may have created the PR but failed metadata verification.
+  // Final publication must synchronize that unchanged head even if its labels
+  // are already visible on retry; intermediate maintenance avoids this repeat.
+  const { ci, existing, refresh } = await prepareLabels(issue, ws, true);
   if (ci.length) ilog.info(`CI labels: ${ci.join(", ")}`);
   if (existing) {
     if (refresh) await triggerCI(issue, ws);

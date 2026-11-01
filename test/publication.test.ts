@@ -16,7 +16,7 @@ mock.module("../src/github.ts", { namedExports: {
   ciLabels: () => { events.push("ci-labels"); return ci; },
   findOpenPR: async () => { events.push("find-pr"); return existing; },
   addPRLabels: async () => { events.push("verify-existing-labels"); if (failure === "labels") throw new Error("labels unavailable"); return { added: labelsAdded, headSha: "a".repeat(40) }; },
-  openPR: async () => { events.push("create-and-verify-pr"); if (failure === "metadata") throw new Error("metadata unavailable"); return "https://example.test/pr/1"; },
+  openPR: async () => { events.push("create-and-verify-pr"); if (failure === "metadata") { existing = "https://example.test/pr/1"; throw new Error("metadata unavailable"); } return "https://example.test/pr/1"; },
 } });
 mock.module("../src/sh.ts", { namedExports: {
   sh: async (command: string, args: string[]) => {
@@ -46,8 +46,9 @@ beforeEach(() => { events.length = 0; existing = null; ci = ["full-ci", "gc-stre
 
 test("existing PR receives verified CI labels before its code push", async () => {
   existing = "https://example.test/pr/1";
+  localHead = "b".repeat(40);
   assert.equal(await publish(), existing);
-  assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "verify-existing-labels", "initial-push"]);
+  assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "verify-existing-labels", "local-head", "initial-push"]);
 });
 test("new PR triggers synchronize only after creation and verified metadata", async () => {
   await publish();
@@ -115,11 +116,11 @@ for (const [name, operation] of [
     await operation();
     assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "verify-existing-labels", "local-head", "ci-commit", "ci-push"]);
   });
-  test(`${name} avoids an extra CI commit when labels already existed on the same head`, async () => {
+  test(`${name} ${name === "final publication" ? "refreshes final CI" : "avoids redundant CI"} when labels already existed on the same head`, async () => {
     existing = "https://example.test/pr/1";
     await operation();
-    assert.ok(!events.includes("ci-commit"));
-    assert.ok(!events.includes("ci-push"));
+    assert.equal(events.includes("ci-commit"), name === "final publication");
+    assert.equal(events.includes("ci-push"), name === "final publication");
   });
   test(`${name} uses the code push when repaired labels accompany a changed head`, async () => {
     existing = "https://example.test/pr/1";
@@ -131,3 +132,15 @@ for (const [name, operation] of [
     assert.ok(events.includes(name === "intermediate progress" ? "progress-push" : "initial-push"));
   });
 }
+
+test("retry after PR creation metadata failure refreshes an unchanged head with already-visible labels", async () => {
+  failure = "metadata";
+  await assert.rejects(publish(), /metadata unavailable/);
+  assert.equal(existing, "https://example.test/pr/1");
+  assert.ok(!events.includes("ci-push"));
+  events.length = 0;
+  failure = "";
+  labelsAdded = false;
+  assert.equal(await publish(), existing);
+  assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "verify-existing-labels", "local-head", "ci-commit", "ci-push"]);
+});
