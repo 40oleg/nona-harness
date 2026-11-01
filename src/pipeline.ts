@@ -1,6 +1,7 @@
 import { runAgent, type AgentResult, type AuthMode } from "./agent.js";
 import { config } from "./config.js";
-import { commitAll, discardChanges, priorWork, pushProgress, resetToBase, type Workspace } from "./git.js";
+import { commitAll, discardChanges, priorWork, resetToBase, type Workspace } from "./git.js";
+import { publishProgress } from "./publication.js";
 import * as gh from "./github.js";
 import { setPhase, type IssueLog } from "./log.js";
 import {
@@ -232,7 +233,7 @@ async function workStep(ctx: Ctx, label: string, tier: Tier, prompt: string, com
   let res = await step(ctx, label, [tier], prompt);
   for (let k = 1; ranOut(res.r) && k <= config.stepContinuations; k++) {
     await commitAll(ctx.ws, `${commitMsg} (partial)`);
-    await pushProgress(ctx.ws).catch((e) => ctx.log.warn(`could not push progress: ${e.message}`));
+    await publishProgress(ctx.issue, ctx.ws).catch((e) => ctx.log.warn(`could not push progress: ${e.message}`));
     ctx.log.warn(`${label} · ran out of ${res.r.timedOut ? "time" : "turns"} → continuation ${k}/${config.stepContinuations}`);
     res = await step(ctx, `${label} cont ${k}`, [tier], `${prompt}
 
@@ -250,7 +251,7 @@ async function implement(ctx: Ctx, p: Plan): Promise<void> {
     s.doneBy = tier;
     s.summary = r.text;
     await commitAll(ctx.ws, `nona: #${ctx.issue.number} ${s.title}`);
-    await pushProgress(ctx.ws).catch((e) => ctx.log.warn(`could not push progress: ${e.message}`));
+    await publishProgress(ctx.issue, ctx.ws).catch((e) => ctx.log.warn(`could not push progress: ${e.message}`));
     if (!r.ok) throw new Error(`Step ${i + 1} "${s.title}" failed: ${r.text}`);
   }
 }
@@ -312,7 +313,7 @@ Fix every blocking finding (and minor ones when cheap). Run the relevant tests. 
 ${resourceRules()}`;
   const { r } = await workStep(ctx, `fix ${round}`, FIXER, prompt, `nona: #${ctx.issue.number} address review (round ${round})`);
   await commitAll(ctx.ws, `nona: #${ctx.issue.number} address review (round ${round})`);
-  await pushProgress(ctx.ws).catch((e) => ctx.log.warn(`could not push progress: ${e.message}`));
+  await publishProgress(ctx.issue, ctx.ws).catch((e) => ctx.log.warn(`could not push progress: ${e.message}`));
   if (!r.ok) throw new Error(`Fixing review findings failed: ${r.text}`);
 }
 
@@ -340,7 +341,7 @@ export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode
   if (p.priorWork === "redo") {
     log.warn("resume · planner rejected the earlier work → resetting the branch and starting over");
     await resetToBase(ws);
-    await pushProgress(ws).catch(() => {});
+    await publishProgress(issue, ws).catch(() => {});
     resumeNote = "_An interrupted earlier attempt was discarded; starting over._";
   } else if (p.priorWork === "continue") {
     log.info("resume · continuing on top of the earlier commits");

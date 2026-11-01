@@ -3,11 +3,12 @@ import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { NETWORK_TEXT, type AuthMode } from "./agent.js";
 import { config } from "./config.js";
-import { changedFiles, commitsAhead, createWorkspace, diffStat, ensureClone, push, removeWorkspace } from "./git.js";
+import { commitsAhead, createWorkspace, diffStat, ensureClone, removeWorkspace } from "./git.js";
 import * as gh from "./github.js";
 import { activity, fmtDuration, forIssue, log, logDir, setPhase } from "./log.js";
 import { MODEL } from "./models.js";
 import { runPipeline, StopError } from "./pipeline.js";
+import { publishPR } from "./publication.js";
 import { currentVersion, ensureMilestone, tendCurrentVersion, maintainPRs, manageReleases, releaseGate, type JobCtx } from "./release.js";
 
 const once = process.argv.includes("--once");
@@ -72,13 +73,7 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
       return;
     }
     ilog.info(`diff:\n${await diffStat(ws)}`);
-    await push(ws);
-    // An interrupted run may already have opened the PR.
-    const ci = gh.ciLabels(issue, await changedFiles(ws).catch(() => []));
-    if (ci.length) ilog.info(`CI labels: ${ci.join(", ")}`);
-    const existing = await gh.findOpenPR(ws.branch);
-    if (existing) await gh.addPRLabels(existing, ci);
-    const prUrl = existing ?? (await gh.openPR(issue, ws.branch, base, out.body, out.draft, ci));
+    const prUrl = await publishPR(issue, ws, base, out, ilog);
     await gh.markDone(issue, prUrl);
     doneCount++;
     ilog.info(`✔ ${out.draft ? "draft " : ""}PR ${prUrl}`);

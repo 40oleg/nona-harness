@@ -18,6 +18,65 @@ mock.module("../src/sh.ts", { namedExports: {
 const github = await import("../src/github.js");
 beforeEach(() => { responses = []; requests = []; });
 
+test("a failed CI label update prevents publication instead of being swallowed", async () => {
+  responses = [{ labels: [] }, new Error("label update forbidden")];
+  await assert.rejects(github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), /forbidden/);
+});
+
+test("a successful label edit must be followed by verified labels", async () => {
+  responses = [{ labels: [] }, "", { labels: [{ name: "bug" }] }];
+  await assert.rejects(github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), /missing.*full-ci/i);
+});
+
+test("verified CI label updates preserve unrelated labels", async () => {
+  responses = [{ labels: [{ name: "bug" }] }, "", { labels: [{ name: "bug" }, { name: "full-ci" }, { name: "custom-owner-label" }], headRefOid: "a".repeat(40) }];
+  await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]);
+  assert.ok(requests[1].includes("--add-label"));
+  assert.ok(!requests[1].includes("--remove-label"));
+  assert.equal(requests[0][1], "view");
+  assert.equal(requests[2][1], "view");
+});
+
+test("label read-back reports a repaired label and its verified remote head", async () => {
+  const headSha = "a".repeat(40);
+  responses = [{ labels: [{ name: "bug" }] }, "", { labels: [{ name: "bug" }, { name: "full-ci" }], headRefOid: headSha }];
+  assert.deepEqual(await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), { added: true, headSha });
+});
+test("existing labels do not report a repair that would trigger redundant CI", async () => {
+  const metadata = { labels: [{ name: "full-ci" }], headRefOid: "a".repeat(40) };
+  responses = [metadata, "", metadata];
+  assert.deepEqual(await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), { added: false, headSha: metadata.headRefOid });
+});
+test("a repaired label without verified remote head metadata blocks publication", async () => {
+  responses = [{ labels: [] }, "", { labels: [{ name: "full-ci" }] }];
+  await assert.rejects(github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), /Invalid PR head SHA/);
+});
+for (const headRefOid of [undefined, null, "", "not-a-commit", "a".repeat(39)]) {
+  test(`already-present CI labels require a valid remote head: ${JSON.stringify(headRefOid)}`, async () => {
+    const metadata = { labels: [{ name: "full-ci" }], headRefOid };
+    responses = [metadata, "", metadata];
+    await assert.rejects(github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), /Invalid PR head SHA/);
+  });
+}
+test("no required CI labels means no metadata mutation or refresh", async () => {
+  assert.deepEqual(await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", []), { added: false });
+  assert.deepEqual(requests, []);
+});
+
+const publicationIssue = { number: 1, title: "fix", body: "", url: "https://example.test/issue/1",
+  labels: [{ name: "bug" }, { name: "complex" }], milestone: { number: 35, title: "v0.35.0" } };
+test("new PR publication reads back every inherited label, CI label and planned milestone", async () => {
+  responses = ["https://github.com/40oleg/github-fixture/pull/1",
+    { labels: ["bug", "complex", "full-ci"].map((name) => ({ name })), milestone: { title: "v0.35.0" } }];
+  assert.equal(await github.openPR(publicationIssue, "nona/issue-1", "main", "fix", false, ["full-ci"]), "https://github.com/40oleg/github-fixture/pull/1");
+  assert.equal(requests.length, 2);
+});
+test("a newly created PR with missing milestone evidence fails publication", async () => {
+  responses = ["https://github.com/40oleg/github-fixture/pull/1",
+    { labels: ["bug", "complex", "full-ci"].map((name) => ({ name })), milestone: null }];
+  await assert.rejects(github.openPR(publicationIssue, "nona/issue-1", "main", "fix", false, ["full-ci"]), /milestone v0.35.0/);
+});
+
 test("annotated release tags are peeled to the exact commit", async () => {
   responses = [
     { object: { type: "tag", sha: "a".repeat(40) } },
