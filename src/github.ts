@@ -228,10 +228,20 @@ async function verifyPRLabels(prUrl: string, required: string[], milestone?: str
 /** CI labels are a publication requirement: failed edits or missing read-back evidence stop a push. */
 export async function addPRLabels(prUrl: string, add: string[]): Promise<{ added: boolean; headSha?: string }> {
   if (add.length === 0) return { added: false };
+  const url = new URL(prUrl);
+  const match = /^\/([^/]+)\/([^/]+)\/pull\/([1-9]\d*)\/?$/.exec(url.pathname);
+  if (url.protocol !== "https:" || url.hostname !== "github.com" || url.port || url.username || url.password ||
+    url.search || url.hash || !match || `${match[1]}/${match[2]}`.toLowerCase() !== config.repo.toLowerCase() ||
+    !Number.isSafeInteger(Number(match[3])))
+    throw new Error(`Invalid PR URL for ${config.repo}: ${prUrl}`);
   const before = await readPRMetadata(prUrl);
   const present = new Set(before.labels.map((label: any) => label.name));
-  const added = add.some((name) => !present.has(name));
-  await gh("pr", "edit", prUrl, "-R", config.repo, ...add.flatMap((l) => ["--add-label", l]));
+  const missing = add.filter((name) => !present.has(name));
+  const added = missing.length > 0;
+  // gh pr edit queries organization metadata even for a label-only change.
+  // The repository-scoped REST endpoint needs no read:org token permission.
+  if (added) await gh("api", "-X", "POST", `repos/${config.repo}/issues/${match[3]}/labels`,
+    ...missing.flatMap((name) => ["-f", `labels[]=${name}`]));
   const after = await verifyPRLabels(prUrl, add);
   if (!/^[a-f\d]{40}$/i.test(after.headRefOid ?? ""))
     throw new Error(`Invalid PR head SHA after repairing labels for ${prUrl}`);
