@@ -51,6 +51,13 @@ test("a repaired label without verified remote head metadata blocks publication"
   responses = [{ labels: [] }, "", { labels: [{ name: "full-ci" }] }];
   await assert.rejects(github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), /Invalid PR head SHA/);
 });
+for (const headRefOid of [undefined, null, "", "not-a-commit", "a".repeat(39)]) {
+  test(`already-present CI labels require a valid remote head: ${JSON.stringify(headRefOid)}`, async () => {
+    const metadata = { labels: [{ name: "full-ci" }], headRefOid };
+    responses = [metadata, "", metadata];
+    await assert.rejects(github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), /Invalid PR head SHA/);
+  });
+}
 test("no required CI labels means no metadata mutation or refresh", async () => {
   assert.deepEqual(await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", []), { added: false });
   assert.deepEqual(requests, []);
