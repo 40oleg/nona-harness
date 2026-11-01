@@ -202,7 +202,20 @@ const PR_LABELS = new Set(["bug", "enhancement", "documentation", "complex"]);
  */
 export function ciLabels(issue: Issue, files: string[]): string[] {
   const text = `${issue.title}\n${issue.body ?? ""}`;
-  const asks = (label: string) => new RegExp("`" + label + "`|\\b" + label + " label", "i").test(text);
+  const requested = new Set<string>();
+  const name = "[a-z][a-z0-9_:-]*";
+  const list = `${name}(?:\\s*(?:,\\s*(?:and\\s+)?|and\\s+|&\\s*)${name})*`;
+  const declaration = new RegExp(`^(?:required\\s+(?:(?:pr|ci)\\s+)?labels?\\s*(?::|=|are\\b)?\\s*(${list})|(?:apply|add|include|use)\\s+required\\s+(${list})\\s+(?:(?:pr|ci)\\s+)?labels?\\b)`, "i");
+  // Recognize affirmative declarations at a clause/bullet boundary, not arbitrary
+  // mentions elsewhere in prose. Limit each parse to a short requirement clause.
+  for (const statement of text.split(/[\r\n.!?;]/)) {
+    const clause = statement.trim().replace(/^[-*]\s+/, "").slice(0, 240);
+    if (/\b(?:optional|not required|not needed|do not|don't)\b/i.test(clause)) continue;
+    const match = declaration.exec(clause);
+    for (const label of (match?.[1] ?? match?.[2] ?? "").toLowerCase().match(/[a-z][a-z0-9_:-]*/g) ?? [])
+      requested.add(label);
+  }
+  const asks = (label: string) => requested.has(label) || new RegExp("`" + label + "`|\\b" + label + " label", "i").test(text);
   const fullCi = /^(src\/backend\/(arm64|bsd|darwin|macho)\/|src\/.*loader|scripts\/(bootstrap-selfhost|verify-selfhost|native-cli-smoke|package-native-cli)|tests\/selfhost-|\.github\/workflows\/(self-hosting|native-platforms|release)\.yml|package(-lock)?\.json$)/;
   const gcStress = /^src\/runtime\/(gc|memory|heap-layout|roots?|alloc[a-z-]*)\.ts$/;
   const out: string[] = [];
