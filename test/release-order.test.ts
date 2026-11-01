@@ -101,12 +101,15 @@ mock.module("../src/github.ts", { namedExports: {
   listFreeIssues: async () => fixture.queued, isAuthorized: async () => ({ ok: true, why: "fixture owner" }),
   defaultBranch: async () => "main", claim: action("claim"), closeVerified: action("verified"),
   failedChecksLog: async () => "fixture failure", markFailed: action("failed"),
+  ciLabels: () => ["full-ci"],
+  findOpenPR: async () => "https://example.test/pr/1",
+  addPRLabels: async () => { fixture.actions.push("verify-ci-labels"); },
   release: async (i: any) => { fixture.actions.push(`release-claim:${i.number}`); },
 } });
 mock.module("../src/git.ts", { namedExports: {
   ensureClone: async () => {}, createWorkspace: async (n: number) => ({ dir: directory, branch: `nona/issue-${n}`, base: "main" }),
   removeWorkspace: async () => {}, commitsAhead: async () => 0, changedFiles: async () => [], diffStat: async () => "",
-  push: async () => { fixture.actions.push("push"); }, commitAll: async () => {},
+  push: async () => { fixture.actions.push("push"); }, pushProgress: async () => {}, commitAll: async () => {},
   stageResolvedConflicts: async () => { fixture.actions.push("stage-resolved-conflicts"); },
   hasConflicts: async () => fixture.prs.some((pr) => pr.mergeable === "CONFLICTING") && !fixture.actions.includes("stage-resolved-conflicts"),
   mergeBaseInto: async () => !fixture.prs.some((pr) => pr.mergeable === "CONFLICTING"), remoteTagExists: async () => fixture.tags.includes("v0.34.0"),
@@ -400,7 +403,7 @@ test("conflict maintenance stages content resolved by an agent before checking t
   const jobs = await releases.maintainPRs(() => false, ctx);
   assert.equal(jobs.length, 1);
   await jobs[0].run();
-  assert.deepEqual(fixture.actions, ["agent:341", "stage-resolved-conflicts", "push"]);
+  assert.deepEqual(fixture.actions, ["agent:341", "stage-resolved-conflicts", "verify-ci-labels", "push"]);
 });
 test("historical and held future PRs receive no maintenance even when auto-merge is enabled", async () => {
   fixture.release = null;

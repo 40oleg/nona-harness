@@ -209,17 +209,28 @@ export function ciLabels(issue: Issue, files: string[]): string[] {
   return out;
 }
 
-/** Add labels to an existing PR (best effort; a missing label must not fail publishing). */
+async function verifyPRLabels(prUrl: string, required: string[], milestone?: string): Promise<void> {
+  const metadata = JSON.parse(await gh("pr", "view", prUrl, "-R", config.repo, "--json", "labels,milestone"));
+  if (!Array.isArray(metadata.labels)) throw new Error(`Invalid PR label metadata for ${prUrl}`);
+  const names = new Set(metadata.labels.map((label: any) => label.name));
+  const missing = required.filter((name) => !names.has(name));
+  if (missing.length) throw new Error(`PR is missing required labels: ${missing.join(", ")}`);
+  if (milestone && metadata.milestone?.title !== milestone)
+    throw new Error(`PR is missing required milestone ${milestone}`);
+}
+
+/** CI labels are a publication requirement: failed edits or missing read-back evidence stop a push. */
 export async function addPRLabels(prUrl: string, add: string[]): Promise<void> {
   if (add.length === 0) return;
-  await gh("pr", "edit", prUrl, "-R", config.repo, ...add.flatMap((l) => ["--add-label", l])).catch(() => {});
+  await gh("pr", "edit", prUrl, "-R", config.repo, ...add.flatMap((l) => ["--add-label", l]));
+  await verifyPRLabels(prUrl, add);
 }
 
 export async function openPR(issue: Issue, branch: string, base: string, body: string, draft = false, extraLabels: string[] = []): Promise<string> {
   // the PR takes the type label and the milestone (version) of its issue
   const prLabels = [...(issue.labels ?? []).map((l) => l.name).filter((l) => PR_LABELS.has(l)), ...extraLabels];
   const milestone = issue.milestone?.title;
-  return gh(
+  const url = await gh(
     "pr", "create", "-R", config.repo,
     "--head", branch, "--base", base,
     "--title", `[nona] ${issue.title}`,
@@ -228,6 +239,8 @@ export async function openPR(issue: Issue, branch: string, base: string, body: s
     ...(milestone ? ["--milestone", milestone] : []),
     ...(draft ? ["--draft"] : []),
   );
+  await verifyPRLabels(url, prLabels, milestone);
+  return url;
 }
 
 // ---- versions (milestones), PRs, releases ----------------------------------------------------

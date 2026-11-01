@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import { beforeEach, mock, test } from "node:test";
+
+const events: string[] = [];
+let existing: string | null;
+let ci: string[];
+let failure: string;
+mock.module("../src/git.ts", { namedExports: {
+  changedFiles: async () => { events.push("paths"); if (failure === "paths") throw new Error("paths unavailable"); return ["src/runtime/gc.ts"]; },
+  push: async () => { events.push("initial-push"); },
+  pushProgress: async () => { events.push("progress-push"); },
+} });
+mock.module("../src/github.ts", { namedExports: {
+  ciLabels: () => { events.push("ci-labels"); return ci; },
+  findOpenPR: async () => { events.push("find-pr"); return existing; },
+  addPRLabels: async () => { events.push("verify-existing-labels"); if (failure === "labels") throw new Error("labels unavailable"); },
+  openPR: async () => { events.push("create-and-verify-pr"); if (failure === "metadata") throw new Error("metadata unavailable"); return "https://example.test/pr/1"; },
+} });
+mock.module("../src/sh.ts", { namedExports: {
+  sh: async (command: string, args: string[]) => {
+    assert.equal(command, "git");
+    assert.ok(!args.includes("--force"));
+    if (args.includes("commit")) {
+      assert.ok(args.includes("--allow-empty"));
+      assert.ok(args.includes("user.name=helgus"));
+      assert.ok(args.includes("user.email=oleg.merkulov701@gmail.com"));
+      events.push("ci-commit");
+    } else {
+      assert.deepEqual(args, ["push", "origin", "HEAD:refs/heads/nona/issue-1"]);
+      events.push("ci-push");
+    }
+    return "";
+  },
+} });
+const { publishPR, publishProgress, pushWithVerifiedLabels } = await import("../src/publication.js");
+const issue = { number: 1, title: "fix", body: "", url: "https://example.test/issue/1" };
+const ws = { dir: "/fixture", branch: "nona/issue-1", base: "main", resumed: false };
+const publish = () => publishPR(issue, ws, "main", { body: "fix" }, { info: () => {} });
+beforeEach(() => { events.length = 0; existing = null; ci = ["full-ci", "gc-stress"]; failure = ""; });
+
+test("existing PR receives verified CI labels before its code push", async () => {
+  existing = "https://example.test/pr/1";
+  assert.equal(await publish(), existing);
+  assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "verify-existing-labels", "initial-push"]);
+});
+test("new PR triggers synchronize only after creation and verified metadata", async () => {
+  await publish();
+  assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "initial-push", "create-and-verify-pr", "ci-commit", "ci-push"]);
+});
+test("no additional CI labels means no empty CI commit or extra push", async () => {
+  ci = [];
+  await publish();
+  assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "initial-push", "create-and-verify-pr"]);
+});
+test("failed existing label verification prevents every push", async () => {
+  existing = "https://example.test/pr/1";
+  failure = "labels";
+  await assert.rejects(publish(), /labels unavailable/);
+  assert.ok(!events.some((event) => event.includes("push")));
+});
+test("failed new metadata verification prevents the CI synchronize push", async () => {
+  failure = "metadata";
+  await assert.rejects(publish(), /metadata unavailable/);
+  assert.ok(!events.includes("ci-push"));
+  assert.ok(!events.includes("ci-commit"));
+});
+test("unknown changed paths cannot silently downgrade required CI", async () => {
+  failure = "paths";
+  await assert.rejects(publish(), /paths unavailable/);
+  assert.deepEqual(events, ["paths"]);
+});
+
+test("intermediate progress verifies existing PR labels before pushing", async () => {
+  existing = "https://example.test/pr/1";
+  await publishProgress(issue, ws);
+  assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "verify-existing-labels", "progress-push"]);
+});
+test("intermediate progress does not push when label verification fails", async () => {
+  existing = "https://example.test/pr/1";
+  failure = "labels";
+  await assert.rejects(publishProgress(issue, ws), /labels unavailable/);
+  assert.ok(!events.includes("progress-push"));
+});
+test("an intermediate branch without a PR needs no CI refresh commit", async () => {
+  await publishProgress(issue, ws);
+  assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "progress-push"]);
+});
+
+test("maintenance updates verify labels before a normal code push", async () => {
+  existing = "https://example.test/pr/1";
+  await pushWithVerifiedLabels(issue, ws);
+  assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "verify-existing-labels", "initial-push"]);
+});
+test("maintenance does not push when required label evidence is missing", async () => {
+  existing = "https://example.test/pr/1";
+  failure = "labels";
+  await assert.rejects(pushWithVerifiedLabels(issue, ws), /labels unavailable/);
+  assert.ok(!events.includes("initial-push"));
+});

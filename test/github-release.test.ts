@@ -18,6 +18,38 @@ mock.module("../src/sh.ts", { namedExports: {
 const github = await import("../src/github.js");
 beforeEach(() => { responses = []; requests = []; });
 
+test("a failed CI label update prevents publication instead of being swallowed", async () => {
+  responses = [new Error("label update forbidden")];
+  await assert.rejects(github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), /forbidden/);
+});
+
+test("a successful label edit must be followed by verified labels", async () => {
+  responses = ["", { labels: [{ name: "bug" }] }];
+  await assert.rejects(github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), /missing.*full-ci/i);
+});
+
+test("verified CI label updates preserve unrelated labels", async () => {
+  responses = ["", { labels: [{ name: "bug" }, { name: "full-ci" }, { name: "custom-owner-label" }] }];
+  await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]);
+  assert.ok(requests[0].includes("--add-label"));
+  assert.ok(!requests[0].includes("--remove-label"));
+  assert.equal(requests[1][1], "view");
+});
+
+const publicationIssue = { number: 1, title: "fix", body: "", url: "https://example.test/issue/1",
+  labels: [{ name: "bug" }, { name: "complex" }], milestone: { number: 35, title: "v0.35.0" } };
+test("new PR publication reads back every inherited label, CI label and planned milestone", async () => {
+  responses = ["https://github.com/40oleg/github-fixture/pull/1",
+    { labels: ["bug", "complex", "full-ci"].map((name) => ({ name })), milestone: { title: "v0.35.0" } }];
+  assert.equal(await github.openPR(publicationIssue, "nona/issue-1", "main", "fix", false, ["full-ci"]), "https://github.com/40oleg/github-fixture/pull/1");
+  assert.equal(requests.length, 2);
+});
+test("a newly created PR with missing milestone evidence fails publication", async () => {
+  responses = ["https://github.com/40oleg/github-fixture/pull/1",
+    { labels: ["bug", "complex", "full-ci"].map((name) => ({ name })), milestone: null }];
+  await assert.rejects(github.openPR(publicationIssue, "nona/issue-1", "main", "fix", false, ["full-ci"]), /milestone v0.35.0/);
+});
+
 test("annotated release tags are peeled to the exact commit", async () => {
   responses = [
     { object: { type: "tag", sha: "a".repeat(40) } },

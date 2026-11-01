@@ -1,9 +1,10 @@
 import { runAgent, type AuthMode } from "./agent.js";
 import { config, labels } from "./config.js";
 import {
-  baseHead, commitAll, createWorkspace, hasConflicts, mergeBaseInto, push, remoteTagExists, removeWorkspace, stageResolvedConflicts, tagAndPush,
+  baseHead, commitAll, createWorkspace, hasConflicts, mergeBaseInto, remoteTagExists, removeWorkspace, stageResolvedConflicts, tagAndPush,
 } from "./git.js";
 import * as gh from "./github.js";
+import { pushWithVerifiedLabels } from "./publication.js";
 import * as lead from "./leadtime.js";
 import { forIssue, log, setPhase, type IssueLog } from "./log.js";
 import { MODEL, type Tier } from "./models.js";
@@ -405,7 +406,7 @@ Find the cause and fix it on this branch. Reproduce with the narrowest command t
 ${rules}`);
       await commitAll(ws, `nona: #${n} fix CI`);
     }
-    await push(ws);
+    await pushWithVerifiedLabels(issue, ws);
     recentPush.set(n, Date.now());
     ilog.info(`${kind} · pushed, waiting for CI`);
   } finally {
