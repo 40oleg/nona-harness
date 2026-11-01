@@ -26,7 +26,7 @@ export class MaintenanceClaim {
   private actor = "";
   private events: Event[] = [];
   private head = "";
-  private baseSha = "";
+  private liveBaseSha = "";
   private version = "";
   private milestone = 0;
   private closed = false;
@@ -52,8 +52,8 @@ export class MaintenanceClaim {
   private async snapshot() {
     const version = await this.current();
     const pr = await api(`repos/${config.repo}/pulls/${this.pr.number}`);
-    // GitHub PR metadata can lag an actual branch update. Check the live refs too
-    // including terminal delivery/removal and cleanup.
+    // The PR base SHA is a comparison snapshot, not the live target branch tip.
+    // Pin the live target independently, including terminal delivery/removal and cleanup.
     const refs = await Promise.all([this.remote(this.pr.headRefName), this.remote(this.base)]);
     const issue = await getIssue(this.issue);
     const comments = await this.list(`repos/${config.repo}/issues/${this.issue}/comments`) as Comment[];
@@ -78,8 +78,8 @@ export class MaintenanceClaim {
       pr.head?.repo?.full_name?.toLowerCase() !== config.repo.toLowerCase() ||
       pr.base?.repo?.full_name?.toLowerCase() !== config.repo.toLowerCase() ||
       !sha(pr.head?.sha) || !sha(pr.base?.sha) ||
-      pr.head.sha !== (this.head || this.pr.headRefOid) || (this.baseSha && pr.base.sha !== this.baseSha) ||
-      refs[0] !== pr.head.sha || refs[1] !== pr.base.sha)
+      pr.head.sha !== (this.head || this.pr.headRefOid) || !sha(refs[1]) ||
+      refs[0] !== pr.head.sha || (this.liveBaseSha && refs[1] !== this.liveBaseSha))
       fail("PR head/base changed or unavailable");
     for (const label of [labels.wip, config.claimLabel]) {
       const last = events.filter(e => e.label.name === label).at(-1);
@@ -96,7 +96,7 @@ export class MaintenanceClaim {
         if (!["done", "failed", "released"].includes(String(state))) fail("active or unknown foreign claim comment");
       }
     }
-    return { issue, version, pr, comments, events };
+    return { issue, version, pr, comments, events, liveBaseSha: refs[1] };
   }
 
   private verifyComment(comments: Comment[]) {
@@ -141,7 +141,7 @@ export class MaintenanceClaim {
     this.version = before.version!;
     this.milestone = before.issue.milestone!.number;
     this.head = before.pr.head.sha;
-    this.baseSha = before.pr.base.sha;
+    this.liveBaseSha = before.liveBaseSha;
     this.body = this.render("working", "acquiring claim");
     const created = await api("-X", "POST", `repos/${config.repo}/issues/${this.issue}/comments`, "-f", `body=${this.body}`);
     if (!id(created?.id) || before.comments.some(c => c.id === created.id) || created.body !== this.body || created.user?.login !== this.actor)

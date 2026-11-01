@@ -65,6 +65,12 @@ type Fixture = {
   ciAttempts?: number;
   remoteHead?: string;
   remoteBase?: string;
+  remoteBaseError?: boolean;
+  pullBase?: Record<string, unknown>;
+  pullHead?: Record<string, unknown>;
+  afterClaimComment?: () => void;
+  afterClaimLabel?: () => void;
+  beforeCleanup?: () => void;
   workspaceEvents?: string[];
   afterAgent?: () => void;
   duringAgent?: (options: { signal: AbortSignal }) => Promise<void>;
@@ -101,8 +107,8 @@ mock.module("../src/github.ts", { namedExports: {
     if (prNumber) {
       const p = fixture.prs.find(p => p.number === prNumber);
       return { number: p.number, state: "open", draft: false,
-        head: { ref: p.headRefName, sha: p.headRefOid, repo: { full_name: "40oleg/release-fixture" } },
-        base: { ref: "main", sha, repo: { full_name: "40oleg/release-fixture" } } };
+        head: { ref: p.headRefName, sha: p.headRefOid, repo: { full_name: "40oleg/release-fixture" }, ...fixture.pullHead },
+        base: { ref: "main", sha, repo: { full_name: "40oleg/release-fixture" }, ...fixture.pullBase } };
     }
     if (path.endsWith("comments?per_page=100")) return [structuredClone(comments)];
     if (path.endsWith("events?per_page=100")) return [structuredClone(events)];
@@ -117,7 +123,7 @@ mock.module("../src/github.ts", { namedExports: {
     }
     if (path.endsWith("/comments") && args.includes("POST")) {
       const c = { id: 2000 + comments.length, body: args.find(a => a.startsWith("body="))!.slice(5), user: { login: "owner" } };
-      comments.push(c); return structuredClone(c);
+      comments.push(c); fixture.afterClaimComment?.(); return structuredClone(c);
     }
     const n = Number(path.match(/issues\/(\d+)/)?.[1]);
     const metadata = (fixture.issueMetadata ??= {})[n] ??= {};
@@ -126,6 +132,7 @@ mock.module("../src/github.ts", { namedExports: {
       const existing = metadata.labels as { name: string }[] ?? [{ name: "nona-agent" }];
       metadata.labels = [...existing, { name: "blocked" }];
       events.push({ id: 3000 + events.length, event: "labeled", label: { name: "blocked" }, actor: { login: "owner" }, created_at: new Date().toISOString() });
+      fixture.afterClaimLabel?.();
       return metadata.labels;
     }
     if (path.endsWith("/labels/blocked") && args.includes("DELETE")) {
@@ -184,7 +191,7 @@ mock.module("../src/github.ts", { namedExports: {
 mock.module("../src/git.ts", { namedExports: {
   ensureClone: async () => {}, createWorkspace: async (n: number) => { fixture.workspaceEvents?.push("prepare"); fixture.beforePrepare?.(); await fixture.duringPrepare?.(); if (fixture.recordWorkspace) fixture.actions.push("prepare-workspace"); return { dir: directory, branch: `nona/issue-${n}`, base: "main" }; },
   workspaceHead: async () => fixture.prs[0].headRefOid,
-  removeWorkspace: async (_ws: any, _head?: string, guard?: () => Promise<void>) => { await guard?.(); fixture.workspaceEvents?.push("remove"); }, commitsAhead: async () => 0, changedFiles: async () => [], diffStat: async () => "",
+  removeWorkspace: async (_ws: any, _head?: string, guard?: () => Promise<void>) => { fixture.beforeCleanup?.(); await guard?.(); fixture.workspaceEvents?.push("remove"); }, commitsAhead: async () => 0, changedFiles: async () => [], diffStat: async () => "",
   push: async (_ws: any, guard?: () => Promise<void>, fastForwardOnly?: boolean) => {
     if (guard) { assert.equal(fastForwardOnly, true); await guard(); }
     if (fixture.pushError) throw new Error("publication failed");
@@ -194,7 +201,10 @@ mock.module("../src/git.ts", { namedExports: {
   hasConflicts: async () => fixture.prs.some((pr) => pr.mergeable === "CONFLICTING") && !fixture.actions.includes("stage-resolved-conflicts"),
   mergeBaseInto: async () => { fixture.beforeMergeBase?.(); return !fixture.prs.some((pr) => pr.mergeable === "CONFLICTING"); }, remoteTagExists: async () => fixture.tags.includes("v0.34.0"),
   tagAndPush: async (tag: string) => { fixture.actions.push(`tag:${tag}`); fixture.tags.push(tag); },
-  baseHead: async (branch: string) => branch === "main" ? fixture.remoteBase ?? sha : fixture.remoteHead ?? fixture.prs.find(p => p.headRefName === branch)?.headRefOid ?? sha,
+  baseHead: async (branch: string) => {
+    if (branch === "main" && fixture.remoteBaseError) throw new Error("live target read unavailable");
+    return branch === "main" ? fixture.remoteBase ?? sha : fixture.remoteHead ?? fixture.prs.find(p => p.headRefName === branch)?.headRefOid ?? sha;
+  },
 } });
 mock.module("../src/log.ts", { namedExports: {
   forIssue: () => ilog, log: (_level: string, _scope: string, s: string) => logMessages.push(s),
@@ -975,5 +985,147 @@ for (const ref of ["head", "base", "unknown-head"]) {
     assert.deepEqual(fixture.workspaceEvents, ["prepare", "commit"]);
     assert.ok(!fixture.actions.includes("push"));
     assert.ok((fixture.issueMetadata![318].labels as { name: string }[]).some(l => l.name === "blocked"));
+  });
+}
+
+// Observed PR603 relationship: comparison metadata is historical even though the
+// exact source head and live target tip are both known. Only external boundaries
+// are mocked; selection -> branchJob -> MaintenanceClaim and publication stay real.
+const observedHead = "b44f06be3c953feab64ad2ac03373c47e36e962b";
+const comparisonBase = "69efefd6ea2c457db3bb0a1f8ef22f51305b3955";
+const liveBase = "aa304dc4627b632c2a5ee219a01338f5a5ebb3c4";
+function observedMaintenance(kind: "conflicts" | "ci-fix" = "ci-fix") {
+  clock += 3_600_000; // independent attempts, beyond publication grace/caches
+  fixture.release = null;
+  fixture.prs = [{ ...pr(303), headRefOid: observedHead,
+    ...(kind === "conflicts" ? { mergeable: "CONFLICTING" } : {}) }];
+  fixture.pullBase = { sha: comparisonBase };
+  fixture.remoteBase = liveBase;
+  fixture.remoteHead = observedHead;
+  fixture.workspaceEvents = [];
+  fixture.recordWorkspace = true;
+}
+const stillClaimed = () => (fixture.issueMetadata![303].labels as { name: string }[]).some(l => l.name === "blocked");
+
+for (const kind of ["conflicts", "ci-fix"] as const) {
+  test(`live-base ${kind}: older comparison snapshot acquires at execution before workspace and completes`, async () => {
+    observedMaintenance(kind);
+    fixture.remoteBase = comparisonBase;
+    const [job] = await releases.maintainPRs(() => false, ctx);
+    // Advance main after selection: acquisition must capture execution-time live tip.
+    fixture.remoteBase = liveBase;
+    fixture.beforePrepare = () => {
+      assert.ok(stillClaimed());
+      assert.match(fixture.claimComments!.at(-1)!.body, /"state":"working"/);
+    };
+    await job.run();
+    assert.ok(fixture.actions.indexOf("maintenance-claim") < fixture.actions.indexOf("prepare-workspace"));
+    assert.ok(fixture.actions.includes("agent:303"));
+    assert.ok(fixture.actions.includes("push"));
+    assert.deepEqual(fixture.workspaceEvents, ["prepare", "commit", "remove"]);
+    assert.equal(stillClaimed(), false);
+    assert.match(fixture.claimComments!.at(-1)!.body, /"state":"done"/);
+  });
+}
+
+test("live-base comparison snapshot refreshes throughout acquisition, agent, labels, terminal and cleanup while live tip stays owned", async () => {
+  observedMaintenance();
+  fixture.afterClaimComment = () => { fixture.pullBase!.sha = liveBase; };
+  fixture.afterClaimLabel = () => { fixture.pullBase!.sha = comparisonBase; };
+  fixture.afterAgent = () => { fixture.pullBase!.sha = "d".repeat(40); };
+  fixture.duringLabels = () => { fixture.pullBase!.sha = liveBase; };
+  fixture.onTerminal = () => { fixture.pullBase!.sha = comparisonBase; };
+  fixture.beforeCleanup = () => { fixture.pullBase!.sha = liveBase; };
+  const [job] = await releases.maintainPRs(() => false, ctx);
+  await job.run();
+  assert.ok(fixture.actions.includes("push"));
+  assert.deepEqual(fixture.workspaceEvents, ["prepare", "commit", "remove"]);
+  assert.equal(stillClaimed(), false);
+});
+
+for (const [name, alter] of [
+  ["advanced", () => { fixture.remoteBase = "f".repeat(40); }],
+  ["removed", () => { fixture.remoteBase = ""; }],
+  ["malformed", () => { fixture.remoteBase = "not-a-sha"; }],
+  ["unknown read", () => { fixture.remoteBaseError = true; }],
+] as [string, () => void][]) {
+  for (const phase of ["initial", "comment", "claim-label", "ci-labels", "terminal", "cleanup"] as const) {
+    const title = phase === "initial" && name === "advanced"
+      ? "live-base valid advanced tip is pinned at acquisition"
+      : `live-base ${name} at ${phase} holds the real job before unsafe publication/cleanup`;
+    test(title, async () => {
+      observedMaintenance();
+      if (phase === "initial") alter();
+      if (phase === "comment") fixture.afterClaimComment = alter;
+      if (phase === "claim-label") fixture.afterClaimLabel = alter;
+      if (phase === "ci-labels") fixture.duringLabels = alter;
+      if (phase === "terminal") fixture.onTerminal = alter;
+      if (phase === "cleanup") fixture.beforeCleanup = alter;
+      const [job] = await releases.maintainPRs(() => false, ctx);
+      // A different valid initial live tip is legitimate and pinned for this run.
+      if (phase === "initial" && name === "advanced") {
+        await job.run();
+        assert.deepEqual(fixture.workspaceEvents, ["prepare", "commit", "remove"]);
+        return;
+      }
+      await assert.rejects(job.run(), /maintenance held|live target read unavailable/);
+      assert.ok(!fixture.workspaceEvents!.includes("remove"));
+      if (["initial", "comment", "claim-label"].includes(phase)) {
+        assert.deepEqual(fixture.workspaceEvents, []);
+        assert.ok(!fixture.actions.includes("agent:303"));
+      }
+      if (!["terminal", "cleanup"].includes(phase)) assert.ok(!fixture.actions.includes("push"));
+      if (phase === "initial") assert.equal(fixture.claimComments?.length ?? 0, 0);
+      if (["claim-label", "ci-labels", "terminal"].includes(phase)) assert.ok(stillClaimed());
+      if (phase === "cleanup") assert.equal(stillClaimed(), false, "release was verified before the final cleanup guard failed");
+    });
+  }
+}
+
+for (const [name, alter] of [
+  ["target ref", () => { fixture.pullBase!.ref = "other"; }],
+  ["target repo", () => { fixture.pullBase!.repo = { full_name: "foreign/repo" }; }],
+  ["unknown target repo", () => { fixture.pullBase!.repo = undefined; }],
+  ["unknown comparison SHA", () => { fixture.pullBase!.sha = undefined; }],
+  ["malformed comparison SHA", () => { fixture.pullBase!.sha = "unknown"; }],
+  ["source ref", () => { fixture.pullHead = { ref: "other" }; }],
+  ["source repo", () => { fixture.pullHead = { repo: { full_name: "foreign/repo" } }; }],
+  ["source metadata head", () => { fixture.pullHead = { sha: "e".repeat(40) }; }],
+  ["source live head", () => { fixture.remoteHead = "e".repeat(40); }],
+  ["unknown source live head", () => { fixture.remoteHead = ""; }],
+] as [string, () => void][]) {
+  for (const phase of ["initial", "ci-labels"] as const) {
+    test(`live-base ${name} mismatch at ${phase} remains held`, async () => {
+      observedMaintenance();
+      if (phase === "initial") alter(); else fixture.duringLabels = alter;
+      const [job] = await releases.maintainPRs(() => false, ctx);
+      await assert.rejects(job.run(), /maintenance held/);
+      assert.ok(!fixture.actions.includes("push"));
+      assert.ok(!fixture.workspaceEvents!.includes("remove"));
+      if (phase === "initial") {
+        assert.deepEqual(fixture.workspaceEvents, []);
+        assert.equal(fixture.claimComments?.length ?? 0, 0);
+      } else assert.ok(stillClaimed());
+    });
+  }
+}
+
+for (const kind of ["advanced", "removed", "malformed", "unknown read"] as const) {
+  test(`live-base ${kind} heartbeat abort is sticky after the target read recovers`, async () => {
+    observedMaintenance();
+    const [job] = await releases.maintainPRs(() => false, ctx);
+    fixture.duringAgent = async ({ signal }) => {
+      if (kind === "unknown read") fixture.remoteBaseError = true;
+      else fixture.remoteBase = kind === "advanced" ? "f".repeat(40) : kind === "removed" ? "" : "unknown";
+      await assert.rejects(job.heartbeat("live target uncertainty"));
+      assert.equal(signal.aborted, true);
+      fixture.remoteBase = liveBase; fixture.remoteBaseError = false;
+      await assert.rejects(job.heartbeat("must remain held"));
+    };
+    await assert.rejects(job.run());
+    assert.deepEqual(fixture.workspaceEvents, ["prepare"]);
+    assert.ok(!fixture.actions.includes("push"));
+    assert.ok(stillClaimed());
+    assert.match(fixture.claimComments!.at(-1)!.body, /"state":"working"/);
   });
 }

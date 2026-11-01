@@ -164,9 +164,14 @@ merge/exhaustion reporting does not edit worker status comments.
 
 Ordinary eligibility rejects every blocked/WIP/assigned issue. An executing job can
 recognize only its exact new comment, unchanged provenance and verified label-event
-history. Fresh checks cover the current release, issue state/assignees, PR repository,
-head/base and ownership after preparation, around the agent, and before host commits,
-publication and cleanup. Missing, inconsistent or changed metadata holds the job;
+history. Acquisition pins the live target branch tip read at job execution, after
+validating the PR's target repository and ref independently. The PR base SHA is a
+comparison snapshot: it must remain valid metadata, but may be older or refresh
+while the live target tip stays unchanged. Fresh checks require that pinned live
+tip, the exact expected source head in both PR metadata and the live source ref,
+the current release, issue state/assignees and ownership after preparation, around
+the agent, and through host commits, publication, terminal delivery/removal and
+cleanup. Missing, inconsistent or changed required facts hold the job;
 removing/re-adding the label invalidates the attempt even under the same account.
 GitHub label APIs do **not** provide an atomic cross-controller lock. These checks
 detect observed handoffs and fail closed; they cannot eliminate the gap between a
