@@ -3,6 +3,7 @@ import { beforeEach, mock, test } from "node:test";
 
 process.env.NONA_REPO = "40oleg/github-fixture";
 process.env.NONA_WORK_AHEAD = "0";
+process.env.NONA_CLAIM_LABEL = "blocked";
 let responses: (unknown | Error)[];
 let requests: string[][];
 let rejectGraphQLLabelEdit: boolean;
@@ -91,6 +92,63 @@ test("a manually created release issue is repaired without creating another issu
   assert.ok(requests.every(request => request[0] === "api"));
   assert.ok(requests[1].includes("POST"));
 });
+
+const dispatchMetadata = () => ({ number: 8, state: "open", assignees: [],
+  labels: ["nona-agent", "documentation"].map(name => ({ name })), milestone: { title: "v0.35.0" } });
+for (const [name, change] of [
+  ["future milestone", (issue: any) => { issue.milestone.title = "v0.36.0"; }],
+  ["removed milestone", (issue: any) => { issue.milestone = null; }],
+  ["removed queue authorization", (issue: any) => { issue.labels = [{ name: "documentation" }]; }],
+  ["closed issue", (issue: any) => { issue.state = "closed"; }],
+  ["assigned worker", (issue: any) => { issue.assignees = [{ login: "another-worker" }]; }],
+  ["blocked claim", (issue: any) => { issue.labels.push({ name: "blocked" }); }],
+  ["harness wip claim", (issue: any) => { issue.labels.push({ name: "nona-agent:wip" }); }],
+] as const) {
+  test(`fresh ${name} prevents release dispatch before any metadata repair`, async () => {
+    const metadata = dispatchMetadata();
+    change(metadata);
+    responses = [metadata];
+    await assert.rejects(github.ensureIssueMetadata(8, ["nona-agent", "documentation", "complex"], "v0.35.0", "dispatch"));
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0], ["api", "repos/40oleg/github-fixture/issues/8"]);
+  });
+}
+test("creation verification cannot overwrite a non-null owner-changed milestone", async () => {
+  const metadata = dispatchMetadata();
+  metadata.milestone.title = "v0.36.0";
+  responses = ["https://github.com/40oleg/github-fixture/issues/8", metadata];
+  await assert.rejects(github.createIssue("Release", "release", ["nona-agent", "documentation"], "v0.35.0"), /milestone.*changed/i);
+  assert.equal(requests.length, 2);
+});
+
+test("release dispatch can repair missing type/topic metadata while queue authorization stays valid", async () => {
+  const metadata = dispatchMetadata();
+  responses = [metadata, [], { ...metadata, labels: [...metadata.labels, { name: "complex" }] }];
+  await github.ensureIssueMetadata(8, ["nona-agent", "documentation", "complex"], "v0.35.0", "dispatch");
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[1], ["api", "-X", "POST", "repos/40oleg/github-fixture/issues/8/labels", "-f", "labels[]=complex"]);
+});
+
+for (const [name, change] of [
+  ["future milestone", (issue: any) => { issue.milestone.title = "v0.36.0"; }],
+  ["removed milestone", (issue: any) => { issue.milestone = null; }],
+  ["removed queue authorization", (issue: any) => { issue.labels = issue.labels.filter((label: any) => label.name !== "nona-agent"); }],
+  ["closed issue", (issue: any) => { issue.state = "closed"; }],
+  ["assigned worker", (issue: any) => { issue.assignees = [{ login: "another-worker" }]; }],
+  ["blocked claim", (issue: any) => { issue.labels.push({ name: "blocked" }); }],
+  ["harness wip claim", (issue: any) => { issue.labels.push({ name: "nona-agent:wip" }); }],
+] as const) {
+  test(`${name} after metadata repair still prevents dispatch without further mutation`, async () => {
+    const after = dispatchMetadata();
+    after.labels.push({ name: "complex" });
+    change(after);
+    responses = [dispatchMetadata(), [], after];
+    await assert.rejects(github.ensureIssueMetadata(8, ["nona-agent", "documentation", "complex"], "v0.35.0", "dispatch"));
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2][1], "repos/40oleg/github-fixture/issues/8");
+    assert.ok(!requests.some(request => request.includes("PATCH")));
+  });
+}
 
 test("REST label updates work when GraphQL PR editing requires unavailable read:org scope", async () => {
   rejectGraphQLLabelEdit = true;

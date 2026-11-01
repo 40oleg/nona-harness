@@ -379,12 +379,13 @@ export async function createIssue(title: string, body: string, issueLabels: stri
   const url = await gh("issue", "create", "-R", config.repo, "--title", title, "--body", body,
     ...issueLabels.flatMap((l) => ["--label", l]), ...(milestone ? ["--milestone", milestone] : []));
   const number = Number(url.split("/").pop());
-  await ensureIssueMetadata(number, issueLabels, milestone);
+  await ensureIssueMetadata(number, issueLabels, milestone, "create");
   return number;
 }
 
 /** Read back and repair required metadata before creation or release dispatch can succeed. */
-export async function ensureIssueMetadata(number: number, issueLabels: string[], milestone?: string): Promise<void> {
+export async function ensureIssueMetadata(number: number, issueLabels: string[], milestone?: string,
+  mode: "create" | "dispatch" = "create"): Promise<void> {
   const types = new Set(["bug", "enhancement", "documentation"]);
   const requiredTypes = requiredIssueTypes(issueLabels);
   if (!Number.isSafeInteger(number) || number <= 0) throw new Error("Invalid newly created issue number");
@@ -394,6 +395,15 @@ export async function ensureIssueMetadata(number: number, issueLabels: string[],
     if (issue?.number !== number || !Array.isArray(issue.labels) ||
       !issue.labels.every((label: any) => typeof label?.name === "string" && label.name.length > 0))
       throw new Error(`Invalid created issue metadata for #${number}`);
+    if (milestone && issue.milestone != null && issue.milestone.title !== milestone)
+      throw new Error(`Issue #${number} milestone changed; preserving the owner's selection`);
+    if (mode === "dispatch") {
+      const names = new Set(issue.labels.map((label: any) => label.name));
+      if (!milestone || issue.milestone?.title !== milestone || !names.has(config.label) || issue.state !== "open" ||
+        !Array.isArray(issue.assignees) || issue.assignees.length > 0 || names.has(labels.wip) ||
+        (config.claimLabel && names.has(config.claimLabel)))
+        throw new Error(`Issue #${number} dispatch authorization or worker ownership changed; holding without mutation`);
+    }
     if (requiredTypes.length && issue.labels.some((label: any) => types.has(label.name) && label.name !== requiredTypes[0]))
       throw new Error(`Issue #${number} has contradictory type labels; owner correction is required`);
     return issue;

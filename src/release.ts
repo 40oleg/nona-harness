@@ -234,7 +234,7 @@ export async function releaseGate(issue: gh.Issue, ilog: IssueLog): Promise<bool
   const others = (await gh.issuesInMilestone(title)).filter((i) => !isReleaseIssue(i) && i.state === "OPEN");
   if (others.length) return false;
   try {
-    await gh.ensureIssueMetadata(issue.number, releaseIssueLabels(), title);
+    await gh.ensureIssueMetadata(issue.number, releaseIssueLabels(), title, "dispatch");
     return true;
   } catch (error: any) {
     ilog.warn(`release issue metadata could not be verified; dispatch is held: ${error.message}`);

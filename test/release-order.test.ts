@@ -97,8 +97,8 @@ mock.module("../src/github.ts", { namedExports: {
   },
   setMilestone: action("move-milestone"),
   ensureLabels: async () => {}, trustedUsers: async () => new Set(["owner"]), listWip: async () => fixture.wip ?? [],
-  ensureIssueMetadata: async (number: number, required: string[], milestone: string) => {
-    fixture.queries.push(`verify-release-metadata:${number}:${milestone}:${required.join(",")}`);
+  ensureIssueMetadata: async (number: number, required: string[], milestone: string, mode: string) => {
+    fixture.queries.push(`verify-release-metadata:${number}:${milestone}:${required.join(",")}:${mode}`);
     if (fixture.metadataError) throw new Error(fixture.metadataError);
   },
   readStatus: async (n: number) => { fixture.queries.push(`status:${n}`); return null; },
@@ -407,7 +407,7 @@ test("current CI repair works with auto-merge off and future PRs are preserved",
 
 test("queued release issues require verified labels and milestone before dispatch", async () => {
   assert.equal(await releases.releaseGate(issue(341, "v0.34.0", "Release v0.34.0"), ilog), true);
-  assert.ok(fixture.queries.includes("verify-release-metadata:341:v0.34.0:nona-agent,nona-agent:release,documentation,complex"));
+  assert.ok(fixture.queries.includes("verify-release-metadata:341:v0.34.0:nona-agent,nona-agent:release,documentation,complex:dispatch"));
 });
 test("metadata failure on an already-created queued release issue blocks worker dispatch", async () => {
   fixture.metadataError = "missing required documentation label";

@@ -188,6 +188,7 @@ To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue tak
 | `NONA_RELEASE_ENFORCEMENT_FLOOR` | `v0.0.0` | evidence threshold; when explicitly configured, also the first known release anchor; Nona settings use `v0.34.0` |
 | `NONA_RELEASE_WORKFLOW` | `release.yml`  | workflow filename that must succeed on the exact tag commit in a tag-push run |
 | `NONA_RELEASE_REQUIRED_ASSETS` | `[]`     | JSON array of exact uploaded asset names, with optional `{tag}` / `{version}` placeholders; Nona settings require nine uploads |
+| `NONA_RELEASE_ISSUE_LABELS` | `["documentation"]` | JSON array of required release issue labels; Nona uses `["documentation","complex"]`. Required labels and milestone are read back before release dispatch; changed owner authorization or worker claims hold dispatch. |
 | `NONA_VERSION_RETRIES`  | `3`            | a failed issue of the current version is re-queued this many times (continuing its branch) |
 | `NONA_VERSION_SIZE`     | `6`            | max issues per version (release issue not counted) |
 | `NONA_AUTO_RELEASE`     | `true`         | current issues closed → release PR → tag → verify publication/workflow/assets → close milestone |
