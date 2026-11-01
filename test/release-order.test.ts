@@ -19,11 +19,12 @@ process.env.NONA_ADOPT_VERSION_ISSUES = "false";
 process.env.NONA_PREVENT_SLEEP = "false";
 process.env.NONA_PRIORITY = "normal";
 process.env.NONA_MAX_PARALLEL = "1";
+process.env.NONA_CLAIM_LABEL = "blocked";
 
 const sha = "a".repeat(40);
 const issue = (number: number, version: string, title = "Implementation") => ({
   number, title, body: "", url: `https://example.test/issues/${number}`, author: { login: "owner" },
-  labels: [{ name: "nona-agent" }], milestone: { number, title: version },
+  labels: [{ name: "nona-agent" }], milestone: { number, title: version }, state: "OPEN", assignees: [],
 });
 const member = (number: number, title = "Implementation", state = "CLOSED") => ({
   number, title, state, labels: [] as { name: string }[], createdAt: "2026-10-01T00:00:00Z",
@@ -49,6 +50,9 @@ type Fixture = {
   createdReleaseMilestone?: string;
   createdReleaseLabels?: string[];
   metadataError?: string;
+  issueMetadata?: Record<number, Record<string, unknown>>;
+  afterAgent?: () => void;
+  beforeMergeBase?: () => void;
   openMembership?: "open-pr" | "malformed";
   wip?: ReturnType<typeof issue>[];
   actions: string[]; queries: string[];
@@ -80,7 +84,9 @@ mock.module("../src/github.ts", { namedExports: {
   tagCommit: async () => { checkError("tag"); return fixture.tagSha; },
   releaseForTag: async () => { checkError("release"); return fixture.release; },
   releaseWorkflowRuns: async () => { checkError("workflow"); return fixture.runs; },
-  getIssue: async (n: number) => ({ ...issue(n, fixture.issueVersions?.[n] ?? (n === 286 || n === 369 ? "v0.33.0" : n >= 350 ? "v0.35.0" : "v0.34.0"), n === 341 ? "Release v0.34.0" : "Implementation"), state: "OPEN" }),
+  getIssue: async (n: number) => {
+    return { ...issue(n, fixture.issueVersions?.[n] ?? (n === 286 || n === 369 ? "v0.33.0" : n >= 350 ? "v0.35.0" : "v0.34.0"), n === 341 ? "Release v0.34.0" : "Implementation"), ...fixture.issueMetadata?.[n] };
+  },
   listHarnessPRs: async () => fixture.prs,
   isFailed, isPending: (c: any) => c.status !== "completed", isCancelled: (c: any) => c.conclusion === "cancelled",
   cancelPending: async () => { fixture.actions.push("cancel"); return 1; },
@@ -118,7 +124,7 @@ mock.module("../src/git.ts", { namedExports: {
   push: async () => { fixture.actions.push("push"); }, pushProgress: async () => {}, commitAll: async () => {},
   stageResolvedConflicts: async () => { fixture.actions.push("stage-resolved-conflicts"); },
   hasConflicts: async () => fixture.prs.some((pr) => pr.mergeable === "CONFLICTING") && !fixture.actions.includes("stage-resolved-conflicts"),
-  mergeBaseInto: async () => !fixture.prs.some((pr) => pr.mergeable === "CONFLICTING"), remoteTagExists: async () => fixture.tags.includes("v0.34.0"),
+  mergeBaseInto: async () => { fixture.beforeMergeBase?.(); return !fixture.prs.some((pr) => pr.mergeable === "CONFLICTING"); }, remoteTagExists: async () => fixture.tags.includes("v0.34.0"),
   tagAndPush: async (tag: string) => { fixture.actions.push(`tag:${tag}`); fixture.tags.push(tag); }, baseHead: async () => sha,
 } });
 mock.module("../src/log.ts", { namedExports: {
@@ -126,7 +132,7 @@ mock.module("../src/log.ts", { namedExports: {
   setPhase: () => {}, activity: new Map(), fmtDuration: () => "0s", logDir: directory,
 } });
 mock.module("../src/agent.ts", { namedExports: {
-  NETWORK_TEXT: /network error/, runAgent: async (options: any) => { fixture.actions.push(`agent:${options.issue}`); return { ok: true, text: "fixed" }; },
+  NETWORK_TEXT: /network error/, runAgent: async (options: any) => { fixture.actions.push(`agent:${options.issue}`); fixture.afterAgent?.(); return { ok: true, text: "fixed" }; },
 } });
 mock.module("../src/pipeline.ts", { namedExports: {
   StopError: class extends Error {}, runPipeline: async () => ({ noChangesNeeded: true, body: "fixture" }),
@@ -402,6 +408,97 @@ test("current CI repair works with auto-merge off and future PRs are preserved",
   fixture.prs = [pr(341), pr(351), pr(342, "success")];
   const jobs = await releases.maintainPRs(() => false, ctx);
   assert.deepEqual(jobs.map((j) => [j.issue, j.kind]), [[341, "ci-fix"]]);
+  assert.deepEqual(fixture.actions, []);
+});
+
+const maintenanceHolds = [
+  ["blocked claim", { labels: [{ name: "blocked" }] }],
+  ["wip claim", { labels: [{ name: "nona-agent:wip" }] }],
+  ["assigned worker", { assignees: [{ login: "another-worker" }] }],
+  ["closed issue", { state: "CLOSED" }],
+  ["unknown state", { state: undefined }],
+  ["unknown assignees", { assignees: undefined }],
+  ["unknown labels", { labels: undefined }],
+] as const;
+for (const [name, metadata] of maintenanceHolds) {
+  test(`${name} prevents maintenance job selection without resetting worker state`, async () => {
+    fixture.release = null;
+    fixture.prs = [pr(341)];
+    fixture.issueMetadata = { 341: metadata };
+    assert.deepEqual(await releases.maintainPRs(() => false, ctx), []);
+    assert.deepEqual(fixture.actions, []);
+  });
+  test(`${name} prevents automatic merging even when CI succeeds`, async () => {
+    fixture.release = null;
+    config.autoMerge = true;
+    fixture.prs = [pr(342, "success")];
+    fixture.issueMetadata = { 342: metadata };
+    assert.deepEqual(await releases.maintainPRs(() => false, ctx), []);
+    assert.deepEqual(fixture.actions, []);
+  });
+  test(`${name} appearing after selection prevents a queued maintenance agent from starting`, async () => {
+    fixture.release = null;
+    fixture.prs = [{ ...pr(341), mergeable: "CONFLICTING" }];
+    const jobs = await releases.maintainPRs(() => false, ctx);
+    assert.equal(jobs.length, 1);
+    fixture.issueMetadata = { 341: metadata };
+    await jobs[0].run();
+    assert.deepEqual(fixture.actions, []);
+  });
+  test(`${name} appearing during an agent prevents the maintenance push`, async () => {
+    fixture.release = null;
+    fixture.prs = [{ ...pr(341), mergeable: "CONFLICTING" }];
+    fixture.afterAgent = () => { fixture.issueMetadata = { 341: metadata }; };
+    const jobs = await releases.maintainPRs(() => false, ctx);
+    assert.equal(jobs.length, 1);
+    await jobs[0].run();
+    assert.deepEqual(fixture.actions, ["agent:341", "stage-resolved-conflicts"]);
+  });
+  test(`${name} appearing during CI evaluation prevents the final automatic merge`, async () => {
+    fixture.release = null;
+    config.autoMerge = true;
+    fixture.prs = [{ ...pr(343), statusCheckRollup: [{ status: "completed", get conclusion() {
+      fixture.issueMetadata = { 343: metadata };
+      return "success";
+    } }] }];
+    await releases.maintainPRs(() => false, ctx);
+    assert.deepEqual(fixture.actions, []);
+  });
+}
+
+test("a future milestone selected after queuing prevents the maintenance job from starting", async () => {
+  fixture.release = null;
+  fixture.prs = [{ ...pr(344), mergeable: "CONFLICTING" }];
+  const jobs = await releases.maintainPRs(() => false, ctx);
+  assert.equal(jobs.length, 1);
+  fixture.issueVersions = { 344: "v0.35.0" };
+  await jobs[0].run();
+  assert.deepEqual(fixture.actions, []);
+});
+test("a worker claim arriving during worktree preparation prevents the agent from starting", async () => {
+  fixture.release = null;
+  fixture.prs = [{ ...pr(341), mergeable: "CONFLICTING" }];
+  fixture.beforeMergeBase = () => { fixture.issueMetadata = { 341: { labels: [{ name: "blocked" }] } }; };
+  const jobs = await releases.maintainPRs(() => false, ctx);
+  await assert.rejects(jobs[0].run(), /authorization changed before the agent/);
+  assert.deepEqual(fixture.actions, []);
+});
+test("a milestone moved to a future release during the agent prevents its push", async () => {
+  fixture.release = null;
+  fixture.prs = [{ ...pr(345), mergeable: "CONFLICTING" }];
+  fixture.afterAgent = () => { fixture.issueVersions = { 345: "v0.35.0" }; };
+  const jobs = await releases.maintainPRs(() => false, ctx);
+  await jobs[0].run();
+  assert.deepEqual(fixture.actions, ["agent:345", "stage-resolved-conflicts"]);
+});
+test("a milestone moved to a future release during CI evaluation prevents merging", async () => {
+  fixture.release = null;
+  config.autoMerge = true;
+  fixture.prs = [{ ...pr(346), statusCheckRollup: [{ status: "completed", get conclusion() {
+    fixture.issueVersions = { 346: "v0.35.0" };
+    return "success";
+  } }] }];
+  await releases.maintainPRs(() => false, ctx);
   assert.deepEqual(fixture.actions, []);
 });
 

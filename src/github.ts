@@ -10,9 +10,11 @@ export interface Issue {
   labels?: { name: string }[];
   milestone?: { number: number; title: string } | null;
   author?: { login: string };
+  state?: string;
+  assignees?: { login: string }[];
 }
 
-const ISSUE_FIELDS = "number,title,body,url,labels,milestone,author";
+const ISSUE_FIELDS = "number,title,body,url,labels,milestone,author,assignees";
 
 /** GitHub calls never take minutes; a hung one (dropped connection) is killed and retried next poll. */
 const gh = (...args: string[]) => sh("gh", args, undefined, 3 * 60_000);

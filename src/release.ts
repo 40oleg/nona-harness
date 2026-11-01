@@ -269,6 +269,19 @@ export interface Job {
   run: () => Promise<void>;
 }
 
+/** Maintenance never claims an issue: any fresh worker claim or unknown ownership must hold it. */
+function maintenanceAllowed(issue: gh.Issue, current: string | undefined): boolean {
+  const reason = !current || issue.milestone?.title !== current ? "version changed" :
+    typeof issue.state !== "string" || issue.state.toUpperCase() !== "OPEN" ? "issue is closed or its state is unknown" :
+    !Array.isArray(issue.assignees) || issue.assignees.length > 0 ? "issue is assigned or assignee metadata is unknown" :
+    !Array.isArray(issue.labels) || !issue.labels.every(label => typeof label?.name === "string") ? "label metadata is unknown" :
+    issue.labels.some(label => label.name === labels.wip || (!!config.claimLabel && label.name === config.claimLabel)) ? "issue is claimed by a worker" : null;
+  if (!reason) return true;
+  once(`maintenance-owner-${issue.number}-${reason}`, () =>
+    log("info", `#${issue.number}`, `PR maintenance held: ${reason}; worker state is preserved`, issue.number));
+  return false;
+}
+
 /**
  * Walk the harness's open PRs: merge the green ones, bring outdated ones up to date, and return
  * jobs for the ones that need an agent (merge conflicts, failing CI).
@@ -291,7 +304,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
     const currentIssue = await gh.getIssue(n);
     const liveMilestone = currentIssue.milestone?.title ?? null;
     msCache.set(n, { title: liveMilestone, at: Date.now() });
-    if (liveMilestone !== current) continue;
+    if (!maintenanceAllowed(currentIssue, current)) continue;
     if (Date.now() - (recentPush.get(n) ?? 0) < pushGraceMs()) continue; // just pushed: checks still describe the old head
 
     if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
@@ -310,6 +323,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
         once(`cancel-wait-${pr.number}-${pr.headRefOid}`, () => log("info", tag, `PR ${pr.url}: CI was cancelled → re-running it after the release build`, n));
         continue;
       }
+      if (!maintenanceAllowed(await gh.getIssue(n), await currentVersion())) continue;
       const k = await gh.rerunCancelled(pr.headRefOid).catch((e) => (log("warn", tag, `re-run failed: ${e.message}`, n), 0));
       if (k) log("info", tag, `PR ${pr.url}: CI was cancelled → re-ran ${k} workflow(s)`, n);
       recentPush.set(n, Date.now());
@@ -322,6 +336,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
         jobs.push({ issue: n, kind: "ci-fix", run: () => branchJob(n, "ci-fix", pr, ctx, attempts + 1) });
       } else {
         const issue = await gh.getIssue(n);
+        if (!maintenanceAllowed(issue, await currentVersion())) continue;
         if (!(issue.labels ?? []).some((l) => l.name === labels.failed)) {
           log("warn", tag, `CI still failing after ${attempts} fix attempt(s) → giving up, PR ${pr.url} left open`, n);
           await gh.setLabels(n, [labels.failed], [labels.done]).catch(() => {});
@@ -337,6 +352,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
       continue;
     }
     if (pr.mergeStateStatus === "BEHIND") {
+      if (!maintenanceAllowed(await gh.getIssue(n), await currentVersion())) continue;
       log("info", tag, `PR ${pr.url} is behind ${ctx.base} → updating branch`, n);
       await gh.updateBranch(pr.number).catch((e) => log("warn", tag, `update-branch failed: ${e.message}`, n));
       continue;
@@ -352,6 +368,8 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
       continue;
     }
     try {
+      const latestVersion = await currentVersion();
+      if (!maintenanceAllowed(await gh.getIssue(n), latestVersion)) continue;
       await gh.mergePR(pr);
       log("info", tag, `✔ merged ${pr.url} (CI: ${checks.length ? `${checks.length} check(s) green` : "none"})`, n);
       await gh.updateStatus(n, { state: "done", phase: "merged", note: `Merged: ${pr.url}` }).catch(() => {});
@@ -366,14 +384,15 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
 /** Fix a harness PR in place: resolve merge conflicts with base, or make failing CI pass. */
 async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCtx, attempt = 1): Promise<void> {
   const ilog = forIssue(n);
+  const version = await currentVersion();
   const issue = await gh.getIssue(n);
-  if (issue.milestone?.title !== await currentVersion()) {
-    ilog.info("version changed before PR maintenance started → waiting");
-    return;
-  }
+  if (!maintenanceAllowed(issue, version)) return;
   setPhase(n, kind);
   const ws = await createWorkspace(n, ctx.base);
   const run = async (label: string, tier: Tier, prompt: string) => {
+    const version = await currentVersion();
+    if (!maintenanceAllowed(await gh.getIssue(n), version))
+      throw new Error("PR maintenance authorization changed before the agent could start");
     setPhase(n, label, tier);
     const r = await runAgent({ issue: n, log: ilog, label, prompt, cwd: ws.dir, model: MODEL[tier], mode: ctx.mode(), signal: ctx.signal });
     if (r.stop) throw new StopError(r.stop, r.resetsAt);
@@ -415,7 +434,10 @@ Find the cause and fix it on this branch. Reproduce with the narrowest command t
 ${rules}`);
       await commitAll(ws, `nona: #${n} fix CI`);
     }
-    await pushWithVerifiedLabels(issue, ws);
+    const latestVersion = await currentVersion();
+    const freshIssue = await gh.getIssue(n);
+    if (!maintenanceAllowed(freshIssue, latestVersion)) return;
+    await pushWithVerifiedLabels(freshIssue, ws);
     recentPush.set(n, Date.now());
     ilog.info(`${kind} · pushed, waiting for CI`);
   } finally {
