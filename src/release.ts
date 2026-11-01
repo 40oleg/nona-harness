@@ -1,7 +1,7 @@
 import { runAgent, type AuthMode } from "./agent.js";
 import { config, labels } from "./config.js";
 import {
-  baseHead, commitAll, createWorkspace, hasConflicts, mergeBaseInto, remoteTagExists, removeWorkspace, stageResolvedConflicts, tagAndPush,
+  baseHead, commitAll, createWorkspace, hasConflicts, mergeBaseInto, remoteTagExists, removeWorkspace, stageResolvedConflicts, tagAndPush, workspaceHead, type Workspace,
 } from "./git.js";
 import * as gh from "./github.js";
 import { pushWithVerifiedLabels } from "./publication.js";
@@ -10,6 +10,7 @@ import { forIssue, log, setPhase, type IssueLog } from "./log.js";
 import { MODEL, type Tier } from "./models.js";
 import { StopError } from "./pipeline.js";
 import { readReleaseStatus } from "./release-status.js";
+import { MaintenanceClaim, unclaimedMaintenanceIssue } from "./maintenance.js";
 
 // ---- versions -------------------------------------------------------------------------------
 
@@ -267,10 +268,12 @@ export interface Job {
   issue: number;
   kind: "conflicts" | "ci-fix";
   run: () => Promise<void>;
+  heartbeat: (phase: string) => Promise<void>;
 }
 
-/** Maintenance never claims an issue: any fresh worker claim or unknown ownership must hold it. */
+/** Ordinary guards reject every claim; only a job's exact owned protocol can recognize its own. */
 function maintenanceAllowed(issue: gh.Issue, current: string | undefined): boolean {
+  if (unclaimedMaintenanceIssue(issue, current)) return true;
   const reason = !current || issue.milestone?.title !== current ? "version changed" :
     typeof issue.state !== "string" || issue.state.toUpperCase() !== "OPEN" ? "issue is closed or its state is unknown" :
     !Array.isArray(issue.assignees) || issue.assignees.length > 0 ? "issue is assigned or assignee metadata is unknown" :
@@ -280,6 +283,39 @@ function maintenanceAllowed(issue: gh.Issue, current: string | undefined): boole
   once(`maintenance-owner-${issue.number}-${reason}`, () =>
     log("info", `#${issue.number}`, `PR maintenance held: ${reason}; worker state is preserved`, issue.number));
   return false;
+}
+
+function maintenanceJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCtx, attempt = 1): Job {
+  let owned: { controller: AbortController; claim?: MaintenanceClaim; active: boolean } | undefined;
+  return {
+    issue: n, kind,
+    heartbeat: async phase => {
+      const run = owned;
+      if (!run?.active) return; // not acquired/running, or already settled
+      try {
+        await run.claim?.heartbeat(phase);
+      } catch (error) {
+        // Ownership/read/delivery uncertainty stops this agent, never other slots.
+        // The claim also latches the failure so terminal cleanup cannot revive it.
+        if (run.active) run.controller.abort(error);
+        throw error;
+      }
+    },
+    run: async () => {
+      if (owned) throw new Error("PR maintenance attempt already started");
+      const run = { controller: new AbortController(), claim: undefined as MaintenanceClaim | undefined, active: true };
+      owned = run;
+      const stop = () => run.controller.abort(ctx.signal.reason);
+      ctx.signal.addEventListener("abort", stop, { once: true });
+      if (ctx.signal.aborted) stop();
+      try {
+        await branchJob(n, kind, pr, { ...ctx, signal: run.controller.signal }, attempt, claim => { run.claim = claim; });
+      } finally {
+        run.active = false;
+        ctx.signal.removeEventListener("abort", stop);
+      }
+    },
+  };
 }
 
 /**
@@ -308,7 +344,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
     if (Date.now() - (recentPush.get(n) ?? 0) < pushGraceMs()) continue; // just pushed: checks still describe the old head
 
     if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
-      jobs.push({ issue: n, kind: "conflicts", run: () => branchJob(n, "conflicts", pr, ctx) });
+      jobs.push(maintenanceJob(n, "conflicts", pr, ctx));
       continue;
     }
     if (pr.mergeable === "UNKNOWN") continue; // GitHub is still computing
@@ -333,15 +369,16 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
       const attempts = await gh.countPRComments(pr.number, CI_MARK);
       // NONA_CI_FIX_ATTEMPTS=0 (default): never give up — the current version cannot ship until its PRs are green
       if (config.ciFixAttempts <= 0 || attempts < config.ciFixAttempts) {
-        jobs.push({ issue: n, kind: "ci-fix", run: () => branchJob(n, "ci-fix", pr, ctx, attempts + 1) });
+        jobs.push(maintenanceJob(n, "ci-fix", pr, ctx, attempts + 1));
       } else {
         const issue = await gh.getIssue(n);
         if (!maintenanceAllowed(issue, await currentVersion())) continue;
-        if (!(issue.labels ?? []).some((l) => l.name === labels.failed)) {
+        const notice = `ci-exhausted-${pr.number}-${pr.headRefOid}-${attempts}`;
+        if (!notified.has(notice) && !(issue.labels ?? []).some((l) => l.name === labels.failed)) {
           log("warn", tag, `CI still failing after ${attempts} fix attempt(s) → giving up, PR ${pr.url} left open`, n);
-          await gh.setLabels(n, [labels.failed], [labels.done]).catch(() => {});
-          await gh.updateStatus(n, { state: "failed", phase: "CI failing", note: `CI still fails after ${attempts} fix attempts. PR left open: ${pr.url}` }).catch(() => {});
-          await gh.commentPR(pr.number, `🤖 nona gave up: CI still fails after ${attempts} fix attempts. Needs a human.`).catch(() => {});
+          // Polling owns no worker status or labels. Preserve the delivered history.
+          await gh.commentPR(pr.number, `🤖 nona gave up: CI still fails after ${attempts} fix attempts. Needs a human.`)
+            .then(() => { notified.add(notice); }).catch(() => {});
         }
       }
       continue;
@@ -372,8 +409,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
       if (!maintenanceAllowed(await gh.getIssue(n), latestVersion)) continue;
       await gh.mergePR(pr);
       log("info", tag, `✔ merged ${pr.url} (CI: ${checks.length ? `${checks.length} check(s) green` : "none"})`, n);
-      await gh.updateStatus(n, { state: "done", phase: "merged", note: `Merged: ${pr.url}` }).catch(() => {});
-      await gh.setLabels(n, [labels.done], [labels.failed]).catch(() => {}); // an earlier give-up no longer applies
+      // Merge activity is recorded by GitHub; no worker comment is owned by this poll.
     } catch (e: any) {
       once(`merge-${pr.number}-${pr.headRefOid}`, () => log("warn", tag, `merge failed: ${e.message}`, n));
     }
@@ -382,28 +418,46 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
 }
 
 /** Fix a harness PR in place: resolve merge conflicts with base, or make failing CI pass. */
-async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCtx, attempt = 1): Promise<void> {
+async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCtx, attempt: number,
+  onClaim: (claim: MaintenanceClaim) => void): Promise<void> {
   const ilog = forIssue(n);
+  if (ctx.signal.aborted) throw new Error("PR maintenance cancelled before acquisition");
+  const expectedHead = pr.headRefOid;
   const version = await currentVersion();
   const issue = await gh.getIssue(n);
   if (!maintenanceAllowed(issue, version)) return;
-  setPhase(n, kind);
-  const ws = await createWorkspace(n, ctx.base);
+  const claim = new MaintenanceClaim(n, pr, ctx.base, currentVersion, baseHead);
+  // Acquire at execution time, never when a job is only selected for a worker slot.
+  if (ctx.signal.aborted) throw new Error("PR maintenance cancelled before acquisition");
+  await claim.acquire();
+  onClaim(claim);
+  let ws: Workspace | undefined;
+  let terminalAttempted = false;
+  const guard = async () => {
+    if (ctx.signal.aborted) throw new Error("PR maintenance cancelled");
+    const fresh = await claim.assertOwned();
+    if (ctx.signal.aborted) throw new Error("PR maintenance cancelled");
+    return fresh;
+  };
   const run = async (label: string, tier: Tier, prompt: string) => {
-    const version = await currentVersion();
-    if (!maintenanceAllowed(await gh.getIssue(n), version))
-      throw new Error("PR maintenance authorization changed before the agent could start");
+    await guard();
     setPhase(n, label, tier);
-    const r = await runAgent({ issue: n, log: ilog, label, prompt, cwd: ws.dir, model: MODEL[tier], mode: ctx.mode(), signal: ctx.signal });
+    const r = await runAgent({ issue: n, log: ilog, label, prompt, cwd: ws!.dir, model: MODEL[tier], mode: ctx.mode(), signal: ctx.signal });
+    await guard();
     if (r.stop) throw new StopError(r.stop, r.resetsAt);
     if (!r.ok) throw new Error(`${label} failed: ${r.text}`);
     return r;
   };
-  const rules = `- This is a fresh worktree without node_modules: run \`npm ci\` before building or testing, and verify the fix locally before committing.
+  const rules = `- This is a fresh worktree without node_modules: run \`npm ci\` before building or testing, and verify the fix locally before host publication.
 - Stay inside this checkout: never create links or junctions to, install into, or modify files outside the current directory (in particular the harness's own node_modules). If node_modules is missing, run \`npm ci\` here.
 - Keep resource use low: run only tests relevant to the change, at most ${config.testConcurrency} parallel workers; never the whole suite.
-- ${kind === "conflicts" ? "Do not stage or commit; the harness owns the merge index and commit." : "Commit with a clear message."} Do NOT push and do NOT open a PR.`;
+- Do not stage or commit; the harness owns the index and commit. Do NOT push and do NOT open a PR.`;
   try {
+    await guard();
+    setPhase(n, kind);
+    ws = await createWorkspace(n, ctx.base);
+    await guard();
+    if (await workspaceHead(ws) !== expectedHead) throw new Error("Prepared maintenance workspace does not match the captured PR head");
     if (kind === "conflicts") {
       ilog.info(`PR ${pr.url} conflicts with ${ctx.base} → merging ${ctx.base} in`);
       if (!(await mergeBaseInto(ws))) {
@@ -413,7 +467,8 @@ ${rules}`);
         await stageResolvedConflicts(ws);
         if (await hasConflicts(ws)) throw new Error("merge conflicts left unresolved");
       }
-      await commitAll(ws, `nona: #${n} merge ${ctx.base}`);
+      await guard();
+      await commitAll(ws, `nona: #${n} merge ${ctx.base}`, async () => { await guard(); });
     } else {
       const failing = (pr.statusCheckRollup ?? []).filter(gh.isFailed).map((c: any) => c.name ?? c.context).join(", ");
       const of = config.ciFixAttempts > 0 ? `/${config.ciFixAttempts}` : "";
@@ -432,16 +487,29 @@ ${logs || "(no logs available — inspect the workflow files and reproduce local
 
 Find the cause and fix it on this branch. Reproduce with the narrowest command that covers the failing check.
 ${rules}`);
-      await commitAll(ws, `nona: #${n} fix CI`);
+      await guard();
+      await commitAll(ws, `nona: #${n} fix CI`, async () => { await guard(); });
     }
-    const latestVersion = await currentVersion();
-    const freshIssue = await gh.getIssue(n);
-    if (!maintenanceAllowed(freshIssue, latestVersion)) return;
-    await pushWithVerifiedLabels(freshIssue, ws);
+    const freshIssue = await guard();
+    await pushWithVerifiedLabels(freshIssue, ws, async () => { await guard(); });
+    const publishedHead = await workspaceHead(ws);
+    claim.published(publishedHead);
     recentPush.set(n, Date.now());
+    terminalAttempted = true;
+    await claim.finish("done", `${kind}: pushed ${publishedHead}; waiting for CI. PR: ${pr.url}`);
+    await removeWorkspace(ws, publishedHead, async () => {
+      await claim.assertReleased();
+      if (ctx.signal.aborted) throw new Error("PR maintenance cancelled before workspace removal");
+    });
     ilog.info(`${kind} · pushed, waiting for CI`);
-  } finally {
-    await removeWorkspace(ws);
+  } catch (error: any) {
+    const note = `${error.message}${ws ? `; unpublished/uncertain work retained at ${ws.dir}; coordinator must explicitly preserve/resume it` : ""}`;
+    ilog.warn(note);
+    // Unknown ownership or failed delivery deliberately leaves the blocked label untouched.
+    if (!terminalAttempted) await claim.finish(ctx.signal.aborted ? "released" : "failed", note)
+      .catch(e => ilog.warn(`maintenance terminal/claim cleanup unverified; no further label changes: ${e.message}`));
+    error.message = note;
+    throw error;
   }
 }
 

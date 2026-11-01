@@ -19,9 +19,11 @@ async function prepareLabels(issue: gh.Issue, ws: Workspace, finalPublication = 
   return { ci, existing, refresh };
 }
 
-async function triggerCI(issue: gh.Issue, ws: Workspace): Promise<void> {
+async function triggerCI(issue: gh.Issue, ws: Workspace, beforePush?: () => Promise<void>): Promise<void> {
+  await beforePush?.();
   await sh("git", ["-c", "user.name=helgus", "-c", "user.email=oleg.merkulov701@gmail.com",
     "commit", "--allow-empty", "-m", `Trigger required CI for #${issue.number} after verifying PR labels`], ws.dir);
+  await beforePush?.();
   await sh("git", ["push", "origin", `HEAD:refs/heads/${ws.branch}`], ws.dir);
 }
 
@@ -33,10 +35,13 @@ export async function publishProgress(issue: gh.Issue, ws: Workspace): Promise<v
 }
 
 /** Maintenance updates also synchronize an existing PR and need verified CI labels first. */
-export async function pushWithVerifiedLabels(issue: gh.Issue, ws: Workspace): Promise<void> {
+export async function pushWithVerifiedLabels(issue: gh.Issue, ws: Workspace, beforePush?: () => Promise<void>): Promise<void> {
   const { refresh } = await prepareLabels(issue, ws);
-  if (refresh) await triggerCI(issue, ws);
-  else await push(ws);
+  if (refresh) await triggerCI(issue, ws, beforePush);
+  else {
+    await beforePush?.();
+    await push(ws, beforePush, true);
+  }
 }
 
 /** Publish only after CI labels are known and verified before the relevant PR synchronize event. */

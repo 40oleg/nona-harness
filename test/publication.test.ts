@@ -7,9 +7,10 @@ let ci: string[];
 let failure: string;
 let labelsAdded: boolean;
 let localHead: string;
+let pushModes: boolean[];
 mock.module("../src/git.ts", { namedExports: {
   changedFiles: async () => { events.push("paths"); if (failure === "paths") throw new Error("paths unavailable"); return ["src/runtime/gc.ts"]; },
-  push: async () => { events.push("initial-push"); },
+  push: async (_ws: any, _guard?: unknown, fastForwardOnly = false) => { pushModes.push(fastForwardOnly); events.push("initial-push"); },
   pushProgress: async () => { events.push("progress-push"); },
 } });
 mock.module("../src/github.ts", { namedExports: {
@@ -42,7 +43,7 @@ const { publishPR, publishProgress, pushWithVerifiedLabels } = await import("../
 const issue = { number: 1, title: "fix", body: "", url: "https://example.test/issue/1" };
 const ws = { dir: "/fixture", branch: "nona/issue-1", base: "main", resumed: false };
 const publish = () => publishPR(issue, ws, "main", { body: "fix" }, { info: () => {} });
-beforeEach(() => { events.length = 0; existing = null; ci = ["full-ci", "gc-stress"]; failure = ""; labelsAdded = false; localHead = "a".repeat(40); });
+beforeEach(() => { events.length = 0; pushModes = []; existing = null; ci = ["full-ci", "gc-stress"]; failure = ""; labelsAdded = false; localHead = "a".repeat(40); });
 
 test("existing PR receives verified CI labels before its code push", async () => {
   existing = "https://example.test/pr/1";
@@ -97,6 +98,7 @@ test("maintenance updates verify labels before a normal code push", async () => 
   existing = "https://example.test/pr/1";
   await pushWithVerifiedLabels(issue, ws);
   assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "verify-existing-labels", "initial-push"]);
+  assert.deepEqual(pushModes, [true], "maintenance must never request a force push, even without an optional ownership hook");
 });
 test("maintenance does not push when required label evidence is missing", async () => {
   existing = "https://example.test/pr/1";
@@ -143,4 +145,33 @@ test("retry after PR creation metadata failure refreshes an unchanged head with 
   labelsAdded = false;
   assert.equal(await publish(), existing);
   assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "verify-existing-labels", "local-head", "ci-commit", "ci-push"]);
+});
+
+for (const refresh of [false, true]) {
+  test(`maintenance ownership loss during CI label preparation blocks ${refresh ? "CI-refresh" : "code"} push`, async () => {
+    existing = "https://example.test/pr/1";
+    labelsAdded = refresh;
+    const guard = async () => {
+      assert.ok(events.includes("verify-existing-labels"));
+      throw new Error("maintenance ownership lost");
+    };
+    await assert.rejects(pushWithVerifiedLabels(issue, ws, guard), /ownership lost/);
+    assert.ok(!events.some(e => e.endsWith("push")));
+    assert.ok(!events.includes("ci-commit"));
+  });
+}
+
+test("CI-refresh guard also runs after its asynchronous empty commit immediately before push", async () => {
+  existing = "https://example.test/pr/1";
+  labelsAdded = true;
+  let checks = 0;
+  await assert.rejects(pushWithVerifiedLabels(issue, ws, async () => {
+    checks++;
+    if (checks === 2) {
+      assert.ok(events.includes("ci-commit"));
+      throw new Error("ownership changed during commit");
+    }
+  }), /ownership changed/);
+  assert.equal(checks, 2);
+  assert.ok(!events.includes("ci-push"));
 });

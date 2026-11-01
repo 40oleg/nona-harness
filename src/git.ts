@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
-import { mkdir, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, readdir, readlink, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { config } from "./config.js";
 import { sh } from "./sh.js";
@@ -48,10 +48,14 @@ export function createWorkspace(issueNumber: number, base: string): Promise<Work
   return serialized(async () => {
     const branch = `nona/issue-${issueNumber}`;
     const dir = join(wtRoot, `issue-${issueNumber}`);
+    // Existing work may include unpublished commits, a merge index or untracked files.
+    // Absence of a marker is not permission to discard it, including after a restart.
+    const existing = await lstat(dir).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    });
+    if (existing) throw new Error(`Workspace retained or unknown; coordinator must explicitly preserve/resume it: ${dir}`);
     await git(repoDir, "fetch", "origin", "--prune");
-    if (existsSync(dir)) {
-      await git(repoDir, "worktree", "remove", "--force", dir).catch(() => rm(dir, { recursive: true, force: true }));
-    }
     await git(repoDir, "worktree", "prune");
     // Continue from work an interrupted run already pushed, if any.
     const remote = `origin/${branch}`;
@@ -62,9 +66,41 @@ export function createWorkspace(issueNumber: number, base: string): Promise<Work
   });
 }
 
-export function removeWorkspace(ws: Workspace): Promise<void> {
+export function removeWorkspace(ws: Workspace, publishedHead?: string, beforeRemove?: () => Promise<void>): Promise<void> {
   return serialized(async () => {
-    await git(repoDir, "worktree", "remove", "--force", ws.dir).catch(() => {});
+    const target = resolve(ws.dir);
+    if (!/^nona\/issue-[1-9]\d*$/.test(ws.branch) || target !== resolve(wtRoot, ws.branch.replace("nona/", "")))
+      throw new Error(`Refusing workspace removal outside its exact intended target: ${target}`);
+    // Check every existing ancestor: Windows junctions are symbolic links to Node.
+    for (let path = target; ; path = dirname(path)) {
+      if ((await lstat(path)).isSymbolicLink() || (await realpath(path)).toLowerCase() !== path.toLowerCase())
+        throw new Error(`Refusing workspace removal through a reparse/redirected path: ${path}`);
+      if (dirname(path) === path) break;
+    }
+    const checkContents = async (path: string): Promise<void> => {
+      for (const entry of await readdir(path, { withFileTypes: true })) {
+        const child = join(path, entry.name);
+        if ((await lstat(child)).isSymbolicLink()) {
+          const destination = resolve(dirname(child), await readlink(child));
+          const within = relative(target, destination);
+          // npm's .bin links are file leaves. Git removes these with lstat/unlink,
+          // not recursive traversal; only admit a direct, internal regular file.
+          if (!within || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within) ||
+              !(await lstat(destination)).isFile() ||
+              (await realpath(destination)) !== destination)
+            throw new Error(`Refusing workspace removal containing a reparse/redirected path: ${child}`);
+          continue;
+        }
+        if ((await realpath(child)).toLowerCase() !== child.toLowerCase())
+          throw new Error(`Refusing workspace removal containing a reparse/redirected path: ${child}`);
+        if (entry.isDirectory()) await checkContents(child);
+      }
+    };
+    await checkContents(target);
+    await beforeRemove?.();
+    if (publishedHead && (await workspaceHead(ws) !== publishedHead || await git(ws.dir, "status", "--porcelain")))
+      throw new Error(`Workspace has unpublished changes; retained: ${target}`);
+    await git(repoDir, "worktree", "remove", "--force", target);
     await git(repoDir, "worktree", "prune").catch(() => {});
   });
 }
@@ -80,11 +116,13 @@ export async function reattach(ws: Workspace): Promise<void> {
 }
 
 /** Commit anything the agent left uncommitted. Returns true if something was committed. */
-export async function commitAll(ws: Workspace, message: string): Promise<boolean> {
+export async function commitAll(ws: Workspace, message: string, beforeCommit?: () => Promise<void>): Promise<boolean> {
   await reattach(ws);
   const status = await git(ws.dir, "status", "--porcelain");
-  if (!status) return false;
+  const merging = !status && await git(ws.dir, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").then(() => true, () => false);
+  if (!status && !merging) return false;
   await git(ws.dir, "add", "-A");
+  await beforeCommit?.();
   await git(ws.dir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
     "commit", "-m", message);
   return true;
@@ -129,9 +167,16 @@ export async function pushProgress(ws: Workspace): Promise<void> {
   else await git(ws.dir, "push", "--force", "origin", `:${ws.branch}`).catch(() => {}); // reset to base → drop stale remote branch
 }
 
-export async function push(ws: Workspace): Promise<void> {
+export async function push(ws: Workspace, beforePush?: () => Promise<void>, fastForwardOnly = false): Promise<void> {
   await reattach(ws);
-  await git(ws.dir, "push", "--force", "-u", "origin", ws.branch);
+  await beforePush?.();
+  await git(ws.dir, "push", ...(fastForwardOnly ? [] : ["--force"]), "-u", "origin", ws.branch);
+}
+
+export async function workspaceHead(ws: Workspace): Promise<string> {
+  const sha = await git(ws.dir, "rev-parse", "HEAD");
+  if (!/^[a-f\d]{40}$/i.test(sha)) throw new Error("Invalid workspace head");
+  return sha;
 }
 
 /** Merge origin/base into the branch. Returns false (leaving the conflicts in place) on conflict. */
@@ -139,7 +184,7 @@ export async function mergeBaseInto(ws: Workspace): Promise<boolean> {
   await git(ws.dir, "fetch", "origin", ws.base);
   try {
     await git(ws.dir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
-      "merge", "--no-edit", `origin/${ws.base}`);
+      "merge", "--no-commit", "--no-ff", `origin/${ws.base}`);
     return true;
   } catch {
     return false;
@@ -191,6 +236,6 @@ export function tagAndPush(tag: string, sha: string, message: string): Promise<v
 
 /** Current commit of origin/<base>. */
 export async function baseHead(base: string): Promise<string> {
-  const out = await git(repoDir, "ls-remote", "origin", `refs/heads/${base}`);
+  const out = await sh("git", ["ls-remote", "origin", `refs/heads/${base}`], repoDir, 3 * 60_000);
   return out.split(/\s+/)[0];
 }

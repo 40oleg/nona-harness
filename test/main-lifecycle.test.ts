@@ -1,0 +1,209 @@
+import assert from "node:assert/strict";
+import { after, beforeEach, mock, test } from "node:test";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve, sep } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
+import type { EventEmitter } from "node:events";
+
+const directory = mkdtempSync(join(tmpdir(), "nona-main-lifecycle-"));
+Object.assign(process.env, {
+  NONA_REPO: "40oleg/lifecycle-fixture", NONA_PROVIDER: "codex", NONA_WORKDIR: directory,
+  NONA_WORK_AHEAD: "0", NONA_AUTO_RELEASE: "false", NONA_AUTO_MERGE: "false",
+  NONA_PREVENT_SLEEP: "false", NONA_PRIORITY: "normal", NONA_MAX_PARALLEL: "1", NONA_CLAIM_LABEL: "blocked",
+});
+const retained = join(directory, "repos", "40oleg__lifecycle-fixture", "worktrees", "issue-41");
+mkdirSync(retained, { recursive: true });
+const retainedFiles = { "implementation.ts": "uncommitted implementation\r\n", "index-sentinel": "unmerged index bytes", "commit-sentinel": "unpublished commit bytes" };
+for (const [name, body] of Object.entries(retainedFiles)) writeFileSync(join(retained, name), body);
+const issue = () => ({ number: 41, title: "Implementation", body: "", url: "https://example.test/issues/41",
+  state: "OPEN", author: { login: "owner" }, assignees: [], milestone: { number: 5, title: "v0.1.0" },
+  labels: [{ name: "nona-agent" }, { name: "bug" }, { name: "keep" }] });
+const history = [{ id: 10, body: '<!-- nona-status {"state":"done","note":"historical bytes"} -->', user: { login: "old-worker" } },
+  { id: 11, body: "unrelated comment\r\nkeep bytes", user: { login: "owner" } }];
+let liveIssue: ReturnType<typeof issue>, comments: typeof history;
+let requests: string[][], events: string[], messages: string[];
+let failure: string, handoff: boolean;
+let pollLimit: number, pollsSeen: number;
+let duringFetch: (() => Promise<void>) | undefined;
+let snapshot: ReturnType<typeof issue>;
+const activity = new Map<number, any>();
+
+// Keep main.handle, github.claim/status/terminal helpers AND git.createWorkspace real.
+// Only process/network/model boundaries and unrelated release selection are replaced.
+mock.module("../src/sh.ts", { namedExports: {
+  sh: async (command: string, args: string[]) => {
+    requests.push([command, ...args]);
+    if (command === "git") {
+      if (args[0] === "remote") return "https://github.com/40oleg/lifecycle-fixture.git";
+      events.push(`git:${args.join(" ")}`);
+      if (args[0] === "fetch") await duringFetch?.();
+      if (failure === "fetch" && args[0] === "fetch") throw new Error("workspace fetch unavailable");
+      if (args[0] === "rev-parse") return "";
+      return "";
+    }
+    assert.equal(command, "gh");
+    if (args[0] === "label" || args[0] === "repo" || args[0] === "auth") return "";
+    if (args[0] === "api" && args[1] === "user") return "owner";
+    if (args[0] === "issue" && args[1] === "list") {
+      if (!args.includes("--search")) return JSON.stringify(liveIssue.labels.some(l => l.name === "nona-agent:wip") ? [liveIssue] : []);
+      if (++pollsSeen === pollLimit && pollLimit > 1) (process.listeners("SIGTERM").at(-1) as () => void)();
+      return JSON.stringify([snapshot]);
+    }
+    if (args[0] === "issue" && args[1] === "view") {
+      if (failure === "metadata") throw new Error("ownership metadata unavailable");
+      if (failure === "unknown") return JSON.stringify({ ...liveIssue, assignees: undefined });
+      return JSON.stringify(liveIssue);
+    }
+    if (args[0] === "issue" && args[1] === "edit") {
+      events.push("claim-or-terminal-labels");
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === "--add-label") liveIssue.labels.push({ name: args[++i] });
+        else if (args[i] === "--remove-label") { const name = args[++i]; liveIssue.labels = liveIssue.labels.filter(l => l.name !== name); }
+      }
+      if (failure === "claim") throw new Error("claim delivery unavailable");
+      return "";
+    }
+    const path = args.find(a => a.startsWith("repos/")) ?? "";
+    if (args[0] === "api" && path.includes("comments?")) return comments.map(c => JSON.stringify(c)).join("\n");
+    if (args[0] === "api" && args.includes("PATCH")) {
+      events.push("status-patch");
+      comments.find(c => c.id === Number(path.split("/").pop()))!.body = args.find(a => a.startsWith("body="))!.slice(5);
+      return "";
+    }
+    throw new Error(`unexpected process boundary: ${command} ${args.join(" ")}`);
+  },
+} });
+mock.module("../src/release.ts", { namedExports: {
+  currentVersion: async () => "v0.1.0", ensureMilestone: async () => "v0.1.0",
+  tendCurrentVersion: async () => {}, maintainPRs: async () => [], manageReleases: async () => {}, releaseGate: async () => true,
+} });
+mock.module("../src/log.ts", { namedExports: {
+  activity, logDir: directory, fmtDuration: () => "0s",
+  log: (_level: string, _scope: string, text: string) => messages.push(text),
+  forIssue: () => ({ info: (s: string) => messages.push(s), warn: (s: string) => messages.push(s), error: (s: string) => messages.push(s) }),
+  setPhase: (n: number, phase: string) => activity.set(n, { issue: n, phase, startedAt: Date.now(), lastEventAt: Date.now(), costUsd: 0 }),
+} });
+mock.module("../src/agent.ts", { namedExports: { NETWORK_TEXT: /network error/ } });
+mock.module("../src/pipeline.ts", { namedExports: {
+  StopError: class extends Error {}, runPipeline: async () => { events.push("model"); return { noChangesNeeded: true, body: "fixture" }; },
+} });
+mock.module("../src/publication.ts", { namedExports: { publishPR: async () => { events.push("publish"); return "https://example.test/pr/41"; } } });
+
+// The selected issue is an old poll snapshot; handoff happens during actual setup.
+mock.method(activity, "set", function (this: Map<number, any>, n: number, value: any) {
+  if (handoff) {
+    liveIssue.labels.push({ name: "blocked" });
+    comments.push({ id: 99, body: '<!-- nona-status {"state":"working","host":"foreign","pid":999} -->', user: { login: "foreign" } });
+  }
+  return Map.prototype.set.call(this, n, value);
+});
+beforeEach(() => {
+  liveIssue = issue(); snapshot = structuredClone(liveIssue); comments = structuredClone(history);
+  requests = []; events = []; messages = []; failure = ""; handoff = false; activity.clear();
+  pollLimit = 1; pollsSeen = 0; duringFetch = undefined;
+});
+
+let run = 0;
+async function onePoll(continuous = false) {
+  const processEvents: EventEmitter = process;
+  const signals = ["SIGINT", "SIGTERM", "uncaughtException", "unhandledRejection"] as const;
+  const previous = signals.map(s => new Set(processEvents.listeners(s)));
+  const argv = [...process.argv];
+  if (continuous) process.argv.splice(0, process.argv.length, ...process.argv.filter(s => s !== "--once"));
+  else process.argv.push("--once");
+  try {
+    await import(`../src/main.js?setup=${++run}`);
+    for (let i = 0; i < 200 && !messages.some(s => s.startsWith("bye")); i++) await pause(2);
+    assert.ok(messages.some(s => s.startsWith("bye")), "actual one-poll controller must settle");
+  } finally {
+    process.argv.splice(0, process.argv.length, ...argv);
+    signals.forEach((s, i) => processEvents.listeners(s).forEach(fn => { if (!previous[i].has(fn)) processEvents.removeListener(s, fn as (...args: any[]) => void); }));
+  }
+}
+function assertHeld() {
+  assert.equal(activity.size, 0, "setup activity must always be removed");
+  assert.ok(messages.some(s => /setup held/i.test(s)), "report an accurate held setup terminal, not a running/released worker");
+  assert.ok(!events.includes("model")); assert.ok(!events.includes("publish"));
+  assert.ok(!requests.some(r => r[0] === "git" && r.includes("remove")), "no retained or uncertain workspace removal");
+  for (const [name, body] of Object.entries(retainedFiles)) assert.equal(readFileSync(join(retained, name), "utf8"), body);
+  assert.deepEqual(readdirSync(retained).sort(), Object.keys(retainedFiles).sort());
+}
+for (const foreign of [false, true]) {
+  test(`actual initial dispatch holds retained workspace refusal before claiming${foreign ? " with a concurrent foreign handoff" : ""}`, async () => {
+    handoff = foreign;
+    await onePoll();
+    assertHeld();
+    assert.ok(!events.includes("claim-or-terminal-labels"));
+    assert.ok(!events.includes("status-patch"));
+    assert.deepEqual(comments.slice(0, 2), history);
+    assert.deepEqual(liveIssue.labels.map(l => l.name), foreign ? ["nona-agent", "bug", "keep", "blocked"] : ["nona-agent", "bug", "keep"]);
+    if (foreign) assert.match(comments.at(-1)!.body, /"host":"foreign"/);
+  });
+}
+for (const problem of ["fetch", "metadata", "unknown", "claim"]) {
+  test(`actual initial dispatch holds ${problem} setup uncertainty without a false release`, async () => {
+    // A different issue has no retained directory, so exercise errors beyond the refusal.
+    liveIssue.number = snapshot.number = 42;
+    failure = problem;
+    await onePoll();
+    assertHeld();
+    assert.deepEqual(comments, history);
+    assert.ok(!events.includes("status-patch"));
+    assert.ok(!requests.some(r => r.includes("--remove-label")), "unknown ownership must not authorize unclaim");
+    assert.deepEqual(liveIssue.labels.map(l => l.name), problem === "claim" ? ["nona-agent", "bug", "keep", "nona-agent:wip", "blocked"] : ["nona-agent", "bug", "keep"]);
+    if (problem !== "claim") assert.ok(!events.includes("claim-or-terminal-labels"));
+  });
+}
+
+test("actual initial dispatch suppresses ordinary status heartbeats until setup has a verified claim", async () => {
+  liveIssue.number = snapshot.number = 42; failure = "fetch";
+  let refresh: (() => void) | undefined;
+  const { config } = await import("../src/config.js");
+  const interval = globalThis.setInterval;
+  const timer = mock.method(globalThis, "setInterval", (fn: any, delay: any, ...args: any[]) => {
+    if (delay === config.ghHeartbeatMin * 60_000) refresh = fn;
+    return interval(fn, delay, ...args);
+  });
+  duringFetch = async () => { assert.ok(refresh); refresh(); await pause(2); };
+  try { await onePoll(); } finally { timer.mock.restore(); }
+  assertHeld(); assert.deepEqual(comments, history);
+  assert.ok(!events.includes("status-patch"));
+});
+
+for (const label of ["blocked", "nona-agent:done"]) {
+  test(`actual initial dispatch rechecks ${label} arriving during preparation before ordinary claiming`, async () => {
+    liveIssue.number = snapshot.number = 42;
+    duringFetch = async () => { liveIssue.labels.push({ name: label }); };
+    await onePoll();
+    assertHeld();
+    assert.deepEqual(liveIssue.labels.map(l => l.name), ["nona-agent", "bug", "keep", label]);
+    assert.deepEqual(comments, history);
+    assert.ok(!events.includes("claim-or-terminal-labels")); assert.ok(!events.includes("status-patch"));
+  });
+}
+
+test("actual initial dispatch keeps a partial uncertain claim out of subsequent stale recovery", async () => {
+  liveIssue.number = snapshot.number = 42; failure = "claim"; comments = []; pollLimit = 2;
+  const { config } = await import("../src/config.js");
+  const interval = config.pollIntervalSec; config.pollIntervalSec = 0;
+  try { await onePoll(true); } finally { config.pollIntervalSec = interval; }
+  assert.equal(pollsSeen, 2, "exercise the next real poll and stale recovery");
+  assertHeld();
+  assert.ok(!requests.some(r => r.includes("--remove-label")), "uncertain setup is held, not abandoned/released on the next poll");
+  assert.deepEqual(liveIssue.labels.map(l => l.name), ["nona-agent", "bug", "keep", "nona-agent:wip", "blocked"]);
+  assert.deepEqual(comments, []);
+});
+
+after(() => {
+  assert.ok(resolve(directory).startsWith(resolve(tmpdir()) + sep + "nona-main-lifecycle-"));
+  assert.equal(realpathSync(directory).toLowerCase(), resolve(directory).toLowerCase());
+  const check = (path: string) => {
+    assert.equal(lstatSync(path).isSymbolicLink(), false);
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      const child = join(path, entry.name); assert.equal(lstatSync(child).isSymbolicLink(), false);
+      if (entry.isDirectory()) check(child);
+    }
+  };
+  check(directory); rmSync(directory, { recursive: true });
+});

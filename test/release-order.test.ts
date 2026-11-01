@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { beforeEach, mock, test } from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
+import type { EventEmitter } from "node:events";
 
 const directory = mkdtempSync(join(tmpdir(), "nona-release-order-"));
 process.env.NONA_REPO = "40oleg/release-fixture";
@@ -51,7 +52,24 @@ type Fixture = {
   createdReleaseLabels?: string[];
   metadataError?: string;
   issueMetadata?: Record<number, Record<string, unknown>>;
+  recordWorkspace?: boolean;
+  claimComments?: any[];
+  claimEvents?: any[];
+  beforePrepare?: () => void;
+  duringPrepare?: () => Promise<void>;
+  onTerminal?: () => void;
+  agentResult?: { ok: boolean; text: string; stop?: string };
+  pushError?: boolean;
+  terminalError?: boolean;
+  duringLabels?: () => void;
+  ciAttempts?: number;
+  remoteHead?: string;
+  remoteBase?: string;
+  workspaceEvents?: string[];
   afterAgent?: () => void;
+  duringAgent?: (options: { signal: AbortSignal }) => Promise<void>;
+  duringPipeline?: (signal: AbortSignal) => Promise<void>;
+  ownershipReadError?: boolean;
   beforeMergeBase?: () => void;
   openMembership?: "open-pr" | "malformed";
   wip?: ReturnType<typeof issue>[];
@@ -67,11 +85,56 @@ const checkError = (operation: string) => {
 };
 const isFailed = (c: any) => ["failure", "cancelled", "timed_out"].includes(c.conclusion);
 const logMessages: string[] = [];
+const liveActivity = new Map<number, any>();
 const ilog = { info: (s: string) => logMessages.push(s), warn: (s: string) => logMessages.push(s), error: (s: string) => logMessages.push(s) };
 
 // Mock only external boundaries. The real version selector, dispatcher, PR maintenance and
 // release finalizer run together, without gh, git, a model process or repository mutations.
 mock.module("../src/github.ts", { namedExports: {
+  maintenanceAPI: async (...args: string[]) => {
+    if (fixture.ownershipReadError) throw new Error("ownership read unavailable");
+    const comments = fixture.claimComments ??= [];
+    const events = fixture.claimEvents ??= [];
+    const path = args.find(a => a.startsWith("repos/")) ?? args[0];
+    if (path === "user") return { login: "owner" };
+    const prNumber = Number(path.match(/pulls\/(\d+)/)?.[1]);
+    if (prNumber) {
+      const p = fixture.prs.find(p => p.number === prNumber);
+      return { number: p.number, state: "open", draft: false,
+        head: { ref: p.headRefName, sha: p.headRefOid, repo: { full_name: "40oleg/release-fixture" } },
+        base: { ref: "main", sha, repo: { full_name: "40oleg/release-fixture" } } };
+    }
+    if (path.endsWith("comments?per_page=100")) return [structuredClone(comments)];
+    if (path.endsWith("events?per_page=100")) return [structuredClone(events)];
+    if (path.includes("/issues/comments/")) {
+      const c = comments.find(c => c.id === Number(path.split("/").pop()));
+      if (args.includes("PATCH")) {
+        if (fixture.terminalError) throw new Error("terminal delivery failed");
+        c.body = args.find(a => a.startsWith("body="))!.slice(5);
+        if (c.body.includes('"state":"done"')) fixture.onTerminal?.();
+      }
+      return structuredClone(c);
+    }
+    if (path.endsWith("/comments") && args.includes("POST")) {
+      const c = { id: 2000 + comments.length, body: args.find(a => a.startsWith("body="))!.slice(5), user: { login: "owner" } };
+      comments.push(c); return structuredClone(c);
+    }
+    const n = Number(path.match(/issues\/(\d+)/)?.[1]);
+    const metadata = (fixture.issueMetadata ??= {})[n] ??= {};
+    if (path.endsWith("/labels") && args.includes("POST")) {
+      if (fixture.recordWorkspace) fixture.actions.push("maintenance-claim");
+      const existing = metadata.labels as { name: string }[] ?? [{ name: "nona-agent" }];
+      metadata.labels = [...existing, { name: "blocked" }];
+      events.push({ id: 3000 + events.length, event: "labeled", label: { name: "blocked" }, actor: { login: "owner" }, created_at: new Date().toISOString() });
+      return metadata.labels;
+    }
+    if (path.endsWith("/labels/blocked") && args.includes("DELETE")) {
+      metadata.labels = (metadata.labels as { name: string }[]).filter(l => l.name !== "blocked");
+      events.push({ id: 3000 + events.length, event: "unlabeled", label: { name: "blocked" }, actor: { login: "owner" }, created_at: new Date().toISOString() });
+      return metadata.labels;
+    }
+    throw new Error(`Unexpected maintenance API: ${args.join(" ")}`);
+  },
   listTags: async () => { checkError("tags"); return fixture.tags; },
   listMilestones: async (state = "open") => { checkError("milestones"); return fixture.milestones.filter((m) => state === "all" || m.state === state); },
   issuesInMilestone: async (title: string) => { checkError("issues"); return fixture.members[title] ?? []; },
@@ -90,7 +153,7 @@ mock.module("../src/github.ts", { namedExports: {
   listHarnessPRs: async () => fixture.prs,
   isFailed, isPending: (c: any) => c.status !== "completed", isCancelled: (c: any) => c.conclusion === "cancelled",
   cancelPending: async () => { fixture.actions.push("cancel"); return 1; },
-  countPRComments: async () => 0,
+  countPRComments: async () => fixture.ciAttempts ?? 0,
   mergePR: async (pr: any) => { fixture.actions.push(`merge:${pr.number}`); },
   updateStatus: action("status"), setLabels: action("labels"), commentPR: action("comment-pr"),
   closePR: action("close-pr"), closeIssue: action("close-issue"),
@@ -115,32 +178,40 @@ mock.module("../src/github.ts", { namedExports: {
   failedChecksLog: async () => "fixture failure", markFailed: action("failed"),
   ciLabels: () => ["full-ci"],
   findOpenPR: async () => "https://example.test/pr/1",
-  addPRLabels: async () => { fixture.actions.push("verify-ci-labels"); return { added: false }; },
+  addPRLabels: async () => { fixture.actions.push("verify-ci-labels"); fixture.duringLabels?.(); return { added: false }; },
   release: async (i: any) => { fixture.actions.push(`release-claim:${i.number}`); },
 } });
 mock.module("../src/git.ts", { namedExports: {
-  ensureClone: async () => {}, createWorkspace: async (n: number) => ({ dir: directory, branch: `nona/issue-${n}`, base: "main" }),
-  removeWorkspace: async () => {}, commitsAhead: async () => 0, changedFiles: async () => [], diffStat: async () => "",
-  push: async () => { fixture.actions.push("push"); }, pushProgress: async () => {}, commitAll: async () => {},
+  ensureClone: async () => {}, createWorkspace: async (n: number) => { fixture.workspaceEvents?.push("prepare"); fixture.beforePrepare?.(); await fixture.duringPrepare?.(); if (fixture.recordWorkspace) fixture.actions.push("prepare-workspace"); return { dir: directory, branch: `nona/issue-${n}`, base: "main" }; },
+  workspaceHead: async () => fixture.prs[0].headRefOid,
+  removeWorkspace: async (_ws: any, _head?: string, guard?: () => Promise<void>) => { await guard?.(); fixture.workspaceEvents?.push("remove"); }, commitsAhead: async () => 0, changedFiles: async () => [], diffStat: async () => "",
+  push: async (_ws: any, guard?: () => Promise<void>, fastForwardOnly?: boolean) => {
+    if (guard) { assert.equal(fastForwardOnly, true); await guard(); }
+    if (fixture.pushError) throw new Error("publication failed");
+    fixture.actions.push("push");
+  }, pushProgress: async () => {}, commitAll: async (_ws: any, _message: string, guard?: () => Promise<void>) => { await guard?.(); fixture.workspaceEvents?.push("commit"); },
   stageResolvedConflicts: async () => { fixture.actions.push("stage-resolved-conflicts"); },
   hasConflicts: async () => fixture.prs.some((pr) => pr.mergeable === "CONFLICTING") && !fixture.actions.includes("stage-resolved-conflicts"),
   mergeBaseInto: async () => { fixture.beforeMergeBase?.(); return !fixture.prs.some((pr) => pr.mergeable === "CONFLICTING"); }, remoteTagExists: async () => fixture.tags.includes("v0.34.0"),
-  tagAndPush: async (tag: string) => { fixture.actions.push(`tag:${tag}`); fixture.tags.push(tag); }, baseHead: async () => sha,
+  tagAndPush: async (tag: string) => { fixture.actions.push(`tag:${tag}`); fixture.tags.push(tag); },
+  baseHead: async (branch: string) => branch === "main" ? fixture.remoteBase ?? sha : fixture.remoteHead ?? fixture.prs.find(p => p.headRefName === branch)?.headRefOid ?? sha,
 } });
 mock.module("../src/log.ts", { namedExports: {
   forIssue: () => ilog, log: (_level: string, _scope: string, s: string) => logMessages.push(s),
-  setPhase: () => {}, activity: new Map(), fmtDuration: () => "0s", logDir: directory,
+  setPhase: (issue: number, phase: string, model = "-") => { liveActivity.set(issue, { issue, phase, model, startedAt: clock, lastEventAt: clock, costUsd: 0 }); },
+  activity: liveActivity, fmtDuration: () => "0s", logDir: directory,
 } });
 mock.module("../src/agent.ts", { namedExports: {
-  NETWORK_TEXT: /network error/, runAgent: async (options: any) => { fixture.actions.push(`agent:${options.issue}`); fixture.afterAgent?.(); return { ok: true, text: "fixed" }; },
+  NETWORK_TEXT: /network error/, runAgent: async (options: any) => { fixture.actions.push(`agent:${options.issue}`); await fixture.duringAgent?.(options); fixture.afterAgent?.(); return fixture.agentResult ?? { ok: true, text: "fixed" }; },
 } });
 mock.module("../src/pipeline.ts", { namedExports: {
-  StopError: class extends Error {}, runPipeline: async () => ({ noChangesNeeded: true, body: "fixture" }),
+  StopError: class extends Error {}, runPipeline: async (_issue: any, _ws: any, _mode: any, signal: AbortSignal) => { await fixture.duringPipeline?.(signal); return { noChangesNeeded: true, body: "fixture" }; },
 } });
 const releases = await import("../src/release.js");
 const { config } = await import("../src/config.js");
 
 beforeEach(() => {
+  liveActivity.clear();
   clock += 60_000;
   fixture = {
     tags: ["v0.33.0", "v0.34.0"],
@@ -149,6 +220,7 @@ beforeEach(() => {
     tagSha: sha, release: published(), runs: [successfulRun()], prs: [], queued: [], actions: [], queries: [],
   };
   config.autoMerge = false;
+  config.ciFixAttempts = 0;
   config.autoRelease = false;
   config.adoptVersionIssues = false;
   config.releaseEnforcementFloor = "v0.34.0";
@@ -448,11 +520,15 @@ for (const [name, metadata] of maintenanceHolds) {
   test(`${name} appearing during an agent prevents the maintenance push`, async () => {
     fixture.release = null;
     fixture.prs = [{ ...pr(341), mergeable: "CONFLICTING" }];
-    fixture.afterAgent = () => { fixture.issueMetadata = { 341: metadata }; };
+    fixture.afterAgent = () => {
+      fixture.issueMetadata = { 341: metadata };
+      // A new blocked claim means a removal/re-add or handoff, not our unchanged label.
+      fixture.claimEvents!.push({ id: 4000, event: "labeled", label: { name: "blocked" }, actor: { login: "foreign" }, created_at: new Date().toISOString() });
+    };
     const jobs = await releases.maintainPRs(() => false, ctx);
     assert.equal(jobs.length, 1);
-    await jobs[0].run();
-    assert.deepEqual(fixture.actions, ["agent:341", "stage-resolved-conflicts"]);
+    await assert.rejects(jobs[0].run(), /maintenance held/);
+    assert.deepEqual(fixture.actions, ["agent:341"]);
   });
   test(`${name} appearing during CI evaluation prevents the final automatic merge`, async () => {
     fixture.release = null;
@@ -478,9 +554,11 @@ test("a future milestone selected after queuing prevents the maintenance job fro
 test("a worker claim arriving during worktree preparation prevents the agent from starting", async () => {
   fixture.release = null;
   fixture.prs = [{ ...pr(341), mergeable: "CONFLICTING" }];
-  fixture.beforeMergeBase = () => { fixture.issueMetadata = { 341: { labels: [{ name: "blocked" }] } }; };
+  fixture.beforePrepare = () => {
+    fixture.claimEvents!.push({ id: 4000, event: "labeled", label: { name: "blocked" }, actor: { login: "foreign" }, created_at: new Date().toISOString() });
+  };
   const jobs = await releases.maintainPRs(() => false, ctx);
-  await assert.rejects(jobs[0].run(), /authorization changed before the agent/);
+  await assert.rejects(jobs[0].run(), /maintenance held/);
   assert.deepEqual(fixture.actions, []);
 });
 test("a milestone moved to a future release during the agent prevents its push", async () => {
@@ -488,8 +566,8 @@ test("a milestone moved to a future release during the agent prevents its push",
   fixture.prs = [{ ...pr(345), mergeable: "CONFLICTING" }];
   fixture.afterAgent = () => { fixture.issueVersions = { 345: "v0.35.0" }; };
   const jobs = await releases.maintainPRs(() => false, ctx);
-  await jobs[0].run();
-  assert.deepEqual(fixture.actions, ["agent:345", "stage-resolved-conflicts"]);
+  await assert.rejects(jobs[0].run(), /maintenance held/);
+  assert.deepEqual(fixture.actions, ["agent:345"]);
 });
 test("a milestone moved to a future release during CI evaluation prevents merging", async () => {
   fixture.release = null;
@@ -622,9 +700,25 @@ test("real poll repairs current CI with auto-merge off and never dispatches futu
   config.maxParallel = 2; // one free slot remains while current CI is being repaired
   config.workAhead = 2; // even a runtime mutation cannot bypass the dispatch comparison
   logMessages.length = 0;
+  fixture.claimComments = [{ id: 1000, body: '<!-- nona-status {"state":"done","note":"historical bytes"} -->', user: { login: "old-worker" } }];
+  const history = structuredClone(fixture.claimComments[0]);
+  let refresh: (() => void) | undefined;
+  let ownHeartbeatObserved = false;
+  const interval = globalThis.setInterval;
+  const timer = mock.method(globalThis, "setInterval", (fn: any, delay: any, ...args: any[]) => {
+    if (delay === config.ghHeartbeatMin * 60_000) refresh = fn;
+    return interval(fn, delay, ...args);
+  });
+  fixture.duringAgent = async () => {
+    assert.ok(refresh);
+    refresh(); // Exercise main.ts's real timer route while this maintenance job is active.
+    for (let i = 0; i < 100 && !fixture.claimComments!.some(c => c.id > 1000 && c.body.includes("last activity")); i++) await pause(1);
+    ownHeartbeatObserved = fixture.claimComments!.some(c => c.id > 1000 && c.body.includes("last activity"));
+  };
   process.argv.push("--once");
   await import("../src/main.js");
   for (let attempt = 0; attempt < 100 && !logMessages.some((s) => s.startsWith("bye")); attempt++) await pause(10);
+  timer.mock.restore();
   assert.ok(logMessages.some((s) => s.startsWith("bye")), "one-poll harness must finish");
   assert.ok(fixture.actions.includes("agent:341"), "current failed CI must receive a repair job");
   assert.ok(!fixture.actions.includes("claim:351"), "later issue must stay untouched");
@@ -634,6 +728,252 @@ test("real poll repairs current CI with auto-merge off and never dispatches futu
   assert.ok(!fixture.actions.includes("release-claim:404"), "future claims must not be reset");
   assert.ok(!fixture.queries.includes("status:404"), "filter future work before recovery examines or mutates its claim");
   assert.ok(!fixture.actions.some((s) => s.startsWith("merge:")), "CI repair must not grant merge permission");
+  assert.ok(ownHeartbeatObserved, "main heartbeat must edit the new maintenance comment");
+  assert.deepEqual(fixture.claimComments![0], history);
+  assert.ok(!fixture.actions.includes("status:341"), "maintenance must never fall back to generic cached status");
 });
 
-test.after(() => { now.mock.restore(); rmSync(directory, { recursive: true, force: true }); });
+// Import a fresh controller, but retain the real dispatcher, maintenance job and claim.
+// Capture its actual timer rather than calling a lookalike heartbeat in the fixture.
+let controllerCase = 0;
+async function withController(check: (refresh: () => void) => Promise<void>) {
+  const processEvents: EventEmitter = process;
+  const signals = ["SIGINT", "SIGTERM", "uncaughtException", "unhandledRejection"] as const;
+  const listeners = signals.map(s => new Set(processEvents.listeners(s)));
+  const interval = globalThis.setInterval;
+  const timers: ReturnType<typeof setInterval>[] = [];
+  let refresh: (() => void) | undefined;
+  const timer = mock.method(globalThis, "setInterval", (fn: any, delay: any, ...args: any[]) => {
+    if (delay === config.ghHeartbeatMin * 60_000) refresh = fn;
+    const id = interval(fn, delay, ...args); timers.push(id); return id;
+  });
+  logMessages.length = 0;
+  const argv = [...process.argv];
+  process.argv.push("--once");
+  try {
+    await import(`../src/main.js?lifecycle=${++controllerCase}`);
+    await until(() => !!refresh, "controller timer registered");
+    await check(() => refresh!());
+    await until(() => logMessages.some(s => s.startsWith("bye")), "controller finished");
+  } finally {
+    timer.mock.restore();
+    timers.forEach(clearInterval);
+    process.argv.splice(0, process.argv.length, ...argv);
+    signals.forEach((s, i) => processEvents.listeners(s).forEach(fn => { if (!listeners[i].has(fn)) processEvents.removeListener(s, fn as (...args: any[]) => void); }));
+  }
+}
+async function until(predicate: () => boolean, message: string) {
+  for (let i = 0; i < 200 && !predicate(); i++) await pause(2);
+  assert.ok(predicate(), message);
+}
+
+for (const loss of ["foreign", "ABA", "unknown", "read-error"] as const) {
+  test(`actual main heartbeat aborts a running maintenance agent on ${loss} ownership loss only`, async () => {
+    fixture.release = null;
+    fixture.prs = [pr(327)];
+    fixture.queued = [issue(328, "v0.34.0")];
+    fixture.workspaceEvents = [];
+    config.maxParallel = 2;
+    fixture.claimComments = [{ id: 1000, body: '<!-- nona-status {"state":"done","note":"keep history"} -->', user: { login: "old-worker" } }];
+    const history = structuredClone(fixture.claimComments);
+    let agentSignal: AbortSignal | undefined, ordinarySignal: AbortSignal | undefined;
+    let agentStopped = false;
+    let finishOrdinary!: () => void;
+    const ordinaryDone = new Promise<void>(resolve => { finishOrdinary = resolve; });
+    fixture.duringPipeline = async signal => { ordinarySignal = signal; await ordinaryDone; };
+    fixture.duringAgent = async ({ signal }) => {
+      agentSignal = signal;
+      // The bounded fallback makes the RED run fail, rather than hanging the harness.
+      await Promise.race([new Promise<void>(resolve => signal.addEventListener("abort", () => { agentStopped = true; resolve(); }, { once: true })), pause(250)]);
+      fixture.ownershipReadError = false; // a later successful read must not revive permission
+    };
+    try {
+      await withController(async refresh => {
+        await until(() => !!agentSignal && !!ordinarySignal, "both workers are running");
+        const ownBefore = structuredClone(fixture.claimComments);
+        if (loss === "foreign") fixture.claimComments!.push({ id: 9000, body: '<!-- nona-status {"state":"working","host":"foreign","pid":999} -->', user: { login: "foreign" } });
+        if (loss === "ABA") fixture.claimEvents!.push(...["unlabeled", "labeled"].map((event, i) => ({ id: 8000 + i, event, label: { name: "blocked" }, actor: { login: "owner" }, created_at: new Date().toISOString() })));
+        if (loss === "unknown") fixture.issueMetadata![327].assignees = undefined;
+        if (loss === "read-error") fixture.ownershipReadError = true;
+        const afterHandoff = structuredClone(fixture.claimComments);
+        refresh();
+        await until(() => agentStopped, "owned heartbeat must stop the running agent before completion");
+        assert.equal(agentSignal!.aborted, true);
+        assert.equal(ordinarySignal!.aborted, false, "ownership loss must not abort the ordinary worker");
+        await until(() => fixture.actions.includes("status:328"), "ordinary worker heartbeat still refreshes");
+        assert.deepEqual(fixture.claimComments, afterHandoff, "no terminal write may touch foreign or historical state");
+        assert.deepEqual(fixture.claimComments!.slice(0, ownBefore!.length), ownBefore);
+        assert.deepEqual(fixture.claimComments!.slice(0, 1), history);
+        assert.ok(!fixture.workspaceEvents!.includes("commit"));
+        assert.ok(!fixture.workspaceEvents!.includes("remove"));
+        assert.ok(!fixture.actions.includes("push"));
+        assert.ok((fixture.issueMetadata![327].labels as any[]).some(l => l.name === "blocked"));
+        refresh(); // a late/queued timer cannot revive the held maintenance attempt
+        finishOrdinary();
+      });
+      assert.equal(liveActivity.size, 0);
+    } finally { finishOrdinary(); fixture.ownershipReadError = false; }
+  });
+}
+
+test("controller shutdown aborts the running maintenance attempt signal", async () => {
+  fixture.release = null;
+  fixture.prs = [pr(329)];
+  config.maxParallel = 1;
+  let signal: AbortSignal | undefined, stopped = false;
+  fixture.duringAgent = async options => {
+    signal = options.signal;
+    await Promise.race([new Promise<void>(resolve => signal!.addEventListener("abort", () => { stopped = true; resolve(); }, { once: true })), pause(250)]);
+  };
+  await withController(async () => {
+    await until(() => !!signal, "maintenance agent started");
+    const stop = process.listeners("SIGTERM").at(-1)!;
+    (stop as () => void)();
+    await until(() => stopped, "shutdown must reach the maintenance agent");
+    assert.equal(signal!.aborted, true);
+  });
+  assert.ok(!fixture.actions.includes("push"));
+});
+
+test("actual main heartbeat ownership loss during maintenance preparation prevents any agent or publication", async () => {
+  fixture.release = null; fixture.prs = [pr(326)]; fixture.workspaceEvents = []; config.maxParallel = 1;
+  let preparing = false, resume!: () => void;
+  const prepared = new Promise<void>(resolve => { resume = resolve; });
+  fixture.duringPrepare = async () => { preparing = true; await prepared; };
+  try {
+    await withController(async refresh => {
+      await until(() => preparing, "preparation started under an owned claim");
+      fixture.issueMetadata![326].assignees = [{ login: "foreign" }];
+      refresh();
+      await until(() => logMessages.some(s => s.includes("status update failed")), "owned preparation heartbeat rejected");
+      fixture.issueMetadata![326].assignees = []; // recovery cannot undo the observed loss
+      resume();
+    });
+    assert.deepEqual(fixture.workspaceEvents, ["prepare"]);
+    assert.ok(!fixture.actions.includes("agent:326")); assert.ok(!fixture.actions.includes("push"));
+    assert.ok((fixture.issueMetadata![326].labels as any[]).some(l => l.name === "blocked"));
+  } finally { resume(); }
+});
+
+test("maintenance acquisition and queued terminal heartbeats never abort or revive healthy released work", async () => {
+  fixture.release = null; fixture.prs = [pr(325)];
+  const shutdown = new AbortController();
+  const [job] = await releases.maintainPRs(() => false, { ...ctx, signal: shutdown.signal });
+  await job.heartbeat("before execution");
+  let signal: AbortSignal | undefined, queued: Promise<void> | undefined;
+  fixture.duringAgent = async options => { signal = options.signal; await job.heartbeat("healthy running"); };
+  fixture.onTerminal = () => { queued = job.heartbeat("queued behind terminal"); };
+  await job.run(); await queued;
+  const delivered = structuredClone(fixture.claimComments);
+  await job.heartbeat("after release");
+  shutdown.abort();
+  assert.equal(signal!.aborted, false, "a settled attempt must detach its shutdown listener");
+  assert.deepEqual(fixture.claimComments, delivered);
+  assert.match(fixture.claimComments!.at(-1)!.body, /"state":"done"/);
+  assert.ok(!(fixture.issueMetadata![325].labels as any[]).some(l => l.name === "blocked"));
+});
+
+test.after(() => {
+  now.mock.restore();
+  assert.ok(resolve(directory).startsWith(resolve(tmpdir()) + sep + "nona-release-order-"));
+  assert.equal(realpathSync(directory).toLowerCase(), resolve(directory).toLowerCase());
+  const check = (path: string) => {
+    assert.equal(lstatSync(path).isSymbolicLink(), false);
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      const child = join(path, entry.name);
+      assert.equal(lstatSync(child).isSymbolicLink(), false);
+      if (entry.isDirectory()) check(child);
+    }
+  };
+  check(directory);
+  rmSync(directory, { recursive: true });
+});
+
+for (const kind of ["conflicts", "ci-fix"] as const) {
+  test(`${kind} acquires a fresh owned claim before workspace preparation or agent work`, async () => {
+    fixture.release = null;
+    fixture.recordWorkspace = true;
+    const n = kind === "conflicts" ? 347 : 348;
+    fixture.prs = [{ ...pr(n), ...(kind === "conflicts" ? { mergeable: "CONFLICTING" } : {}) }];
+    const jobs = await releases.maintainPRs(() => false, ctx);
+    await jobs[0].run();
+    assert.ok(fixture.actions.includes("maintenance-claim"), "maintenance ran without its own new claim");
+    assert.ok(fixture.actions.indexOf("maintenance-claim") < fixture.actions.indexOf("prepare-workspace"));
+    assert.ok(fixture.actions.indexOf("prepare-workspace") < fixture.actions.indexOf(`agent:${n}`));
+  });
+}
+
+
+for (const [index, outcome] of (["held", "failed", "cancelled", "push-failed", "terminal-failed", "published"] as const).entries()) {
+  test(`${outcome} maintenance ${outcome === "published" ? "cleans verified published" : "retains unpublished/uncertain"} workspace`, async () => {
+    fixture.release = null;
+    const n = 310 + index;
+    fixture.prs = [{ ...pr(n), mergeable: "CONFLICTING" }];
+    fixture.workspaceEvents = [];
+    logMessages.length = 0;
+    const abort = new AbortController();
+    if (outcome === "held") fixture.afterAgent = () => {
+      fixture.claimEvents!.push({ id: 5000, event: "labeled", label: { name: "blocked" }, actor: { login: "foreign" }, created_at: new Date().toISOString() });
+    };
+    if (outcome === "failed") fixture.agentResult = { ok: false, text: "fixture agent failure" };
+    if (outcome === "cancelled") fixture.afterAgent = () => abort.abort();
+    if (outcome === "push-failed") fixture.pushError = true;
+    if (outcome === "terminal-failed") fixture.terminalError = true;
+    const jobs = await releases.maintainPRs(() => false, { ...ctx, signal: abort.signal });
+    assert.equal(jobs.length, 1);
+    if (outcome === "published") {
+      await jobs[0].run();
+      assert.deepEqual(fixture.workspaceEvents, ["prepare", "commit", "remove"]);
+    } else {
+      await assert.rejects(jobs[0].run());
+      assert.ok(!fixture.workspaceEvents.includes("remove"));
+      assert.ok(logMessages.some(message => message.includes(`work retained at ${directory}`)));
+      if (outcome === "held" || outcome === "terminal-failed") {
+        assert.ok((fixture.issueMetadata![n].labels as { name: string }[]).some(l => l.name === "blocked"));
+      }
+      if (["held", "failed", "cancelled"].includes(outcome)) assert.ok(!fixture.workspaceEvents.includes("commit"));
+    }
+  });
+}
+
+test("claim handoff during asynchronous CI labels holds maintenance publication and keeps committed work", async () => {
+  fixture.release = null;
+  fixture.prs = [{ ...pr(316), mergeable: "CONFLICTING" }];
+  fixture.workspaceEvents = [];
+  fixture.duringLabels = () => fixture.claimEvents!.push({ id: 6000, event: "labeled", label: { name: "blocked" }, actor: { login: "foreign" }, created_at: new Date().toISOString() });
+  const [job] = await releases.maintainPRs(() => false, ctx);
+  await assert.rejects(job.run(), /maintenance held/);
+  assert.deepEqual(fixture.workspaceEvents, ["prepare", "commit"]);
+  assert.ok(!fixture.actions.includes("push"));
+  assert.ok((fixture.issueMetadata![316].labels as { name: string }[]).some(l => l.name === "blocked"));
+});
+
+for (const outcome of ["merged", "attempts-exhausted"]) {
+  test(`PR polling ${outcome} never patches a historical worker status`, async () => {
+    fixture.release = null;
+    fixture.prs = [pr(317, outcome === "merged" ? "success" : "failure")];
+    config.autoMerge = true;
+    config.ciFixAttempts = outcome === "attempts-exhausted" ? 1 : 0;
+    if (outcome === "attempts-exhausted") fixture.ciAttempts = 1;
+    await releases.maintainPRs(() => false, ctx);
+    assert.ok(!fixture.actions.some(a => a.startsWith("status:")), "polling has no owned new comment to edit");
+    assert.ok(!fixture.actions.some(a => a.startsWith("labels:")), "maintenance preserves historical DONE/FAILED labels");
+  });
+}
+
+for (const ref of ["head", "base", "unknown-head"]) {
+  test(`live remote ${ref} change during labels holds publication and claim cleanup despite stale PR metadata`, async () => {
+    fixture.release = null;
+    fixture.prs = [{ ...pr(318), mergeable: "CONFLICTING" }];
+    fixture.workspaceEvents = [];
+    fixture.duringLabels = () => {
+      if (ref === "base") fixture.remoteBase = "f".repeat(40);
+      else fixture.remoteHead = ref === "unknown-head" ? "" : "f".repeat(40);
+    };
+    const [job] = await releases.maintainPRs(() => false, ctx);
+    await assert.rejects(job.run(), /head\/base changed or unavailable/);
+    assert.deepEqual(fixture.workspaceEvents, ["prepare", "commit"]);
+    assert.ok(!fixture.actions.includes("push"));
+    assert.ok((fixture.issueMetadata![318].labels as { name: string }[]).some(l => l.name === "blocked"));
+  });
+}
