@@ -19,21 +19,41 @@ const github = await import("../src/github.js");
 beforeEach(() => { responses = []; requests = []; });
 
 test("a failed CI label update prevents publication instead of being swallowed", async () => {
-  responses = [new Error("label update forbidden")];
+  responses = [{ labels: [] }, new Error("label update forbidden")];
   await assert.rejects(github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), /forbidden/);
 });
 
 test("a successful label edit must be followed by verified labels", async () => {
-  responses = ["", { labels: [{ name: "bug" }] }];
+  responses = [{ labels: [] }, "", { labels: [{ name: "bug" }] }];
   await assert.rejects(github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), /missing.*full-ci/i);
 });
 
 test("verified CI label updates preserve unrelated labels", async () => {
-  responses = ["", { labels: [{ name: "bug" }, { name: "full-ci" }, { name: "custom-owner-label" }] }];
+  responses = [{ labels: [{ name: "bug" }] }, "", { labels: [{ name: "bug" }, { name: "full-ci" }, { name: "custom-owner-label" }], headRefOid: "a".repeat(40) }];
   await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]);
-  assert.ok(requests[0].includes("--add-label"));
-  assert.ok(!requests[0].includes("--remove-label"));
-  assert.equal(requests[1][1], "view");
+  assert.ok(requests[1].includes("--add-label"));
+  assert.ok(!requests[1].includes("--remove-label"));
+  assert.equal(requests[0][1], "view");
+  assert.equal(requests[2][1], "view");
+});
+
+test("label read-back reports a repaired label and its verified remote head", async () => {
+  const headSha = "a".repeat(40);
+  responses = [{ labels: [{ name: "bug" }] }, "", { labels: [{ name: "bug" }, { name: "full-ci" }], headRefOid: headSha }];
+  assert.deepEqual(await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), { added: true, headSha });
+});
+test("existing labels do not report a repair that would trigger redundant CI", async () => {
+  const metadata = { labels: [{ name: "full-ci" }], headRefOid: "a".repeat(40) };
+  responses = [metadata, "", metadata];
+  assert.deepEqual(await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), { added: false, headSha: metadata.headRefOid });
+});
+test("a repaired label without verified remote head metadata blocks publication", async () => {
+  responses = [{ labels: [] }, "", { labels: [{ name: "full-ci" }] }];
+  await assert.rejects(github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", ["full-ci"]), /Invalid PR head SHA/);
+});
+test("no required CI labels means no metadata mutation or refresh", async () => {
+  assert.deepEqual(await github.addPRLabels("https://github.com/40oleg/github-fixture/pull/1", []), { added: false });
+  assert.deepEqual(requests, []);
 });
 
 const publicationIssue = { number: 1, title: "fix", body: "", url: "https://example.test/issue/1",

@@ -103,7 +103,7 @@ mock.module("../src/github.ts", { namedExports: {
   failedChecksLog: async () => "fixture failure", markFailed: action("failed"),
   ciLabels: () => ["full-ci"],
   findOpenPR: async () => "https://example.test/pr/1",
-  addPRLabels: async () => { fixture.actions.push("verify-ci-labels"); },
+  addPRLabels: async () => { fixture.actions.push("verify-ci-labels"); return { added: false }; },
   release: async (i: any) => { fixture.actions.push(`release-claim:${i.number}`); },
 } });
 mock.module("../src/git.ts", { namedExports: {

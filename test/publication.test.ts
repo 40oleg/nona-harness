@@ -5,6 +5,8 @@ const events: string[] = [];
 let existing: string | null;
 let ci: string[];
 let failure: string;
+let labelsAdded: boolean;
+let localHead: string;
 mock.module("../src/git.ts", { namedExports: {
   changedFiles: async () => { events.push("paths"); if (failure === "paths") throw new Error("paths unavailable"); return ["src/runtime/gc.ts"]; },
   push: async () => { events.push("initial-push"); },
@@ -13,14 +15,18 @@ mock.module("../src/git.ts", { namedExports: {
 mock.module("../src/github.ts", { namedExports: {
   ciLabels: () => { events.push("ci-labels"); return ci; },
   findOpenPR: async () => { events.push("find-pr"); return existing; },
-  addPRLabels: async () => { events.push("verify-existing-labels"); if (failure === "labels") throw new Error("labels unavailable"); },
+  addPRLabels: async () => { events.push("verify-existing-labels"); if (failure === "labels") throw new Error("labels unavailable"); return { added: labelsAdded, headSha: "a".repeat(40) }; },
   openPR: async () => { events.push("create-and-verify-pr"); if (failure === "metadata") throw new Error("metadata unavailable"); return "https://example.test/pr/1"; },
 } });
 mock.module("../src/sh.ts", { namedExports: {
   sh: async (command: string, args: string[]) => {
     assert.equal(command, "git");
     assert.ok(!args.includes("--force"));
-    if (args.includes("commit")) {
+    if (args[0] === "rev-parse") {
+      assert.deepEqual(args, ["rev-parse", "HEAD"]);
+      events.push("local-head");
+      return localHead;
+    } else if (args.includes("commit")) {
       assert.ok(args.includes("--allow-empty"));
       assert.ok(args.includes("user.name=helgus"));
       assert.ok(args.includes("user.email=oleg.merkulov701@gmail.com"));
@@ -36,7 +42,7 @@ const { publishPR, publishProgress, pushWithVerifiedLabels } = await import("../
 const issue = { number: 1, title: "fix", body: "", url: "https://example.test/issue/1" };
 const ws = { dir: "/fixture", branch: "nona/issue-1", base: "main", resumed: false };
 const publish = () => publishPR(issue, ws, "main", { body: "fix" }, { info: () => {} });
-beforeEach(() => { events.length = 0; existing = null; ci = ["full-ci", "gc-stress"]; failure = ""; });
+beforeEach(() => { events.length = 0; existing = null; ci = ["full-ci", "gc-stress"]; failure = ""; labelsAdded = false; localHead = "a".repeat(40); });
 
 test("existing PR receives verified CI labels before its code push", async () => {
   existing = "https://example.test/pr/1";
@@ -97,3 +103,31 @@ test("maintenance does not push when required label evidence is missing", async 
   await assert.rejects(pushWithVerifiedLabels(issue, ws), /labels unavailable/);
   assert.ok(!events.includes("initial-push"));
 });
+
+for (const [name, operation] of [
+  ["final publication", () => publish()],
+  ["intermediate progress", () => publishProgress(issue, ws)],
+  ["maintenance", () => pushWithVerifiedLabels(issue, ws)],
+] as const) {
+  test(`${name} refreshes CI after repairing labels on an unchanged remote head`, async () => {
+    existing = "https://example.test/pr/1";
+    labelsAdded = true;
+    await operation();
+    assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "verify-existing-labels", "local-head", "ci-commit", "ci-push"]);
+  });
+  test(`${name} avoids an extra CI commit when labels already existed on the same head`, async () => {
+    existing = "https://example.test/pr/1";
+    await operation();
+    assert.ok(!events.includes("ci-commit"));
+    assert.ok(!events.includes("ci-push"));
+  });
+  test(`${name} uses the code push when repaired labels accompany a changed head`, async () => {
+    existing = "https://example.test/pr/1";
+    labelsAdded = true;
+    localHead = "b".repeat(40);
+    await operation();
+    assert.ok(events.includes("local-head"));
+    assert.ok(!events.includes("ci-commit"));
+    assert.ok(events.includes(name === "intermediate progress" ? "progress-push" : "initial-push"));
+  });
+}
