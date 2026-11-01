@@ -21,6 +21,77 @@ mock.module("../src/sh.ts", { namedExports: {
 const github = await import("../src/github.js");
 beforeEach(() => { responses = []; requests = []; rejectGraphQLLabelEdit = false; });
 
+test("new release issues are repaired and verified before creation reports success", async () => {
+  responses = ["https://github.com/40oleg/github-fixture/issues/8",
+    { number: 8, labels: [{ name: "nona-agent" }, { name: "keep-owner-label" }], milestone: null },
+    [], [{ number: 35, title: "v0.35.0", state: "open", open_issues: 1, closed_issues: 0 }], {},
+    { number: 8, labels: ["nona-agent", "documentation", "complex", "keep-owner-label"].map(name => ({ name })), milestone: { title: "v0.35.0" } }];
+  assert.equal(await github.createIssue("Release v0.35.0", "release", ["nona-agent", "documentation", "complex"], "v0.35.0"), 8);
+  assert.deepEqual(requests.map(args => args[0]), ["issue", "api", "api", "api", "api", "api"]);
+  assert.ok(requests[2].includes("labels[]=documentation"));
+  assert.ok(!requests[2].includes("labels[]=keep-owner-label"));
+  assert.ok(requests[4].includes("milestone=35"));
+  assert.ok(requests[0].includes("documentation"));
+  assert.ok(requests[0].includes("complex"));
+});
+
+test("release issue metadata still missing after repair cannot report success", async () => {
+  const metadata = { number: 8, labels: [], milestone: { title: "v0.35.0" } };
+  responses = ["https://github.com/40oleg/github-fixture/issues/8", metadata, [], metadata];
+  await assert.rejects(github.createIssue("Release", "release", ["documentation"], "v0.35.0"), /missing required labels/);
+});
+
+test("a correctly created issue needs read-back but no metadata mutation", async () => {
+  responses = ["https://github.com/40oleg/github-fixture/issues/8",
+    { number: 8, labels: [{ name: "documentation" }], milestone: { title: "v0.35.0" } }];
+  assert.equal(await github.createIssue("Release", "release", ["documentation"], "v0.35.0"), 8);
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every(request => !request.includes("POST") && !request.includes("PATCH")));
+});
+test("missing milestone after REST repair cannot report successful issue creation", async () => {
+  const metadata = { number: 8, labels: [{ name: "documentation" }], milestone: null };
+  responses = ["https://github.com/40oleg/github-fixture/issues/8", metadata,
+    [{ number: 35, title: "v0.35.0" }], {}, metadata];
+  await assert.rejects(github.createIssue("Release", "release", ["documentation"], "v0.35.0"), /missing required milestone/);
+});
+test("unavailable required milestone prevents a successful issue creation report", async () => {
+  responses = ["https://github.com/40oleg/github-fixture/issues/8",
+    { number: 8, labels: [{ name: "documentation" }], milestone: null }, []];
+  await assert.rejects(github.createIssue("Release", "release", ["documentation"], "v0.35.0"), /milestone.*unavailable/);
+  assert.ok(!requests.some(request => request.includes("PATCH")));
+});
+test("unavailable issue read-back propagates instead of reporting creation success", async () => {
+  responses = ["https://github.com/40oleg/github-fixture/issues/8", new Error("HTTP 503")];
+  await assert.rejects(github.createIssue("Release", "release", ["documentation"]), /503/);
+});
+test("malformed issue label evidence fails closed before repair", async () => {
+  responses = ["https://github.com/40oleg/github-fixture/issues/8", { number: 8, labels: {} }];
+  await assert.rejects(github.createIssue("Release", "release", ["documentation"]), /Invalid created issue metadata/);
+  assert.equal(requests.length, 2);
+});
+test("contradictory required issue types are rejected before creating an issue", async () => {
+  await assert.rejects(github.createIssue("Release", "release", ["documentation", "bug"]), /contradictory required types/);
+  assert.deepEqual(requests, []);
+});
+test("an unexpected issue type fails closed without removing unrelated labels", async () => {
+  responses = ["https://github.com/40oleg/github-fixture/issues/8",
+    { number: 8, labels: ["documentation", "bug", "keep-owner-label"].map(name => ({ name })), milestone: { title: "v0.35.0" } }];
+  await assert.rejects(github.createIssue("Release", "release", ["documentation"], "v0.35.0"), /contradictory type labels/);
+  assert.equal(requests.length, 2);
+});
+test("a contradictory type introduced during metadata repair prevents a success report", async () => {
+  responses = ["https://github.com/40oleg/github-fixture/issues/8", { number: 8, labels: [], milestone: { title: "v0.35.0" } }, [],
+    { number: 8, labels: ["documentation", "enhancement"].map(name => ({ name })), milestone: { title: "v0.35.0" } }];
+  await assert.rejects(github.createIssue("Release", "release", ["documentation"], "v0.35.0"), /contradictory type labels/);
+});
+test("a manually created release issue is repaired without creating another issue", async () => {
+  responses = [{ number: 8, labels: [{ name: "nona-agent" }], milestone: { title: "v0.35.0" } }, [],
+    { number: 8, labels: ["nona-agent", "documentation", "complex"].map(name => ({ name })), milestone: { title: "v0.35.0" } }];
+  await github.ensureIssueMetadata(8, ["nona-agent", "documentation", "complex"], "v0.35.0");
+  assert.ok(requests.every(request => request[0] === "api"));
+  assert.ok(requests[1].includes("POST"));
+});
+
 test("REST label updates work when GraphQL PR editing requires unavailable read:org scope", async () => {
   rejectGraphQLLabelEdit = true;
   const headSha = "a".repeat(40);

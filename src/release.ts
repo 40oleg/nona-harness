@@ -232,8 +232,17 @@ export async function releaseGate(issue: gh.Issue, ilog: IssueLog): Promise<bool
   if (!isReleaseIssue(issue)) return true;
   const title = await ensureMilestone(issue, ilog);
   const others = (await gh.issuesInMilestone(title)).filter((i) => !isReleaseIssue(i) && i.state === "OPEN");
-  return others.length === 0;
+  if (others.length) return false;
+  try {
+    await gh.ensureIssueMetadata(issue.number, releaseIssueLabels(), title);
+    return true;
+  } catch (error: any) {
+    ilog.warn(`release issue metadata could not be verified; dispatch is held: ${error.message}`);
+    return false;
+  }
 }
+
+const releaseIssueLabels = () => [...new Set([config.label, labels.release, ...config.releaseIssueLabels])];
 
 // ---- auto-merge -----------------------------------------------------------------------------
 
@@ -480,7 +489,8 @@ async function releaseVersion(ms: gh.Milestone, tag: string, issues: gh.Mileston
 
     if (rel.length === 0) {
       const prev = tags.map(parseVer).filter((v): v is Ver => !!v && cmp(v, parseVer(tag)!) < 0).sort(cmp).pop();
-      const n = await gh.createIssue(`Release ${tag}`, releaseBody(tag, prev && fmt(prev), ms.title), [config.label, labels.release], ms.title);
+      const n = await gh.createIssue(`Release ${tag}`, releaseBody(tag, prev && fmt(prev), ms.title),
+        releaseIssueLabels(), ms.title);
       log("info", "release", `all issues of ${ms.title} are closed → opened release issue #${n}`, n);
       return;
     }

@@ -366,10 +366,56 @@ export async function milestoneHasNoOpenMembers(number: number): Promise<boolean
   return members.length === 0;
 }
 
+function requiredIssueTypes(issueLabels: string[]): string[] {
+  const types = new Set(["bug", "enhancement", "documentation"]);
+  const requiredTypes = [...new Set(issueLabels.filter((name) => types.has(name)))];
+  if (requiredTypes.length > 1 || (config.repo.toLowerCase() === "40oleg/nona" && requiredTypes.length !== 1))
+    throw new Error("Created issue requires exactly one type for Nona and no contradictory required types");
+  return requiredTypes;
+}
+
 export async function createIssue(title: string, body: string, issueLabels: string[], milestone?: string): Promise<number> {
+  requiredIssueTypes(issueLabels);
   const url = await gh("issue", "create", "-R", config.repo, "--title", title, "--body", body,
     ...issueLabels.flatMap((l) => ["--label", l]), ...(milestone ? ["--milestone", milestone] : []));
-  return Number(url.split("/").pop());
+  const number = Number(url.split("/").pop());
+  await ensureIssueMetadata(number, issueLabels, milestone);
+  return number;
+}
+
+/** Read back and repair required metadata before creation or release dispatch can succeed. */
+export async function ensureIssueMetadata(number: number, issueLabels: string[], milestone?: string): Promise<void> {
+  const types = new Set(["bug", "enhancement", "documentation"]);
+  const requiredTypes = requiredIssueTypes(issueLabels);
+  if (!Number.isSafeInteger(number) || number <= 0) throw new Error("Invalid newly created issue number");
+  const endpoint = `repos/${config.repo}/issues/${number}`;
+  const read = async () => {
+    const issue = JSON.parse(await gh("api", endpoint));
+    if (issue?.number !== number || !Array.isArray(issue.labels) ||
+      !issue.labels.every((label: any) => typeof label?.name === "string" && label.name.length > 0))
+      throw new Error(`Invalid created issue metadata for #${number}`);
+    if (requiredTypes.length && issue.labels.some((label: any) => types.has(label.name) && label.name !== requiredTypes[0]))
+      throw new Error(`Issue #${number} has contradictory type labels; owner correction is required`);
+    return issue;
+  };
+  let issue = await read();
+  const names = new Set(issue.labels.map((label: any) => label.name));
+  const missing = issueLabels.filter((name) => !names.has(name));
+  const missingMilestone = milestone && issue.milestone?.title !== milestone;
+  if (missing.length) await gh("api", "-X", "POST", `${endpoint}/labels`,
+    ...missing.flatMap((name) => ["-f", `labels[]=${name}`]));
+  if (missingMilestone) {
+    const planned = (await listMilestones("all")).find((candidate) => candidate.title === milestone);
+    if (!planned || !Number.isSafeInteger(planned.number) || planned.number <= 0)
+      throw new Error(`Required release milestone ${milestone} is unavailable`);
+    await gh("api", "-X", "PATCH", endpoint, "-F", `milestone=${planned.number}`);
+  }
+  if (missing.length || missingMilestone) issue = await read();
+  const verified = new Set(issue.labels.map((label: any) => label.name));
+  const remaining = issueLabels.filter((name) => !verified.has(name));
+  if (remaining.length) throw new Error(`Issue #${number} is missing required labels: ${remaining.join(", ")}`);
+  if (milestone && issue.milestone?.title !== milestone)
+    throw new Error(`Issue #${number} is missing required milestone ${milestone}`);
 }
 
 /** All tag names of the repo. */
