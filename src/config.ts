@@ -44,6 +44,15 @@ if (!Array.isArray(releaseRequiredAssets) || !releaseRequiredAssets.every((name)
   typeof name === "string" && name.trim() === name && name.length > 0 &&
   !/[{}\/\\*?]/.test(name.replaceAll("{tag}", "").replaceAll("{version}", ""))))
   throw new Error("NONA_RELEASE_REQUIRED_ASSETS must contain exact asset names with optional {tag} / {version} placeholders");
+let releaseIssueLabels: unknown;
+try { releaseIssueLabels = JSON.parse(process.env.NONA_RELEASE_ISSUE_LABELS ?? '["documentation"]'); }
+catch { throw new Error("NONA_RELEASE_ISSUE_LABELS must be a JSON array of label names"); }
+if (!Array.isArray(releaseIssueLabels) || releaseIssueLabels.length === 0 || !releaseIssueLabels.every((name) =>
+  typeof name === "string" && name.length > 0 && name.trim() === name))
+  throw new Error("NONA_RELEASE_ISSUE_LABELS must be a nonempty JSON array of label names");
+const releaseTypes = [...new Set((releaseIssueLabels as string[]).filter((name) => ["bug", "enhancement", "documentation"].includes(name)))];
+if (releaseTypes.length > 1 || (env("NONA_REPO").toLowerCase() === "40oleg/nona" && releaseTypes.length !== 1))
+  throw new Error("NONA_RELEASE_ISSUE_LABELS must select exactly one issue type for Nona and never contradictory types");
 
 export const config = {
   /** Codex reuses its saved CLI login; the Claude transport remains the default. */
@@ -107,6 +116,8 @@ export const config = {
   releaseWorkflow,
   /** Exact uploaded asset names; {tag} includes v, {version} does not. */
   releaseRequiredAssets: releaseRequiredAssets as string[],
+  /** Established type/topic labels applied alongside the queue and release labels at creation. */
+  releaseIssueLabels: releaseIssueLabels as string[],
   /** squash | merge | rebase — falls back to what the repo allows. */
   mergeMethod: env("NONA_MERGE_METHOD", "squash") as "squash" | "merge" | "rebase",
   /** How many times an agent may try to fix failing CI on a PR before giving up; 0 = never give up. */

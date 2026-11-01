@@ -47,6 +47,8 @@ type Fixture = {
   tagSha: string | null; error?: string; prs: any[]; queued: ReturnType<typeof issue>[];
   issueVersions?: Record<number, string>;
   createdReleaseMilestone?: string;
+  createdReleaseLabels?: string[];
+  metadataError?: string;
   openMembership?: "open-pr" | "malformed";
   wip?: ReturnType<typeof issue>[];
   actions: string[]; queries: string[];
@@ -91,10 +93,14 @@ mock.module("../src/github.ts", { namedExports: {
   commitDate: async () => Date.now() - 3_600_000, updateBranch: action("update-branch"),
   closingMergeCommit: async () => sha, comment: action("comment"),
   createIssue: async (_title: string, _body: string, _labels: string[], milestone?: string) => {
-    fixture.actions.push("create-release"); fixture.createdReleaseMilestone = milestone; return 900;
+    fixture.actions.push("create-release"); fixture.createdReleaseMilestone = milestone; fixture.createdReleaseLabels = _labels; return 900;
   },
   setMilestone: action("move-milestone"),
   ensureLabels: async () => {}, trustedUsers: async () => new Set(["owner"]), listWip: async () => fixture.wip ?? [],
+  ensureIssueMetadata: async (number: number, required: string[], milestone: string, mode: string) => {
+    fixture.queries.push(`verify-release-metadata:${number}:${milestone}:${required.join(",")}:${mode}`);
+    if (fixture.metadataError) throw new Error(fixture.metadataError);
+  },
   readStatus: async (n: number) => { fixture.queries.push(`status:${n}`); return null; },
   issueMeta: async (n: number) => ({ number: n, author: "owner", assignees: ["another-worker"], labels: ["blocked"], updatedAt: clock - 13 * 3_600_000, isPR: false }),
   lastPRActivity: async () => 0,
@@ -141,6 +147,7 @@ beforeEach(() => {
   config.adoptVersionIssues = false;
   config.releaseEnforcementFloor = "v0.34.0";
   config.releaseEnforcementFloorConfigured = true;
+  config.releaseIssueLabels = ["documentation", "complex"];
 });
 
 for (const [name, alter] of [
@@ -241,6 +248,7 @@ test("configured empty first release is prepared before a ready later version", 
   await releases.manageReleases("main");
   assert.deepEqual(fixture.actions, ["create-release"]);
   assert.equal(fixture.createdReleaseMilestone, "v0.34.0");
+  assert.deepEqual(fixture.createdReleaseLabels, ["nona-agent", "nona-agent:release", "documentation", "complex"]);
 });
 for (const tagged of [false, true]) {
   test(`missing configured floor milestone holds later work when its tag is ${tagged ? "present" : "absent"}`, async () => {
@@ -397,6 +405,23 @@ test("current CI repair works with auto-merge off and future PRs are preserved",
   assert.deepEqual(fixture.actions, []);
 });
 
+test("queued release issues require verified labels and milestone before dispatch", async () => {
+  assert.equal(await releases.releaseGate(issue(341, "v0.34.0", "Release v0.34.0"), ilog), true);
+  assert.ok(fixture.queries.includes("verify-release-metadata:341:v0.34.0:nona-agent,nona-agent:release,documentation,complex:dispatch"));
+});
+test("metadata failure on an already-created queued release issue blocks worker dispatch", async () => {
+  fixture.metadataError = "missing required documentation label";
+  logMessages.length = 0;
+  assert.equal(await releases.releaseGate(issue(341, "v0.34.0", "Release v0.34.0"), ilog), false);
+  assert.ok(logMessages.some(message => /dispatch is held.*missing required documentation/.test(message)));
+  assert.deepEqual(fixture.actions, []);
+});
+test("contradictory release issue types block dispatch without claiming or removing labels", async () => {
+  fixture.metadataError = "contradictory type labels";
+  assert.equal(await releases.releaseGate(issue(341, "v0.34.0", "Release v0.34.0"), ilog), false);
+  assert.deepEqual(fixture.actions, []);
+});
+
 test("conflict maintenance stages content resolved by an agent before checking the Git index", async () => {
   fixture.release = null;
   fixture.prs = [{ ...pr(341), mergeable: "CONFLICTING" }];
@@ -494,7 +519,8 @@ test("verified publication finalizes only the current milestone", async () => {
 test("real poll repairs current CI with auto-merge off and never dispatches future queue work", async () => {
   fixture.release = null;
   fixture.prs = [pr(341), pr(351)];
-  fixture.queued = [issue(351, "v0.35.0")];
+  fixture.queued = [issue(351, "v0.35.0"), issue(342, "v0.34.0", "Release v0.34.0")];
+  fixture.metadataError = "created release issue metadata remains unverified";
   fixture.wip = [issue(340, "v0.34.0"), issue(404, "v0.35.0")];
   config.maxParallel = 2; // one free slot remains while current CI is being repaired
   config.workAhead = 2; // even a runtime mutation cannot bypass the dispatch comparison
@@ -505,6 +531,8 @@ test("real poll repairs current CI with auto-merge off and never dispatches futu
   assert.ok(logMessages.some((s) => s.startsWith("bye")), "one-poll harness must finish");
   assert.ok(fixture.actions.includes("agent:341"), "current failed CI must receive a repair job");
   assert.ok(!fixture.actions.includes("claim:351"), "later issue must stay untouched");
+  assert.ok(!fixture.actions.includes("claim:342"), "a created but unverified release issue must not reach a worker");
+  assert.ok(logMessages.some(message => /release issue metadata could not be verified/.test(message)));
   assert.ok(fixture.actions.includes("release-claim:340"), "abandoned current harness work should be recoverable");
   assert.ok(!fixture.actions.includes("release-claim:404"), "future claims must not be reset");
   assert.ok(!fixture.queries.includes("status:404"), "filter future work before recovery examines or mutates its claim");
