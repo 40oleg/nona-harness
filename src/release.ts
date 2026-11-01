@@ -1,7 +1,7 @@
 import { runAgent, type AuthMode } from "./agent.js";
 import { config, labels } from "./config.js";
 import {
-  baseHead, commitAll, createWorkspace, hasConflicts, mergeBaseInto, push, remoteTagExists, removeWorkspace, tagAndPush,
+  baseHead, commitAll, createWorkspace, hasConflicts, mergeBaseInto, push, remoteTagExists, removeWorkspace, stageResolvedConflicts, tagAndPush,
 } from "./git.js";
 import * as gh from "./github.js";
 import * as lead from "./leadtime.js";
@@ -373,14 +373,15 @@ async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCt
   const rules = `- This is a fresh worktree without node_modules: run \`npm ci\` before building or testing, and verify the fix locally before committing.
 - Stay inside this checkout: never create links or junctions to, install into, or modify files outside the current directory (in particular the harness's own node_modules). If node_modules is missing, run \`npm ci\` here.
 - Keep resource use low: run only tests relevant to the change, at most ${config.testConcurrency} parallel workers; never the whole suite.
-- Commit with a clear message. Do NOT push and do NOT open a PR.`;
+- ${kind === "conflicts" ? "Do not stage or commit; the harness owns the merge index and commit." : "Commit with a clear message."} Do NOT push and do NOT open a PR.`;
   try {
     if (kind === "conflicts") {
       ilog.info(`PR ${pr.url} conflicts with ${ctx.base} → merging ${ctx.base} in`);
       if (!(await mergeBaseInto(ws))) {
         await run("conflicts", "sonnet", `This branch (PR for issue #${n} "${issue.title}" in ${config.repo}) was merged with origin/${ctx.base} and has merge conflicts (see \`git status\`).
-Resolve every conflict keeping the intent of BOTH sides (e.g. in a changelog keep all entries, in the right order). Remove all conflict markers, make sure it builds, then commit the merge.
+Resolve every conflict keeping the intent of BOTH sides (e.g. in a changelog keep all entries, in the right order). Remove all conflict markers and verify the resolved files. Do not stage or commit the merge: the harness will validate and stage the resolved contents and commit on the host.
 ${rules}`);
+        await stageResolvedConflicts(ws);
         if (await hasConflicts(ws)) throw new Error("merge conflicts left unresolved");
       }
       await commitAll(ws, `nona: #${n} merge ${ctx.base}`);
