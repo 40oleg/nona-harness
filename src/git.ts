@@ -143,6 +143,15 @@ export async function mergeBaseInto(ws: Workspace): Promise<boolean> {
   }
 }
 
+/** Agents resolve file contents; the host owns the linked worktree's Git index. */
+export async function stageResolvedConflicts(ws: Workspace): Promise<void> {
+  // Never turn leftover conflict markers into ordinary staged content. Check both
+  // views in case the agent could stage some files but not the complete merge.
+  await git(ws.dir, "diff", "--check");
+  await git(ws.dir, "diff", "--cached", "--check");
+  await git(ws.dir, "add", "-A");
+}
+
 export async function hasConflicts(ws: Workspace): Promise<boolean> {
   const out = await git(ws.dir, "diff", "--name-only", "--diff-filter=U");
   return out.trim().length > 0;

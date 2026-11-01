@@ -106,8 +106,10 @@ mock.module("../src/github.ts", { namedExports: {
 mock.module("../src/git.ts", { namedExports: {
   ensureClone: async () => {}, createWorkspace: async (n: number) => ({ dir: directory, branch: `nona/issue-${n}`, base: "main" }),
   removeWorkspace: async () => {}, commitsAhead: async () => 0, changedFiles: async () => [], diffStat: async () => "",
-  push: async () => { fixture.actions.push("push"); }, commitAll: async () => {}, hasConflicts: async () => false,
-  mergeBaseInto: async () => true, remoteTagExists: async () => fixture.tags.includes("v0.34.0"),
+  push: async () => { fixture.actions.push("push"); }, commitAll: async () => {},
+  stageResolvedConflicts: async () => { fixture.actions.push("stage-resolved-conflicts"); },
+  hasConflicts: async () => fixture.prs.some((pr) => pr.mergeable === "CONFLICTING") && !fixture.actions.includes("stage-resolved-conflicts"),
+  mergeBaseInto: async () => !fixture.prs.some((pr) => pr.mergeable === "CONFLICTING"), remoteTagExists: async () => fixture.tags.includes("v0.34.0"),
   tagAndPush: async (tag: string) => { fixture.actions.push(`tag:${tag}`); fixture.tags.push(tag); }, baseHead: async () => sha,
 } });
 mock.module("../src/log.ts", { namedExports: {
@@ -390,6 +392,15 @@ test("current CI repair works with auto-merge off and future PRs are preserved",
   const jobs = await releases.maintainPRs(() => false, ctx);
   assert.deepEqual(jobs.map((j) => [j.issue, j.kind]), [[341, "ci-fix"]]);
   assert.deepEqual(fixture.actions, []);
+});
+
+test("conflict maintenance stages content resolved by an agent before checking the Git index", async () => {
+  fixture.release = null;
+  fixture.prs = [{ ...pr(341), mergeable: "CONFLICTING" }];
+  const jobs = await releases.maintainPRs(() => false, ctx);
+  assert.equal(jobs.length, 1);
+  await jobs[0].run();
+  assert.deepEqual(fixture.actions, ["agent:341", "stage-resolved-conflicts", "push"]);
 });
 test("historical and held future PRs receive no maintenance even when auto-merge is enabled", async () => {
   fixture.release = null;
