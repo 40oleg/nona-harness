@@ -22,6 +22,27 @@ mock.module("../src/sh.ts", { namedExports: {
 const github = await import("../src/github.js");
 beforeEach(() => { responses = []; requests = []; rejectGraphQLLabelEdit = false; });
 
+test("BEHIND API requires a validated expected head and sends the protected REST PUT once", async () => {
+  const head = "a".repeat(40);
+  responses = [{ message: "Updating pull request branch.", url: "https://example.test/pr/8" }];
+  assert.equal(await github.updateBranch(8, head), undefined, "202 supplies no resulting SHA");
+  assert.deepEqual(requests, [["api", "-X", "PUT", "repos/40oleg/github-fixture/pulls/8/update-branch", "-f", `expected_head_sha=${head}`]]);
+});
+
+test("BEHIND API rejects missing/malformed expected heads without any request", async () => {
+  for (const head of [undefined, "", "abc", "z".repeat(40)])
+    await assert.rejects((github.updateBranch as any)(8, head), /expected head/i);
+  assert.deepEqual(requests, []);
+});
+
+test("BEHIND API expected-head 422 and transport failure never retry", async () => {
+  for (const error of [new Error("HTTP 422 expected_head_sha mismatch"), new Error("transport timeout")]) {
+    requests = []; responses = [error];
+    await assert.rejects(github.updateBranch(8, "a".repeat(40)), error);
+    assert.equal(requests.length, 1);
+  }
+});
+
 test("new release issues are repaired and verified before creation reports success", async () => {
   responses = ["https://github.com/40oleg/github-fixture/issues/8",
     { number: 8, labels: [{ name: "nona-agent" }, { name: "keep-owner-label" }], milestone: null },

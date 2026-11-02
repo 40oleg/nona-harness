@@ -266,7 +266,7 @@ export interface JobCtx {
 
 export interface Job {
   issue: number;
-  kind: "conflicts" | "ci-fix";
+  kind: "conflicts" | "ci-fix" | "update-branch";
   run: () => Promise<void>;
   heartbeat: (phase: string) => Promise<void>;
 }
@@ -320,7 +320,7 @@ function maintenanceJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCtx
 
 /**
  * Walk the harness's open PRs: merge the green ones, bring outdated ones up to date, and return
- * jobs for the ones that need an agent (merge conflicts, failing CI).
+ * worker jobs for conflicts, failing CI and API-only branch updates.
  */
 export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Promise<Job[]> {
   const jobs: Job[] = [];
@@ -389,9 +389,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
       continue;
     }
     if (pr.mergeStateStatus === "BEHIND") {
-      if (!maintenanceAllowed(await gh.getIssue(n), await currentVersion())) continue;
-      log("info", tag, `PR ${pr.url} is behind ${ctx.base} → updating branch`, n);
-      await gh.updateBranch(pr.number).catch((e) => log("warn", tag, `update-branch failed: ${e.message}`, n));
+      jobs.push(maintenanceJob(n, "update-branch", pr, ctx));
       continue;
     }
     if (pr.mergeStateStatus === "BLOCKED") {
@@ -455,6 +453,16 @@ async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCt
   try {
     await guard();
     setPhase(n, kind);
+    if (kind === "update-branch") {
+      const result = await claim.updateBranch(ctx.signal);
+      await guard();
+      if (result.updated) recentPush.set(n, Date.now());
+      terminalAttempted = true;
+      const note = result.updated ? `verified merge ${result.head}; waiting for CI` : `already up to date at ${result.head}; no API write`;
+      await claim.finish(result.updated ? "done" : "released", `update-branch: ${note}. PR: ${pr.url}`, ctx.signal);
+      ilog.info(`update-branch · ${note}`);
+      return;
+    }
     ws = await createWorkspace(n, ctx.base);
     await guard();
     if (await workspaceHead(ws) !== expectedHead) throw new Error("Prepared maintenance workspace does not match the captured PR head");
@@ -506,7 +514,7 @@ ${rules}`);
     const note = `${error.message}${ws ? `; unpublished/uncertain work retained at ${ws.dir}; coordinator must explicitly preserve/resume it` : ""}`;
     ilog.warn(note);
     // Unknown ownership or failed delivery deliberately leaves the blocked label untouched.
-    if (!terminalAttempted) await claim.finish(ctx.signal.aborted ? "released" : "failed", note)
+    if (!terminalAttempted) await claim.finish(ctx.signal.aborted ? "released" : "failed", note, kind === "update-branch" ? ctx.signal : undefined)
       .catch(e => ilog.warn(`maintenance terminal/claim cleanup unverified; no further label changes: ${e.message}`));
     error.message = note;
     throw error;
