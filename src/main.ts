@@ -2,17 +2,23 @@ import { constants as osConstants, hostname, setPriority } from "node:os";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { NETWORK_TEXT, type AuthMode } from "./agent.js";
-import { config } from "./config.js";
-import { commitsAhead, createWorkspace, diffStat, ensureClone, removeWorkspace } from "./git.js";
+import { config, labels } from "./config.js";
+import { commitsAhead, createWorkspace, diffStat, ensureClone, removeWorkspace, type Workspace } from "./git.js";
 import * as gh from "./github.js";
 import { activity, fmtDuration, forIssue, log, logDir, setPhase } from "./log.js";
 import { MODEL } from "./models.js";
+import { unclaimedMaintenanceIssue } from "./maintenance.js";
 import { runPipeline, StopError } from "./pipeline.js";
 import { publishPR } from "./publication.js";
-import { currentVersion, ensureMilestone, tendCurrentVersion, maintainPRs, manageReleases, releaseGate, type JobCtx } from "./release.js";
+import { currentVersion, ensureMilestone, tendCurrentVersion, maintainPRs, manageReleases, releaseGate, type JobCtx, type Job } from "./release.js";
 
 const once = process.argv.includes("--once");
 const running = new Map<number, Promise<void>>();
+const maintenanceHeartbeats = new Map<number, Job["heartbeat"]>();
+/** Setup has no verified ordinary claim, so it must not refresh a cached status comment. */
+const preparing = new Set<number>();
+/** Uncertain setup is a coordinator hold, never a stale worker to release next poll. */
+const setupHolds = new Set<number>();
 const shutdown = new AbortController();
 
 let mode: AuthMode =
@@ -56,13 +62,29 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
   const ilog = forIssue(issue.number);
   const started = Date.now();
   const startedIn = mode;
+  preparing.add(issue.number);
   setPhase(issue.number, "setup");
   ilog.info(`start (${startedIn}): ${issue.title}`);
-  await gh.claim(issue);
-  await ensureMilestone(issue, ilog).catch((e) => ilog.warn(`could not assign a version: ${e.message}`));
-  const ws = await createWorkspace(issue.number, base);
-  if (ws.resumed) ilog.info(`found pushed work on ${ws.branch} from an earlier run`);
+  let ws: Workspace | undefined;
+  let claimed = false;
   try {
+    // Refusal or partial preparation must not create a working/blocked claim. In
+    // particular, retained work is never removed just to make a queued issue runnable.
+    if (shutdown.signal.aborted) throw new Error("stopped before workspace preparation");
+    ws = await createWorkspace(issue.number, base);
+    const fresh = await gh.getIssue(issue.number);
+    const current = await currentVersion();
+    if (shutdown.signal.aborted) throw new Error("stopped during workspace preparation");
+    if (fresh.number !== issue.number || !unclaimedMaintenanceIssue(fresh, current) ||
+      !fresh.labels!.some(l => l.name === config.label) ||
+      fresh.labels!.some(l => l.name === labels.done || l.name === labels.failed))
+      throw new Error("issue eligibility changed or ownership metadata is unknown after workspace preparation");
+    issue = fresh;
+    await gh.claim(issue);
+    claimed = true;
+    preparing.delete(issue.number);
+    await ensureMilestone(issue, ilog).catch((e) => ilog.warn(`could not assign a version: ${e.message}`));
+    if (ws.resumed) ilog.info(`found pushed work on ${ws.branch} from an earlier run`);
     const out = await runPipeline(issue, ws, startedIn, shutdown.signal, ilog);
     setPhase(issue.number, "publish");
     if ((await commitsAhead(ws)) === 0) {
@@ -78,7 +100,13 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
     doneCount++;
     ilog.info(`✔ ${out.draft ? "draft " : ""}PR ${prUrl}`);
   } catch (e: any) {
-    if (shutdown.signal.aborted) {
+    if (!claimed) {
+      // A failed claim call may have delivered some mutations. Without verified
+      // ownership, neither generic terminal helpers nor workspace deletion are safe.
+      failedCount++;
+      setupHolds.add(issue.number);
+      ilog.warn(`setup held: ${e.message}; worker startup unverified; no terminal/label cleanup attempted${ws ? `; uncertain workspace retained at ${ws.dir}` : ""}; coordinator intervention required`);
+    } else if (shutdown.signal.aborted) {
       ilog.warn("stopped by shutdown → back to queue");
       await gh.release(issue, "The harness was stopped before finishing; back in the queue. Pushed work will be continued.").catch(() => {});
     } else if (e instanceof StopError && e.stop === "billing" && startedIn === "api" && config.auth === "auto") {
@@ -103,16 +131,18 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
     totalCost += a?.costUsd ?? 0;
     ilog.info(`finished in ${fmtDuration(Date.now() - started)}, ${startedIn === "codex" ? "cost unreported" : "cost $" + (a?.costUsd ?? 0).toFixed(2)}`);
     activity.delete(issue.number);
-    await removeWorkspace(ws);
+    preparing.delete(issue.number);
+    if (ws && claimed) await removeWorkspace(ws);
   }
 }
 
 const jobCtx = (base: string): JobCtx => ({ base, mode: () => mode, signal: shutdown.signal });
 
 /** Run a PR maintenance job (conflicts / CI fix) in a worker slot. */
-function startJob(job: { issue: number; kind: string; run: () => Promise<void> }): void {
+function startJob(job: Job): void {
   const ilog = forIssue(job.issue);
   const started = Date.now();
+  maintenanceHeartbeats.set(job.issue, job.heartbeat);
   const p = job.run()
     .catch(async (e: any) => {
       if (e instanceof StopError && e.stop === "billing" && mode === "api" && config.auth === "auto") onBilling();
@@ -125,6 +155,7 @@ function startJob(job: { issue: number; kind: string; run: () => Promise<void> }
       totalCost += a?.costUsd ?? 0;
       ilog.info(`${job.kind} finished in ${fmtDuration(Date.now() - started)}, ${mode === "codex" ? "cost unreported" : "cost $" + (a?.costUsd ?? 0).toFixed(2)}`);
       activity.delete(job.issue);
+      maintenanceHeartbeats.delete(job.issue);
       running.delete(job.issue);
     });
   running.set(job.issue, p);
@@ -156,7 +187,7 @@ async function tick(base: string): Promise<void> {
   let current = await currentVersion();
   if (current) await tendCurrentVersion(current).catch((e) => log("warn", "versions", `tending ${current} failed: ${e.message}`));
   for (const i of await gh.listFreeIssues()) {
-    if (running.has(i.number)) continue;
+    if (running.has(i.number) || setupHolds.has(i.number)) continue;
     // only work given by trusted users (author, or a trusted "/nona approve" comment)
     const auth = await gh.isAuthorized(i).catch((e) => ({ ok: false, why: e.message }));
     if (!auth.ok) {
@@ -257,7 +288,7 @@ function pidAlive(pid: number): boolean {
 async function recoverStale(current: string | undefined): Promise<void> {
   if (!current) return;
   for (const issue of await gh.listWip()) {
-    if (running.has(issue.number)) continue;
+    if (running.has(issue.number) || setupHolds.has(issue.number)) continue;
     if (issue.milestone?.title !== current) continue;
     const st = await gh.readStatus(issue.number).catch(() => null);
     const age = st?.ts ? Date.now() - Date.parse(st.ts) : Infinity;
@@ -279,11 +310,15 @@ async function recoverStale(current: string | undefined): Promise<void> {
 /** Refresh the status comment of every issue this harness is working on. */
 async function githubHeartbeat(): Promise<void> {
   for (const a of activity.values()) {
-    await gh.updateStatus(a.issue, {
+    const maintenance = maintenanceHeartbeats.get(a.issue);
+    if (!maintenance && preparing.has(a.issue)) continue;
+    const status: gh.Status = {
       state: "working",
       phase: `${a.phase} [${a.model}], last activity ${fmtDuration(Date.now() - a.lastEventAt)} ago`,
       startedAt: new Date(a.startedAt).toISOString().replace("T", " ").slice(0, 16) + " UTC",
-    }).catch((e) => log("warn", `#${a.issue}`, `status update failed: ${e.message}`, a.issue));
+    };
+    await (maintenance ? maintenance(status.phase) : gh.updateStatus(a.issue, status))
+      .catch((e) => log("warn", `#${a.issue}`, `status update failed: ${e.message}`, a.issue));
   }
 }
 

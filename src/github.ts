@@ -19,6 +19,11 @@ const ISSUE_FIELDS = "number,title,body,url,labels,milestone,author,assignees";
 /** GitHub calls never take minutes; a hung one (dropped connection) is killed and retried next poll. */
 const gh = (...args: string[]) => sh("gh", args, undefined, 3 * 60_000);
 
+/** Bounded REST boundary for the maintenance protocol; never uses the status ID cache. */
+export async function maintenanceAPI(...args: string[]): Promise<any> {
+  return JSON.parse(await gh("api", ...args));
+}
+
 /** Open issues with the harness label that nobody is working on yet. */
 export async function listFreeIssues(): Promise<Issue[]> {
   const search = [

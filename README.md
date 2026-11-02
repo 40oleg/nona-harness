@@ -153,6 +153,53 @@ Then put the `nona-agent` label on an issue. Labels are created automatically on
 
 To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue takes it out of the queue.
 
+### PR maintenance ownership
+
+Conflict and CI repair jobs acquire a fresh claim when a worker actually runs the job,
+before preparing its worktree. Maintenance requires a distinct configured
+`NONA_CLAIM_LABEL` (for example `blocked`). It adds only that label and creates a new
+`nona-maintenance` comment with an attempt nonce, host, PID and start time. Existing
+DONE/FAILED labels, unrelated labels and historical comments are preserved. Poll-only
+merge/exhaustion reporting does not edit worker status comments.
+
+Ordinary eligibility rejects every blocked/WIP/assigned issue. An executing job can
+recognize only its exact new comment, unchanged provenance and verified label-event
+history. Acquisition pins the live target branch tip read at job execution, after
+validating the PR's target repository and ref independently. The PR base SHA is a
+comparison snapshot: it must remain valid metadata, but may be older or refresh
+while the live target tip stays unchanged. Fresh checks require that pinned live
+tip, the exact expected source head in both PR metadata and the live source ref,
+the current release, issue state/assignees and ownership after preparation, around
+the agent, and through host commits, publication, terminal delivery/removal and
+cleanup. Missing, inconsistent or changed required facts hold the job;
+removing/re-adding the label invalidates the attempt even under the same account.
+GitHub label APIs do **not** provide an atomic cross-controller lock. These checks
+detect observed handoffs and fail closed; they cannot eliminate the gap between a
+read and a mutation. Unknown ownership never authorizes a cleanup mutation or retry.
+
+The main heartbeat routes maintenance through its attempt, never the generic cached
+status writer. Heartbeats and terminal delivery are serialized and edit only the new
+comment ID. Terminal delivery is read back before checking ownership again, removing
+only the owned blocked label, and verifying removal. Delivery/removal failure is an
+error; uncertain state is left for the coordinator. Publication still prepares and
+reads back required PR labels before pushing; ownership is checked again after that
+asynchronous preparation and immediately before code/CI-refresh pushes. Maintenance
+uses a normal nonforce push and rejects a remote head differing from its captured
+expectation. Concurrent divergent work is never force-overwritten.
+
+Unpublished or uncertain work survives a hold, failure, cancellation or failed terminal
+delivery, and the log reports the worktree path. Only verified published, unchanged
+work can be cleaned normally. Any existing worktree directory, including one left
+after controller restart, holds a new attempt before fetch/reset/removal. The
+coordinator must explicitly preserve or resume it; the harness does not automatically
+discard/reset it. Removal checks the exact intended absolute path and rejects symlink,
+junction or redirected ancestors/contents before invoking recursive Git cleanup.
+
+Maintenance regressions use mocked GitHub, Git and agent boundaries with fixture
+repository/account identities. Tests must never contact live GitHub or use the owner's
+repository or credentials for mutations. Local checks remain small, targeted, below
+normal priority and concurrency 1; full Windows/Linux validation runs in hosted CI.
+
 ## Config
 
 | Env var                 | Default        | |
