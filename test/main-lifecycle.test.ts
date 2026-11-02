@@ -3,8 +3,8 @@ import { after, beforeEach, mock, test } from "node:test";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
-import { setTimeout as pause } from "node:timers/promises";
-import type { EventEmitter } from "node:events";
+import { setImmediate as nextTurn, setTimeout as pause } from "node:timers/promises";
+import { EventEmitter, once } from "node:events";
 
 const directory = mkdtempSync(join(tmpdir(), "nona-main-lifecycle-"));
 Object.assign(process.env, {
@@ -24,10 +24,30 @@ const history = [{ id: 10, body: '<!-- nona-status {"state":"done","note":"histo
 let liveIssue: ReturnType<typeof issue>, comments: typeof history;
 let requests: string[][], events: string[], messages: string[];
 let failure: string, handoff: boolean;
-let pollLimit: number, pollsSeen: number;
+let pollsSeen: number, wipPollsSeen: number;
 let duringFetch: (() => Promise<void>) | undefined;
+let duringWipList: ((poll: number) => Promise<void>) | undefined;
+let duringFreeList: ((poll: number) => void) | undefined;
+let afterActivityDelete: (() => void) | undefined;
 let snapshot: ReturnType<typeof issue>;
 const activity = new Map<number, any>();
+const controllerEvents = new EventEmitter();
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+function recordMessage(text: string) {
+  messages.push(text);
+  if (text.startsWith("setup held:")) events.push("setup-held");
+  if (text.startsWith("bye")) controllerEvents.emit("bye");
+}
+function stopController() {
+  const stop = process.listeners("SIGTERM").at(-1) as (() => void) | undefined;
+  assert.ok(stop, "actual controller must have installed its shutdown handler");
+  events.push("stop-controller");
+  stop();
+}
 
 // Keep main.handle, github.claim/status/terminal helpers AND git.createWorkspace real.
 // Only process/network/model boundaries and unrelated release selection are replaced.
@@ -46,8 +66,11 @@ mock.module("../src/sh.ts", { namedExports: {
     if (args[0] === "label" || args[0] === "repo" || args[0] === "auth") return "";
     if (args[0] === "api" && args[1] === "user") return "owner";
     if (args[0] === "issue" && args[1] === "list") {
-      if (!args.includes("--search")) return JSON.stringify(liveIssue.labels.some(l => l.name === "nona-agent:wip") ? [liveIssue] : []);
-      if (++pollsSeen === pollLimit && pollLimit > 1) (process.listeners("SIGTERM").at(-1) as () => void)();
+      if (!args.includes("--search")) {
+        ++wipPollsSeen; await duringWipList?.(wipPollsSeen);
+        return JSON.stringify(liveIssue.labels.some(l => l.name === "nona-agent:wip") ? [liveIssue] : []);
+      }
+      ++pollsSeen; duringFreeList?.(pollsSeen);
       return JSON.stringify([snapshot]);
     }
     if (args[0] === "issue" && args[1] === "view") {
@@ -61,11 +84,14 @@ mock.module("../src/sh.ts", { namedExports: {
         if (args[i] === "--add-label") liveIssue.labels.push({ name: args[++i] });
         else if (args[i] === "--remove-label") { const name = args[++i]; liveIssue.labels = liveIssue.labels.filter(l => l.name !== name); }
       }
-      if (failure === "claim") throw new Error("claim delivery unavailable");
+      if (failure === "claim") {
+        if (args.includes("--add-label")) events.push("partial-claim-labels-installed", "claim-rejected");
+        throw new Error("claim delivery unavailable");
+      }
       return "";
     }
     const path = args.find(a => a.startsWith("repos/")) ?? "";
-    if (args[0] === "api" && path.includes("comments?")) return comments.map(c => JSON.stringify(c)).join("\n");
+    if (args[0] === "api" && path.includes("comments?")) return comments.filter(c => c.body.includes("<!-- nona-status")).map(c => JSON.stringify(c)).join("\n");
     if (args[0] === "api" && args.includes("PATCH")) {
       events.push("status-patch");
       comments.find(c => c.id === Number(path.split("/").pop()))!.body = args.find(a => a.startsWith("body="))!.slice(5);
@@ -80,8 +106,8 @@ mock.module("../src/release.ts", { namedExports: {
 } });
 mock.module("../src/log.ts", { namedExports: {
   activity, logDir: directory, fmtDuration: () => "0s",
-  log: (_level: string, _scope: string, text: string) => messages.push(text),
-  forIssue: () => ({ info: (s: string) => messages.push(s), warn: (s: string) => messages.push(s), error: (s: string) => messages.push(s) }),
+  log: (_level: string, _scope: string, text: string) => recordMessage(text),
+  forIssue: () => ({ info: recordMessage, warn: recordMessage, error: recordMessage }),
   setPhase: (n: number, phase: string) => activity.set(n, { issue: n, phase, startedAt: Date.now(), lastEventAt: Date.now(), costUsd: 0 }),
 } });
 mock.module("../src/agent.ts", { namedExports: { NETWORK_TEXT: /network error/ } });
@@ -98,10 +124,15 @@ mock.method(activity, "set", function (this: Map<number, any>, n: number, value:
   }
   return Map.prototype.set.call(this, n, value);
 });
+mock.method(activity, "delete", function (this: Map<number, any>, n: number) {
+  const removed = Map.prototype.delete.call(this, n);
+  afterActivityDelete?.();
+  return removed;
+});
 beforeEach(() => {
   liveIssue = issue(); snapshot = structuredClone(liveIssue); comments = structuredClone(history);
   requests = []; events = []; messages = []; failure = ""; handoff = false; activity.clear();
-  pollLimit = 1; pollsSeen = 0; duringFetch = undefined;
+  pollsSeen = wipPollsSeen = 0; duringFetch = duringWipList = duringFreeList = afterActivityDelete = undefined;
 });
 
 let run = 0;
@@ -114,7 +145,8 @@ async function onePoll(continuous = false) {
   else process.argv.push("--once");
   try {
     await import(`../src/main.js?setup=${++run}`);
-    for (let i = 0; i < 200 && !messages.some(s => s.startsWith("bye")); i++) await pause(2);
+    // The deadline only bounds a broken fixture; completion is an observed event.
+    if (!messages.some(s => s.startsWith("bye"))) await once(controllerEvents, "bye", { signal: AbortSignal.timeout(400) });
     assert.ok(messages.some(s => s.startsWith("bye")), "actual one-poll controller must settle");
   } finally {
     process.argv.splice(0, process.argv.length, ...argv);
@@ -183,17 +215,80 @@ for (const label of ["blocked", "nona-agent:done"]) {
   });
 }
 
-test("actual initial dispatch keeps a partial uncertain claim out of subsequent stale recovery", async () => {
-  liveIssue.number = snapshot.number = 42; failure = "claim"; comments = []; pollLimit = 2;
-  const { config } = await import("../src/config.js");
-  const interval = config.pollIntervalSec; config.pollIntervalSec = 0;
-  try { await onePoll(true); } finally { config.pollIntervalSec = interval; }
-  assert.equal(pollsSeen, 2, "exercise the next real poll and stale recovery");
-  assertHeld();
-  assert.ok(!requests.some(r => r.includes("--remove-label")), "uncertain setup is held, not abandoned/released on the next poll");
-  assert.deepEqual(liveIssue.labels.map(l => l.name), ["nona-agent", "bug", "keep", "nona-agent:wip", "blocked"]);
-  assert.deepEqual(comments, []);
-});
+for (const delayedPreparation of [false, true]) {
+  test(`actual initial dispatch keeps a partial uncertain claim out of subsequent stale recovery${delayedPreparation ? " with deferred preparation" : ""}`, async (t) => {
+    liveIssue.number = snapshot.number = 42; failure = "claim";
+    // An expired working status would authorize stale recovery without the local
+    // setup hold. Preserve both these historical bytes and the unrelated comment.
+    comments[0].body = '<!-- nona-status {"state":"working","ts":"2000-01-01T00:00:00.000Z","note":"historical bytes"} -->';
+    const priorComments = structuredClone(comments);
+    const setupCleared = deferred(), preparationEntered = deferred(), finishPreparation = deferred();
+    afterActivityDelete = () => { events.push("setup-activity-cleared"); setupCleared.resolve(); };
+    if (delayedPreparation) duringFetch = async () => {
+      events.push("preparation-entered"); preparationEntered.resolve();
+      await finishPreparation.promise;
+      events.push("preparation-resumed");
+    };
+    const { config } = await import("../src/config.js");
+    let heartbeat: (() => void) | undefined;
+    const intervalFn = globalThis.setInterval;
+    const timer = mock.method(globalThis, "setInterval", (fn: any, delay: any, ...args: any[]) => {
+      if (delay === config.heartbeatSec * 1000) heartbeat = fn;
+      return intervalFn(fn, delay, ...args);
+    });
+    duringWipList = async poll => {
+      if (poll === 1) return;
+      assert.equal(poll, 2);
+      if (delayedPreparation) {
+        await preparationEntered.promise;
+        assert.equal(pollsSeen, 1, "second recovery is waiting while preparation is still pending");
+        assert.ok(activity.has(42));
+        assert.ok(!events.includes("claim-or-terminal-labels"));
+        assert.ok(!events.includes("stop-controller"));
+        assert.deepEqual(liveIssue.labels.map(l => l.name), ["nona-agent", "bug", "keep"]);
+        events.push("recovery-waiting-for-preparation");
+        finishPreparation.resolve();
+      }
+      await setupCleared.promise;
+      // activity.delete is inside handle.finally. The enclosing catch/finally job
+      // chain still has microtasks to run, including running.delete. A new turn
+      // drains those jobs; the REAL heartbeat proves running no longer masks the
+      // setupHolds guard before the fresh WIP response reaches recoverStale.
+      await nextTurn();
+      assert.ok(heartbeat); heartbeat();
+      assert.match(messages.at(-1)!, /running=0\/1/);
+      assert.equal(activity.size, 0);
+      assert.ok(messages.some(s => s.startsWith("setup held: claim delivery unavailable")));
+      assert.equal(requests.filter(r => r[0] === "gh" && r[1] === "issue" && r[2] === "edit" && r.includes("--add-label")).length, 1);
+      assert.deepEqual(liveIssue.labels.map(l => l.name), ["nona-agent", "bug", "keep", "nona-agent:wip", "blocked"]);
+      assert.deepEqual(comments, priorComments);
+      events.push("job-drained", "recovery-wip-returned");
+    };
+    duringFreeList = poll => {
+      if (poll === 2) {
+        // tick awaits recoverStale before it scans the free queue, so stopping
+        // here cannot prevent the recovery whose response was gated above.
+        events.push("recovery-completed"); stopController();
+      }
+    };
+    const interval = config.pollIntervalSec; config.pollIntervalSec = 0;
+    try { await onePoll(true); } finally { config.pollIntervalSec = interval; timer.mock.restore(); finishPreparation.resolve(); }
+    assert.equal(pollsSeen, 2, "exercise the next real poll and stale recovery");
+    assert.equal(wipPollsSeen, 2);
+    const expectedOrder = [
+      ...(delayedPreparation ? ["preparation-entered", "recovery-waiting-for-preparation", "preparation-resumed"] : []),
+      "partial-claim-labels-installed", "claim-rejected", "setup-held", "setup-activity-cleared",
+      "job-drained", "recovery-wip-returned", "recovery-completed", "stop-controller",
+    ];
+    assert.deepEqual(events.filter(e => expectedOrder.includes(e)), expectedOrder);
+    t.diagnostic(`observed order: ${expectedOrder.join(" -> ")}; heartbeat running=0/1 before recovery`);
+    assertHeld();
+    assert.ok(!requests.some(r => r.includes("--remove-label")), "uncertain setup is held, not abandoned/released on the next poll");
+    assert.deepEqual(liveIssue.labels.map(l => l.name), ["nona-agent", "bug", "keep", "nona-agent:wip", "blocked"]);
+    assert.deepEqual(comments, priorComments);
+    assert.ok(!events.includes("status-patch"));
+  });
+}
 
 after(() => {
   assert.ok(resolve(directory).startsWith(resolve(tmpdir()) + sep + "nona-main-lifecycle-"));
