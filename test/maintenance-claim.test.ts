@@ -15,6 +15,12 @@ const historical = [
 let issue: any, pull: any, comments: any[], events: any[], requests: string[][], current: string | undefined;
 let failure: string, hook: ((args: string[]) => void) | undefined;
 let sequence = 100;
+let update: (number: number, expected: string) => Promise<void>;
+let compare: any, commit: any;
+let onWait: (() => void) | undefined;
+mock.module("node:timers/promises", { namedExports: { setTimeout: async (_ms: number, _value: unknown, options: any) => {
+  options?.signal?.throwIfAborted(); onWait?.(); options?.signal?.throwIfAborted();
+} } });
 const labelsOf = () => issue.labels.map((l: any) => l.name);
 const own = () => comments.find(c => c.id > 12)!;
 const event = (kind: string, actor = "owner", label = "blocked") => ({ id: sequence++, event: kind,
@@ -31,6 +37,12 @@ mock.module("../src/sh.ts", { namedExports: {
     const body = args.find(a => a.startsWith("body="))?.slice(5);
     if (args[0] === "issue") return JSON.stringify(issue);
     if (path === "user") return JSON.stringify({ login: "owner" });
+    if (path.endsWith("/update-branch") && method === "PUT") {
+      const expected = args.find(a => a.startsWith("expected_head_sha="))!.split("=")[1];
+      await update(1001, expected); return JSON.stringify({ message: "Updating pull request branch.", url: "https://example.test/pr/1001" });
+    }
+    if (path.includes("/compare/")) return JSON.stringify(compare);
+    if (path.includes("/commits/")) return JSON.stringify(commit);
     if (path.endsWith("/pulls/1001")) return JSON.stringify(pull);
     if (path.endsWith("/comments?per_page=100")) return JSON.stringify([comments]);
     if (path.endsWith("/events?per_page=100")) return JSON.stringify([events]);
@@ -66,7 +78,213 @@ beforeEach(() => {
   pull = { number: 1001, state: "open", draft: false,
     head: { ref: "nona/issue-1", sha: head, repo: { full_name: "40oleg/maintenance-fixture" } },
     base: { ref: "main", sha: base, repo: { full_name: "40oleg/maintenance-fixture" } } };
+  compare = { base_commit: { sha: base }, merge_base_commit: { sha: "d".repeat(40) }, status: "behind", ahead_by: 0, behind_by: 1 };
+  commit = { sha: "c".repeat(40), parents: [{ sha: head }, { sha: base }] };
+  update = async (_number, expected) => { assert.equal(expected, head); pull.head.sha = commit.sha; };
+  onWait = undefined;
 });
+
+test("BEHIND owned API transition verifies parents, pins own new head, serializes heartbeat and releases only its claim", async () => {
+  const c = claim(); await c.acquire();
+  let heartbeat: Promise<void> | undefined;
+  update = async (_number, expected) => {
+    assert.equal(expected, head);
+    pull.head.sha = commit.sha;
+    heartbeat = c.heartbeat("during own asynchronous transition");
+  };
+  assert.deepEqual(await c.updateBranch(new AbortController().signal), { head: commit.sha, updated: true });
+  await heartbeat;
+  await c.assertOwned();
+  await c.finish("done", "verified update; waiting for CI");
+  await c.assertReleased();
+  assert.deepEqual(comments.slice(0, 3), historical);
+  assert.ok(!labelsOf().includes("blocked"));
+  assert.equal(requests.filter(r => r.includes("PUT")).length, 1);
+});
+
+test("BEHIND accepted response stays pending until a proven merge is observed", async () => {
+  const c = claim(); await c.acquire();
+  let waits = 0;
+  update = async () => {}; // 202 has no SHA and the head has not moved yet
+  onWait = () => { if (++waits === 2) pull.head.sha = commit.sha; };
+  assert.deepEqual(await c.updateBranch(new AbortController().signal), { head: commit.sha, updated: true });
+  assert.equal(waits, 2);
+  await c.assertOwned();
+});
+
+test("BEHIND genuinely up-to-date history is a verified no-op with an accurate own release", async () => {
+  const c = claim(); await c.acquire();
+  compare = { base_commit: { sha: base }, merge_base_commit: { sha: base }, status: "ahead", ahead_by: 2, behind_by: 0 };
+  commit = { sha: head, parents: [{ sha: base }] };
+  assert.deepEqual(await c.updateBranch(new AbortController().signal), { head, updated: false });
+  assert.ok(!requests.some(r => r.includes("PUT")));
+  await c.finish("released", `already up to date at ${head}; no API write`);
+  assert.match(own().body, /already up to date/);
+  await c.assertReleased();
+});
+
+const apiLosses: [string, () => void][] = [
+  ["head", () => pull.head.sha = "e".repeat(40)],
+  ["nonce", () => own().body = own().body.replace(/"nonce":"[^"]+"/, '"nonce":"foreign"')],
+  ["comment ID", () => own().id++],
+  ["comment author", () => own().user.login = "foreign"],
+  ["claim event ABA", () => events.push(event("unlabeled"), event("labeled"))],
+  ["claim event actor", () => events[0].actor.login = "foreign"],
+  ["claim removed", () => issue.labels = issue.labels.filter((l: any) => l.name !== "blocked")],
+  ["unknown events", () => events.push({ event: "labeled" })],
+  ["unknown comments", () => comments.push({ id: 900, body: "<!-- nona-maintenance broken -->", user: { login: "foreign" } })],
+  ["active foreign comment", () => comments.push({ id: 900, body: '<!-- nona-status {"state":"working"} -->', user: { login: "foreign" } })],
+  ["assignee", () => issue.assignees.push({ login: "foreign" })],
+  ["WIP", () => issue.labels.push({ name: "nona-agent:wip" })],
+  ["current version", () => current = "v0.2.0"],
+  ["unavailable current version", () => current = undefined],
+  ["milestone title", () => issue.milestone.title = "v0.2.0"],
+  ["milestone ID", () => issue.milestone.number++],
+  ["live base", () => pull.base.sha = "e".repeat(40)],
+  ["unavailable live base", () => delete pull.base.sha],
+  ["source repository", () => pull.head.repo.full_name = "foreign/repo"],
+  ["base ref", () => pull.base.ref = "other"],
+  ["draft", () => pull.draft = true],
+];
+for (const [name, lose] of apiLosses) {
+  for (const phase of ["before write", "pending request"] as const) {
+    test(`BEHIND ${name} changed ${phase} latches a hold with no foreign cleanup`, async () => {
+      const c = claim(); await c.acquire(); requests = [];
+      if (phase === "before write") hook = args => { if (args.some(a => a.includes("/compare/"))) lose(); };
+      else update = async () => { lose(); };
+      await assert.rejects(c.updateBranch(new AbortController().signal));
+      hook = undefined;
+      const history = structuredClone(comments), labels = structuredClone(issue.labels);
+      const mutations = mutating().length;
+      await assert.rejects(c.heartbeat("do not recover"));
+      await assert.rejects(c.finish("failed", "do not unclaim"));
+      assert.deepEqual(comments, history); assert.deepEqual(issue.labels, labels);
+      assert.equal(mutating().length, mutations);
+      assert.equal(requests.filter(r => r.includes("PUT")).length, phase === "before write" ? 0 : 1);
+      assert.deepEqual(comments.slice(0, 3), historical);
+    });
+  }
+}
+
+for (const result of ["wrong parents", "reversed parents", "extra parent", "wrong commit SHA", "missing commit", "head/remote mismatch", "extra head advance"]) {
+  test(`BEHIND rejects ${result} without adopting or releasing`, async () => {
+    const c = result === "head/remote mismatch"
+      ? new MaintenanceClaim(1, pr, "main", async () => current, async branch => branch === "main" ? base : head)
+      : claim();
+    await c.acquire();
+    const h1 = commit.sha;
+    if (result === "wrong parents") commit.parents[0].sha = "e".repeat(40);
+    if (result === "reversed parents") commit.parents.reverse();
+    if (result === "extra parent") commit.parents.push({ sha: "e".repeat(40) });
+    if (result === "wrong commit SHA") commit.sha = head;
+    if (result === "missing commit") commit = null;
+    update = async () => { pull.head.sha = h1; };
+    if (result === "extra head advance") hook = args => {
+      if (args.some(a => a.includes("/commits/"))) pull.head.sha = "e".repeat(40);
+    };
+    await assert.rejects(c.updateBranch(new AbortController().signal));
+    hook = undefined;
+    const writes = mutating().length;
+    await assert.rejects(c.assertOwned()); await assert.rejects(c.finish("done", "unsafe"));
+    assert.equal(mutating().length, writes);
+    assert.ok(labelsOf().includes("blocked"));
+    assert.deepEqual(comments.slice(0, 3), historical);
+  });
+}
+
+for (const uncertainty of ["422", "422 after foreign push", "transport", "pending timeout", "observation read", "cancel before write", "cancel pending"]) {
+  test(`BEHIND ${uncertainty} is sticky uncertainty, never retry or failed-operation release`, async () => {
+    const c = claim(); await c.acquire();
+    const controller = new AbortController();
+    if (uncertainty === "cancel before write") hook = args => { if (args.some(a => a.includes("/compare/"))) controller.abort(); };
+    if (["422", "transport"].includes(uncertainty)) update = async () => { throw new Error(uncertainty); };
+    if (uncertainty === "422 after foreign push") update = async (_number, expected) => {
+      assert.equal(expected, head); pull.head.sha = "e".repeat(40); throw new Error("HTTP 422 expected_head_sha mismatch");
+    };
+    if (uncertainty === "pending timeout") update = async () => {};
+    if (uncertainty === "observation read") update = async () => { failure = "GET:repos/40oleg/maintenance-fixture/pulls/1001"; };
+    if (uncertainty === "cancel pending") update = async () => { controller.abort(); };
+    await assert.rejects(c.updateBranch(controller.signal));
+    failure = ""; hook = undefined;
+    const writes = mutating().length;
+    await assert.rejects(c.heartbeat("recovered")); await assert.rejects(c.finish("released", "unsafe"));
+    assert.equal(mutating().length, writes);
+    assert.equal(requests.filter(r => r.includes("PUT")).length, uncertainty === "cancel before write" ? 0 : 1);
+    assert.ok(labelsOf().includes("blocked"));
+    assert.deepEqual(comments.slice(0, 3), historical);
+  });
+}
+
+test("BEHIND permits lagging/refreshing comparison metadata but pins the execution-time live base", async () => {
+  pull.base.sha = "d".repeat(40);
+  const c = new MaintenanceClaim(1, pr, "main", async () => current, async branch => branch === "main" ? base : pull.head.sha);
+  await c.acquire();
+  update = async () => { pull.base.sha = "e".repeat(40); pull.head.sha = commit.sha; };
+  assert.deepEqual(await c.updateBranch(new AbortController().signal), { head: commit.sha, updated: true });
+  await c.finish("done", "waiting for CI");
+});
+
+test("BEHIND reconciliation has a wall-clock deadline as well as a bounded observation count", async () => {
+  const c = claim(); await c.acquire();
+  let time = Date.now(), waits = 0;
+  const clock = mock.method(Date, "now", () => time);
+  update = async () => {};
+  onWait = () => { waits++; time += 31_000; };
+  try {
+    await assert.rejects(c.updateBranch(new AbortController().signal), /timed out/);
+    assert.equal(waits, 1, "do not keep polling beyond the observation deadline");
+    assert.ok(labelsOf().includes("blocked"));
+  } finally { clock.mock.restore(); }
+});
+
+test("BEHIND cannot adopt a merge whose commit proof arrives after the observation deadline", async () => {
+  const c = claim(); await c.acquire();
+  let time = Date.now();
+  const clock = mock.method(Date, "now", () => time);
+  hook = args => { if (args.some(a => a.includes("/commits/"))) time += 31_000; };
+  try {
+    await assert.rejects(c.updateBranch(new AbortController().signal), /timed out/);
+    await assert.rejects(c.assertOwned());
+    assert.ok(labelsOf().includes("blocked"));
+  } finally { clock.mock.restore(); }
+});
+
+for (const proof of ["unknown", "wrong base", "unproven ancestry", "unknown status", "negative counters", "wrong current commit", "identical wrong head", "ahead with zero distance"]) {
+  test(`BEHIND ${proof} comparison/no-op proof holds before any API write`, async () => {
+    const c = claim(); await c.acquire();
+    compare = { base_commit: { sha: base }, merge_base_commit: { sha: base }, status: "ahead", ahead_by: 2, behind_by: 0 };
+    commit = { sha: head };
+    if (proof === "unknown") compare = null;
+    if (proof === "wrong base") compare.base_commit.sha = head;
+    if (proof === "unproven ancestry") compare.merge_base_commit.sha = head;
+    if (proof === "unknown status") compare.status = "unknown";
+    if (proof === "negative counters") compare.behind_by = -1;
+    if (proof === "wrong current commit") commit.sha = base;
+    if (proof === "identical wrong head") { compare.status = "identical"; compare.ahead_by = 0; }
+    if (proof === "ahead with zero distance") compare.ahead_by = 0;
+    await assert.rejects(c.updateBranch(new AbortController().signal));
+    await assert.rejects(c.finish("released", "unsafe"));
+    assert.ok(!requests.some(r => r.includes("PUT") || r.includes("DELETE")));
+    assert.ok(labelsOf().includes("blocked"));
+  });
+}
+
+for (const phase of ["before terminal", "during terminal delivery"]) {
+  test(`BEHIND cancellation ${phase} never permits claim removal or another terminal attempt`, async () => {
+    const c = claim(); await c.acquire();
+    await c.updateBranch(new AbortController().signal);
+    const controller = new AbortController();
+    if (phase === "before terminal") controller.abort();
+    else hook = args => { if (args.includes("PATCH")) controller.abort(); };
+    requests = [];
+    await assert.rejects(c.finish("done", "waiting for CI", controller.signal));
+    hook = undefined;
+    assert.ok(!requests.some(r => r.includes("DELETE")));
+    if (phase === "before terminal") assert.deepEqual(mutating(), []);
+    await assert.rejects(c.finish("released", "must stay held"));
+    assert.ok(labelsOf().includes("blocked"));
+  });
+}
 
 test("new nonce and exact comment own acquisition, heartbeat, terminal delivery and removal without changing history", async () => {
   const c = claim(), before = structuredClone(issue.labels);

@@ -138,11 +138,12 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
 
 const jobCtx = (base: string): JobCtx => ({ base, mode: () => mode, signal: shutdown.signal });
 
-/** Run a PR maintenance job (conflicts / CI fix) in a worker slot. */
+/** All PR maintenance, including API-only updates, owns a slot and its own status lifecycle. */
 function startJob(job: Job): void {
   const ilog = forIssue(job.issue);
   const started = Date.now();
   maintenanceHeartbeats.set(job.issue, job.heartbeat);
+  setPhase(job.issue, job.kind); // API-only jobs also have heartbeat activity during acquisition/pending
   const p = job.run()
     .catch(async (e: any) => {
       if (e instanceof StopError && e.stop === "billing" && mode === "api" && config.auth === "auto") onBilling();

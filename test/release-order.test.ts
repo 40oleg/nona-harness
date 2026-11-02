@@ -68,7 +68,7 @@ type Fixture = {
   remoteBaseError?: boolean;
   pullBase?: Record<string, unknown>;
   pullHead?: Record<string, unknown>;
-  afterClaimComment?: () => void;
+  afterClaimComment?: () => void | Promise<void>;
   afterClaimLabel?: () => void;
   beforeCleanup?: () => void;
   workspaceEvents?: string[];
@@ -79,9 +79,21 @@ type Fixture = {
   beforeMergeBase?: () => void;
   openMembership?: "open-pr" | "malformed";
   wip?: ReturnType<typeof issue>[];
+  duringUpdate?: (number: number, expectedHead: string) => Promise<void>;
+  duringReconcile?: () => Promise<void>;
+  apiCommit?: any;
+  apiComparison?: any;
+  apiRequests?: string[][];
+  apiHook?: (args: string[], path: string) => void;
   actions: string[]; queries: string[];
 };
 let fixture: Fixture;
+mock.module("node:timers/promises", { namedExports: {
+  setTimeout: async (ms: number, value?: any, options?: any) => {
+    if (ms !== 1000) return pause(ms, value, options);
+    options?.signal?.throwIfAborted(); await fixture.duringReconcile?.(); options?.signal?.throwIfAborted();
+  },
+} });
 let clock = Date.now();
 const now = mock.method(Date, "now", () => clock);
 const action = (name: string) => async (...args: any[]) => { fixture.actions.push(`${name}:${args[0]}`); };
@@ -102,7 +114,13 @@ mock.module("../src/github.ts", { namedExports: {
     const comments = fixture.claimComments ??= [];
     const events = fixture.claimEvents ??= [];
     const path = args.find(a => a.startsWith("repos/")) ?? args[0];
+    fixture.apiRequests?.push(args);
+    fixture.apiHook?.(args, path);
     if (path === "user") return { login: "owner" };
+    if (path.includes("/compare/")) return fixture.apiComparison ?? {
+      base_commit: { sha: fixture.remoteBase ?? sha }, merge_base_commit: { sha: "d".repeat(40) }, status: "behind", ahead_by: 0, behind_by: 1,
+    };
+    if (path.includes("/commits/")) return fixture.apiCommit;
     const prNumber = Number(path.match(/pulls\/(\d+)/)?.[1]);
     if (prNumber) {
       const p = fixture.prs.find(p => p.number === prNumber);
@@ -123,7 +141,7 @@ mock.module("../src/github.ts", { namedExports: {
     }
     if (path.endsWith("/comments") && args.includes("POST")) {
       const c = { id: 2000 + comments.length, body: args.find(a => a.startsWith("body="))!.slice(5), user: { login: "owner" } };
-      comments.push(c); fixture.afterClaimComment?.(); return structuredClone(c);
+      comments.push(c); await fixture.afterClaimComment?.(); return structuredClone(c);
     }
     const n = Number(path.match(/issues\/(\d+)/)?.[1]);
     const metadata = (fixture.issueMetadata ??= {})[n] ??= {};
@@ -166,7 +184,11 @@ mock.module("../src/github.ts", { namedExports: {
   closePR: action("close-pr"), closeIssue: action("close-issue"),
   closeMilestone: async (n: number) => { fixture.actions.push(`close-milestone:${n}`); fixture.milestones.find((m) => m.number === n)!.state = "closed"; },
   releaseBuildRunning: async () => false, rerunCancelled: async () => 0,
-  commitDate: async () => Date.now() - 3_600_000, updateBranch: action("update-branch"),
+  commitDate: async () => Date.now() - 3_600_000,
+  updateBranch: async (number: number, expectedHead: string) => {
+    fixture.actions.push(`update-branch:${number}:${expectedHead}`);
+    await fixture.duringUpdate?.(number, expectedHead);
+  },
   closingMergeCommit: async () => sha, comment: action("comment"),
   createIssue: async (_title: string, _body: string, _labels: string[], milestone?: string) => {
     fixture.actions.push("create-release"); fixture.createdReleaseMilestone = milestone; fixture.createdReleaseLabels = _labels; return 900;
@@ -776,6 +798,230 @@ async function until(predicate: () => boolean, message: string) {
   for (let i = 0; i < 200 && !predicate(); i++) await pause(2);
   assert.ok(predicate(), message);
 }
+
+test("BEHIND selection queues an API maintenance job without any poll mutations", async () => {
+  fixture.release = null;
+  fixture.prs = [{ ...pr(321, "success"), mergeStateStatus: "BEHIND" }];
+  const jobs = await releases.maintainPRs(() => false, ctx);
+  assert.deepEqual(fixture.actions, [], "poll must never update a branch outside a worker/claim");
+  assert.deepEqual(jobs.map(j => [j.issue, j.kind]), [[321, "update-branch"]]);
+  assert.deepEqual(fixture.claimComments ?? [], []);
+});
+
+test("BEHIND actual controller with a full pool performs no API write or claim", async () => {
+  fixture.release = null;
+  fixture.prs = [{ ...pr(322, "success"), mergeStateStatus: "BEHIND" }];
+  const limit = config.maxParallel;
+  config.maxParallel = 0;
+  try {
+    await withController(async () => {});
+    assert.deepEqual(fixture.actions, []);
+    assert.deepEqual(fixture.claimComments ?? [], []);
+  } finally { config.maxParallel = limit; }
+});
+
+function behindFixture(n = 323) {
+  fixture.release = null;
+  fixture.recordWorkspace = true;
+  fixture.workspaceEvents = [];
+  fixture.apiRequests = [];
+  fixture.prs = [{ ...pr(n, "success"), headRefOid: sha, mergeStateStatus: "BEHIND" }];
+  fixture.remoteBase = "b".repeat(40);
+  fixture.pullBase = { sha: "d".repeat(40) }; // PR comparison snapshot may lag live B0
+  fixture.apiCommit = { sha: "c".repeat(40), parents: [{ sha }, { sha: fixture.remoteBase }] };
+  fixture.claimComments = [
+    { id: 1000, body: '<!-- nona-status {"state":"done","note":"keep original bytes"} -->', user: { login: "old-worker" } },
+    { id: 1001, body: '<!-- nona-maintenance {"state":"failed"} -->', user: { login: "old-worker" } },
+  ];
+  fixture.duringUpdate = async (number, expected) => {
+    assert.equal(number, 1000 + n); assert.equal(expected, sha);
+    assert.ok(fixture.claimEvents!.some(e => e.event === "labeled" && e.actor.login === "owner"));
+    fixture.prs[0].headRefOid = fixture.apiCommit.sha;
+  };
+}
+
+function assertApiOnly(history: any[]) {
+  assert.deepEqual(fixture.workspaceEvents, []);
+  assert.ok(!fixture.actions.some(a => /^(agent|prepare-workspace|push|labels|status|failed|claim|release-claim|comment-pr|merge):/.test(a)));
+  assert.deepEqual(fixture.claimComments!.slice(0, 2), history);
+  assert.ok(fixture.apiRequests!.filter(a => a.includes("PATCH")).every(a => a.some(s => s.endsWith("/issues/comments/2002"))));
+}
+
+test("BEHIND actual scheduler reserves one slot through pending reconciliation and serializes owned heartbeat/terminal", async () => {
+  behindFixture();
+  const history = structuredClone(fixture.claimComments);
+  fixture.prs.push({ ...pr(324, "success"), mergeStateStatus: "BEHIND" });
+  let resolve!: () => void, dispatched = false;
+  const pending = new Promise<void>(done => { resolve = done; });
+  fixture.duringUpdate = async (number, expected) => {
+    assert.equal(number, 1323); assert.equal(expected, sha);
+    dispatched = true;
+    await pending;
+    fixture.prs[0].headRefOid = fixture.apiCommit.sha;
+  };
+  const limit = config.maxParallel; config.maxParallel = 1;
+  try {
+    await withController(async refresh => {
+      await until(() => dispatched, "owned API dispatched by real worker");
+      assert.equal(liveActivity.get(323)?.phase, "update-branch");
+      assert.equal(fixture.claimComments!.length, 3, "second queued job cannot acquire the full slot");
+      refresh();
+      await pause(5);
+      assert.ok(!fixture.apiRequests!.some(a => a.includes("PATCH")), "heartbeat queues behind API transition");
+      assert.ok(!fixture.claimEvents!.some(e => e.event === "unlabeled"));
+      resolve();
+      await until(() => fixture.claimEvents!.some(e => e.event === "unlabeled"), "verified terminal and claim removal");
+      refresh();
+    });
+  } finally { resolve(); config.maxParallel = limit; }
+  assert.deepEqual(fixture.actions, ["maintenance-claim", `update-branch:1323:${sha}`]);
+  assert.match(fixture.claimComments![2].body, /verified merge.*waiting for CI/);
+  assert.match(fixture.claimComments![2].body, /"state":"done"/);
+  assert.ok(!liveActivity.has(323));
+  assertApiOnly(history!);
+  assert.deepEqual(await releases.maintainPRs(n => n === 324, ctx), [], "verified update receives CI grace");
+});
+
+test("BEHIND actual main heartbeat has maintenance activity during claim acquisition and never generic status", async () => {
+  behindFixture(325);
+  const history = structuredClone(fixture.claimComments);
+  let acquiring = false, resume!: () => void;
+  const gate = new Promise<void>(done => { resume = done; });
+  fixture.afterClaimComment = async () => { acquiring = true; await gate; };
+  try {
+    await withController(async refresh => {
+      await until(() => acquiring, "acquisition paused");
+      assert.equal(liveActivity.get(325)?.phase, "update-branch");
+      refresh(); await pause(5);
+      assert.ok(!fixture.actions.includes("status:325"));
+      resume();
+    });
+  } finally { resume(); }
+  assertApiOnly(history!);
+});
+
+for (const [name, metadata] of maintenanceHolds) {
+  test(`BEHIND ${name} after poll selection prevents the execution claim/API`, async () => {
+    behindFixture(326);
+    const history = structuredClone(fixture.claimComments);
+    const [job] = await releases.maintainPRs(() => false, ctx);
+    fixture.issueMetadata = { 326: metadata };
+    await job.run();
+    assert.deepEqual(fixture.actions, []);
+    assertApiOnly(history!);
+  });
+}
+
+for (const loss of ["head", "live base", "current version", "nonce", "comment author", "event ABA", "assignee", "unknown comment"]) {
+  test(`BEHIND ${loss} arriving after selection/acquisition prevents API and preserves foreign state`, async () => {
+    behindFixture(328);
+    const history = structuredClone(fixture.claimComments);
+    const [job] = await releases.maintainPRs(() => false, ctx);
+    const change = () => {
+      if (loss === "head") fixture.pullHead = { sha: "e".repeat(40) };
+      if (loss === "live base") fixture.remoteBase = "e".repeat(40);
+      if (loss === "current version") fixture.issueVersions = { 328: "v0.35.0" };
+      if (loss === "nonce") fixture.claimComments![2].body = fixture.claimComments![2].body.replace(/"nonce":"[^"]+"/, '"nonce":"foreign"');
+      if (loss === "comment author") fixture.claimComments![2].user.login = "foreign";
+      if (loss === "event ABA") fixture.claimEvents!.push(...["unlabeled", "labeled"].map((event, i) => ({ id: 4000 + i, event, label: { name: "blocked" }, actor: { login: "owner" }, created_at: new Date().toISOString() })));
+      if (loss === "assignee") (fixture.issueMetadata![328] as any).assignees = [{ login: "foreign" }];
+      if (loss === "unknown comment") fixture.claimComments!.push({ id: 9000, body: "<!-- nona-maintenance unknown -->", user: { login: "foreign" } });
+    };
+    if (loss === "head") change();
+    else fixture.apiHook = (_args, path) => { if (path.includes("/compare/")) change(); };
+    await assert.rejects(job.run());
+    assert.ok(!fixture.actions.some(a => a.startsWith("update-branch:")));
+    assert.ok(!fixture.claimEvents?.some(e => e.event === "unlabeled" && e.id < 4000));
+    assertApiOnly(history!);
+  });
+}
+
+for (const [index, outcome] of ["422", "transport", "pending timeout", "foreign merge", "terminal delivery", "terminal readback", "removal", "removal readback", "base at terminal", "foreign terminal handoff"].entries()) {
+  test(`BEHIND real worker ${outcome} holds without fallback, generic history writes or workspace`, async () => {
+    const n = 310 + index;
+    behindFixture(n);
+    const history = structuredClone(fixture.claimComments);
+    if (["422", "transport"].includes(outcome)) fixture.duringUpdate = async () => { throw new Error(outcome); };
+    if (outcome === "pending timeout") fixture.duringUpdate = async () => {};
+    if (outcome === "foreign merge") fixture.apiCommit.parents[0].sha = "e".repeat(40);
+    if (outcome === "terminal delivery") fixture.terminalError = true;
+    let terminalWritten = false;
+    fixture.apiHook = (args, path) => {
+      if (args.includes("PATCH")) terminalWritten = true;
+      if (outcome === "terminal readback" && terminalWritten && !args.includes("PATCH") && path.endsWith("/issues/comments/2002")) throw new Error("terminal readback unavailable");
+      if (outcome === "removal" && args.includes("DELETE")) throw new Error("claim removal unavailable");
+      if (outcome === "removal readback" && args.includes("DELETE")) fixture.claimEvents!.push({ id: 8000, event: "labeled", label: { name: "blocked" }, actor: { login: "foreign" }, created_at: new Date().toISOString() });
+    };
+    fixture.onTerminal = () => {
+      if (outcome === "base at terminal") fixture.remoteBase = "e".repeat(40);
+      if (outcome === "foreign terminal handoff") fixture.claimEvents!.push({ id: 8000, event: "labeled", label: { name: "blocked" }, actor: { login: "foreign" }, created_at: new Date().toISOString() });
+    };
+    const [job] = await releases.maintainPRs(() => false, ctx);
+    await assert.rejects(job.run());
+    assert.equal(fixture.actions.filter(a => a.startsWith("update-branch:")).length, 1);
+    assertApiOnly(history!);
+    assert.ok(!fixture.claimComments![2].body.includes('"state":"failed"'), "uncertainty cannot trigger ordinary failed-operation release");
+    if (outcome !== "removal readback") assert.ok((fixture.issueMetadata![n].labels as any[]).some(l => l.name === "blocked"));
+  });
+}
+
+test("BEHIND queued up-to-date no-op releases accurately with zero API/workspace/agent", async () => {
+  behindFixture(330);
+  const history = structuredClone(fixture.claimComments);
+  fixture.apiComparison = { base_commit: { sha: fixture.remoteBase }, merge_base_commit: { sha: fixture.remoteBase }, status: "ahead", ahead_by: 1, behind_by: 0 };
+  fixture.apiCommit = { sha, parents: [{ sha: fixture.remoteBase }] };
+  const [job] = await releases.maintainPRs(() => false, ctx);
+  await job.run();
+  assert.deepEqual(fixture.actions, ["maintenance-claim"]);
+  assert.match(fixture.claimComments![2].body, /already up to date.*no API write/);
+  assert.match(fixture.claimComments![2].body, /"state":"released"/);
+  assertApiOnly(history!);
+});
+
+test("BEHIND execution pins the fresh live target rather than the poll-time comparison snapshot", async () => {
+  behindFixture(331);
+  const history = structuredClone(fixture.claimComments);
+  const [job] = await releases.maintainPRs(() => false, ctx);
+  fixture.remoteBase = "e".repeat(40); // legitimate advance before this worker acquires
+  fixture.apiCommit.parents[1].sha = fixture.remoteBase;
+  await job.run();
+  assert.match(fixture.claimComments![2].body, /verified merge/);
+  assertApiOnly(history!);
+});
+
+for (const hold of ["busy", "draft", "future", "unknown mergeability", "unknown issue", "unavailable release"]) {
+  test(`BEHIND ${hold} holds poll selection with no claim or branch mutation`, async () => {
+    behindFixture(332);
+    if (hold === "draft") fixture.prs[0].isDraft = true;
+    if (hold === "future") fixture.issueVersions = { 332: "v0.35.0" };
+    if (hold === "unknown mergeability") fixture.prs[0].mergeable = "UNKNOWN";
+    if (hold === "unknown issue") fixture.issueMetadata = { 332: { state: undefined } };
+    if (hold === "unavailable release") fixture.error = "tags";
+    if (hold === "unavailable release") await assert.rejects(releases.maintainPRs(() => false, ctx));
+    else assert.deepEqual(await releases.maintainPRs(() => hold === "busy", ctx), []);
+    assert.deepEqual(fixture.actions, []);
+    assert.equal(fixture.claimComments!.length, 2);
+  });
+}
+
+test("BEHIND actual controller shutdown during accepted pending update retains the own claim and all history", async () => {
+  behindFixture(333);
+  const history = structuredClone(fixture.claimComments);
+  let pending = false, resume!: () => void;
+  const gate = new Promise<void>(done => { resume = done; });
+  fixture.duringUpdate = async () => { pending = true; await gate; };
+  try {
+    await withController(async refresh => {
+      await until(() => pending, "API request pending");
+      refresh();
+      (process.listeners("SIGTERM").at(-1) as () => void)();
+      resume();
+    });
+  } finally { resume(); }
+  assert.ok((fixture.issueMetadata![333].labels as any[]).some(l => l.name === "blocked"));
+  assert.ok(!fixture.claimEvents!.some(e => e.event === "unlabeled"));
+  assertApiOnly(history!);
+});
 
 for (const loss of ["foreign", "ABA", "unknown", "read-error"] as const) {
   test(`actual main heartbeat aborts a running maintenance agent on ${loss} ownership loss only`, async () => {

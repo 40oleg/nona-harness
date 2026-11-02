@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
+import { setTimeout as pause } from "node:timers/promises";
 import { config, labels } from "./config.js";
-import { getIssue, maintenanceAPI as api, type Issue, type PrInfo } from "./github.js";
+import { getIssue, maintenanceAPI as api, updateBranch, type Issue, type PrInfo } from "./github.js";
 
 const MARK = "<!-- nona-maintenance ";
 const sha = (s: unknown): s is string => typeof s === "string" && /^[a-f\d]{40}$/i.test(s);
@@ -49,7 +50,7 @@ export class MaintenanceClaim {
     return pages.flat();
   }
 
-  private async snapshot() {
+  private async snapshot(expectedHead = this.head || this.pr.headRefOid) {
     const version = await this.current();
     const pr = await api(`repos/${config.repo}/pulls/${this.pr.number}`);
     // The PR base SHA is a comparison snapshot, not the live target branch tip.
@@ -78,7 +79,7 @@ export class MaintenanceClaim {
       pr.head?.repo?.full_name?.toLowerCase() !== config.repo.toLowerCase() ||
       pr.base?.repo?.full_name?.toLowerCase() !== config.repo.toLowerCase() ||
       !sha(pr.head?.sha) || !sha(pr.base?.sha) ||
-      pr.head.sha !== (this.head || this.pr.headRefOid) || !sha(refs[1]) ||
+      pr.head.sha !== expectedHead || !sha(refs[1]) ||
       refs[0] !== pr.head.sha || (this.liveBaseSha && refs[1] !== this.liveBaseSha))
       fail("PR head/base changed or unavailable");
     for (const label of [labels.wip, config.claimLabel]) {
@@ -116,8 +117,8 @@ export class MaintenanceClaim {
     throw this.ownershipError;
   }
 
-  private async checkOwnership() {
-    const s = await this.snapshot();
+  private async checkOwnership(expectedHead?: string) {
+    const s = await this.snapshot(expectedHead);
     this.verifyComment(s.comments);
     if (!s.issue.labels!.some(l => l.name === config.claimLabel) || JSON.stringify(s.events) !== JSON.stringify(this.events))
       fail("claim label event changed, removed/re-added or handed off");
@@ -200,22 +201,91 @@ export class MaintenanceClaim {
     this.head = head;
   }
 
-  finish(state: "done" | "failed" | "released", note: string): Promise<void> {
+  /** One owned API transition. Heartbeats share this queue, never observe an unpinned own merge.
+   * GitHub guards the expected head only; issue ownership and the live base are not an atomic lock.
+   */
+  updateBranch(signal: AbortSignal): Promise<{ head: string; updated: boolean }> {
+    return this.ordered(async () => {
+      try {
+        if (this.ownershipError) throw this.ownershipError;
+        if (this.closed || !this.events.length) fail("API update requires an active owned claim");
+        signal.throwIfAborted();
+        await this.check(); // private check: queuing assertOwned here would deadlock
+        const oldHead = this.head, base = this.liveBaseSha;
+        const comparison = await api(`repos/${config.repo}/compare/${base}...${oldHead}`);
+        signal.throwIfAborted();
+        if (comparison?.base_commit?.sha !== base || !sha(comparison?.merge_base_commit?.sha) ||
+          !["ahead", "behind", "identical", "diverged"].includes(comparison?.status) ||
+          !Number.isSafeInteger(comparison?.ahead_by) || comparison.ahead_by < 0 ||
+          !Number.isSafeInteger(comparison?.behind_by) || comparison.behind_by < 0)
+          fail("base comparison unavailable/unknown");
+        if (comparison.behind_by === 0) {
+          const identical = comparison.status === "identical" && oldHead === base && comparison.ahead_by === 0;
+          const ahead = comparison.status === "ahead" && oldHead !== base && comparison.ahead_by > 0;
+          if ((!identical && !ahead) || comparison.merge_base_commit.sha !== base)
+            fail("current history is not proven up to date");
+          const commit = await api(`repos/${config.repo}/commits/${oldHead}`);
+          if (commit?.sha !== oldHead) fail("current commit identity unavailable");
+          await this.check();
+          signal.throwIfAborted();
+          return { head: oldHead, updated: false };
+        }
+        if (!["behind", "diverged"].includes(comparison.status)) fail("inconsistent behind comparison");
+        // Last owned current-release/head/live-base check immediately precedes the sole write.
+        await this.check();
+        signal.throwIfAborted();
+        await updateBranch(this.pr.number, oldHead);
+        // A 202 is not publication. Any error after dispatch (including timeout) latches a hold.
+        const deadline = Date.now() + 30_000;
+        const pendingGuard = () => {
+          signal.throwIfAborted();
+          if (Date.now() >= deadline) fail("API update observation timed out; request outcome uncertain");
+        };
+        for (let attempt = 0; attempt < 30; attempt++) {
+          pendingGuard();
+          const pr = await api(`repos/${config.repo}/pulls/${this.pr.number}`);
+          const candidate = pr?.head?.sha;
+          if (!sha(candidate)) fail("API result head unavailable");
+          await this.checkOwnership(candidate); // all ordinary guards except the old head pin
+          pendingGuard();
+          if (candidate !== oldHead) {
+            const commit = await api(`repos/${config.repo}/commits/${candidate}`);
+            if (commit?.sha !== candidate || !Array.isArray(commit.parents) || commit.parents.length !== 2 ||
+              commit.parents[0]?.sha !== oldHead || commit.parents[1]?.sha !== base)
+              fail("API result is not the expected old-head/live-base merge");
+            await this.checkOwnership(candidate); // exact PR/remote/commit identity, ownership and B0 again
+            pendingGuard();
+            this.head = candidate; // only the proven result can become the normal guard's head
+            return { head: candidate, updated: true };
+          }
+          if (attempt < 29) await pause(1000, undefined, { signal });
+        }
+        return fail("API update observation timed out; request outcome uncertain");
+      } catch (error) { return this.hold(error); }
+    });
+  }
+
+  finish(state: "done" | "failed" | "released", note: string, signal?: AbortSignal): Promise<void> {
     return this.ordered(async () => {
       this.closed = true; // queued heartbeats must never revive a terminal comment
-      await this.check();
-      await this.write(state, "finished", note);
-      await this.check(); // terminal read-back and ownership precede any label removal
-      await api("-X", "DELETE", `repos/${config.repo}/issues/${this.issue}/labels/${encodeURIComponent(config.claimLabel)}`);
-      const after = await this.snapshot();
-      this.verifyComment(after.comments);
-      const removed = after.events.slice(this.events.length);
-      if (after.issue.labels!.some(l => l.name === config.claimLabel) ||
-        JSON.stringify(after.events.slice(0, this.events.length)) !== JSON.stringify(this.events) || removed.length !== 1 ||
-        removed[0].event !== "unlabeled" || removed[0].actor.login !== this.actor || removed[0].label.name !== config.claimLabel)
-        fail("claim removal read-back unverified");
-      this.events = after.events;
-      this.released = true;
+      try {
+        signal?.throwIfAborted();
+        await this.check();
+        signal?.throwIfAborted();
+        await this.write(state, "finished", note);
+        await this.check(); // terminal read-back and ownership precede any label removal
+        signal?.throwIfAborted();
+        await api("-X", "DELETE", `repos/${config.repo}/issues/${this.issue}/labels/${encodeURIComponent(config.claimLabel)}`);
+        const after = await this.snapshot();
+        this.verifyComment(after.comments);
+        const removed = after.events.slice(this.events.length);
+        if (after.issue.labels!.some(l => l.name === config.claimLabel) ||
+          JSON.stringify(after.events.slice(0, this.events.length)) !== JSON.stringify(this.events) || removed.length !== 1 ||
+          removed[0].event !== "unlabeled" || removed[0].actor.login !== this.actor || removed[0].label.name !== config.claimLabel)
+          fail("claim removal read-back unverified");
+        this.events = after.events;
+        this.released = true;
+      } catch (error) { this.hold(error); }
     });
   }
 }

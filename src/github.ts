@@ -563,8 +563,11 @@ export async function mergePR(pr: PrInfo): Promise<void> {
   await gh("pr", "merge", String(pr.number), "-R", config.repo, `--${method}`, "--delete-branch", "--match-head-commit", pr.headRefOid);
 }
 
-export async function updateBranch(prNumber: number): Promise<void> {
-  await gh("pr", "update-branch", String(prNumber), "-R", config.repo);
+/** Accepted is asynchronous: the response has no resulting commit SHA. Never retry here. */
+export async function updateBranch(prNumber: number, expectedHead: string): Promise<void> {
+  if (typeof expectedHead !== "string" || !/^[a-f\d]{40}$/i.test(expectedHead))
+    throw new Error("update-branch requires a valid expected head SHA");
+  await gh("api", "-X", "PUT", `repos/${config.repo}/pulls/${prNumber}/update-branch`, "-f", `expected_head_sha=${expectedHead}`);
 }
 
 /** Tail of the logs of failed Actions runs behind the PR's failing checks. */
