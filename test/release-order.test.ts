@@ -71,6 +71,7 @@ type Fixture = {
   afterClaimComment?: () => void | Promise<void>;
   afterClaimLabel?: () => void;
   beforeCleanup?: () => void;
+  cleanupOutcome?: "retained" | "unknown";
   workspaceEvents?: string[];
   afterAgent?: () => void;
   duringAgent?: (options: { signal: AbortSignal }) => Promise<void>;
@@ -213,7 +214,12 @@ mock.module("../src/github.ts", { namedExports: {
 mock.module("../src/git.ts", { namedExports: {
   ensureClone: async () => {}, createWorkspace: async (n: number) => { fixture.workspaceEvents?.push("prepare"); fixture.beforePrepare?.(); await fixture.duringPrepare?.(); if (fixture.recordWorkspace) fixture.actions.push("prepare-workspace"); return { dir: directory, branch: `nona/issue-${n}`, base: "main" }; },
   workspaceHead: async () => fixture.prs[0].headRefOid,
-  removeWorkspace: async (_ws: any, _head?: string, guard?: () => Promise<void>) => { fixture.beforeCleanup?.(); await guard?.(); fixture.workspaceEvents?.push("remove"); }, commitsAhead: async () => 0, changedFiles: async () => [], diffStat: async () => "",
+  removeWorkspace: async (_ws: any, _head?: string, guard?: () => Promise<void>) => {
+    fixture.beforeCleanup?.(); await guard?.();
+    if (!fixture.cleanupOutcome && _head) fixture.workspaceEvents?.push("remove");
+    return { kind: fixture.cleanupOutcome ?? (_head ? "removed" : "retained"), reason: "fixture evidence receipt", requestedPath: _ws.dir,
+      verifiedPath: _ws.dir, removalAttempted: !!_head && fixture.cleanupOutcome !== "retained", receiptVerified: true, receiptPath: "fixture-receipt", archivePath: _head ? "fixture-archive" : undefined };
+  }, commitsAhead: async () => 0, changedFiles: async () => [], diffStat: async () => "",
   push: async (_ws: any, guard?: () => Promise<void>, fastForwardOnly?: boolean) => {
     if (guard) { assert.equal(fastForwardOnly, true); await guard(); }
     if (fixture.pushError) throw new Error("publication failed");
@@ -1146,6 +1152,25 @@ test.after(() => {
 });
 
 for (const kind of ["conflicts", "ci-fix"] as const) {
+  for (const outcome of ["retained", "unknown"] as const) test(`private70 ${kind} published success reports ${outcome} cleanup separately`, async () => {
+    observedMaintenance();
+    fixture.prs[0].mergeable = kind === "conflicts" ? "CONFLICTING" : "MERGEABLE";
+    fixture.cleanupOutcome = outcome; logMessages.length = 0;
+    const [job] = await releases.maintainPRs(() => false, ctx); await job.run();
+    assert.ok(logMessages.some(s => s.includes(`cleanup ${outcome}`)), "publication must report cleanup uncertainty separately");
+    assert.ok(!fixture.actions.some(s => s.startsWith("failed:")));
+    assert.equal(stillClaimed(), false);
+    assert.ok(fixture.actions.includes("push"));
+  });
+  test(`private70 ${kind} keeps original implementation error identity/message/stack`, async () => {
+    observedMaintenance();
+    fixture.prs[0].mergeable = kind === "conflicts" ? "CONFLICTING" : "MERGEABLE";
+    const original = new Error("original exact failure bytes");
+    const message = original.message, stack = original.stack;
+    fixture.duringAgent = async () => { throw original; };
+    const [job] = await releases.maintainPRs(() => false, ctx);
+    await assert.rejects(job.run(), e => { assert.equal(e, original); assert.equal(original.message, message); assert.equal(original.stack, stack); return true; });
+  });
   test(`${kind} acquires a fresh owned claim before workspace preparation or agent work`, async () => {
     fixture.release = null;
     fixture.recordWorkspace = true;
@@ -1314,7 +1339,12 @@ for (const [name, alter] of [
         assert.deepEqual(fixture.workspaceEvents, ["prepare", "commit", "remove"]);
         return;
       }
-      await assert.rejects(job.run(), /maintenance held|live target read unavailable/);
+      if (phase === "cleanup") {
+        logMessages.length = 0;
+        await job.run();
+        assert.ok(logMessages.some(s => /cleanup observation unknown.*maintenance held|cleanup observation unknown.*live target read unavailable/.test(s)));
+        assert.ok(!fixture.actions.some(s => s.startsWith("failed:")), "published success is not rewritten as failure");
+      } else await assert.rejects(job.run(), /maintenance held|live target read unavailable/);
       assert.ok(!fixture.workspaceEvents!.includes("remove"));
       if (["initial", "comment", "claim-label"].includes(phase)) {
         assert.deepEqual(fixture.workspaceEvents, []);

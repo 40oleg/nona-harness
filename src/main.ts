@@ -1,9 +1,10 @@
 import { constants as osConstants, hostname, setPriority } from "node:os";
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { NETWORK_TEXT, type AuthMode } from "./agent.js";
 import { config, labels } from "./config.js";
-import { commitsAhead, createWorkspace, diffStat, ensureClone, removeWorkspace, type Workspace } from "./git.js";
+import { baseHead, commitsAhead, createWorkspace, diffStat, ensureClone, removeWorkspace, workspaceHead, type Workspace } from "./git.js";
 import * as gh from "./github.js";
 import { activity, fmtDuration, forIssue, log, logDir, setPhase } from "./log.js";
 import { MODEL } from "./models.js";
@@ -58,6 +59,45 @@ function onRateLimit(resetsAt?: number): void {
   }
 }
 
+/** Cleanup-only ordinary completion observation. This has no maintenance nonce/event
+ * proof and is not an atomic cross-host claim. Missing/stale/foreign data holds work. */
+async function ordinaryCompletion(issue: gh.Issue, ws: Workspace, prUrl: string, head: string, terminalAt: number): Promise<void> {
+  if (shutdown.signal.aborted) throw new Error("shutdown before workspace cleanup");
+  const url = new URL(prUrl);
+  const match = /^\/([^/]+)\/([^/]+)\/pull\/([1-9]\d*)\/?$/.exec(url.pathname);
+  if (url.protocol !== "https:" || url.hostname !== "github.com" || url.port || url.username || url.password || url.search || url.hash ||
+      !match || `${match[1]}/${match[2]}`.toLowerCase() !== config.repo.toLowerCase()) throw new Error("Unverified publication URL");
+  const pr = await gh.maintenanceAPI(`repos/${config.repo}/pulls/${match[3]}`);
+  const remote = await baseHead(ws.branch);
+  const current = await currentVersion();
+  const fresh = await gh.getIssue(issue.number);
+  const status = await gh.readStatus(issue.number);
+  const pages = await gh.maintenanceAPI("--paginate", "--slurp", `repos/${config.repo}/issues/${issue.number}/comments?per_page=100`);
+  if (!Array.isArray(pages) || !pages.length || !pages.every(Array.isArray)) throw new Error("Unknown completion comment inventory");
+  for (const c of pages.flat()) {
+    if (typeof c?.body !== "string") throw new Error("Unknown completion comment metadata");
+    for (const marker of ["<!-- nona-status ", "<!-- nona-maintenance "]) {
+      if (!c.body.includes(marker.trim())) continue;
+      const tail = c.body.slice(c.body.indexOf(marker) + marker.length);
+      let state: unknown;
+      try { state = JSON.parse(tail.slice(0, tail.indexOf(" -->"))).state; } catch { throw new Error("Unknown foreign completion status"); }
+      if (!["done", "failed", "released"].includes(String(state))) throw new Error("Active or unknown foreign completion status");
+    }
+  }
+  const ts = Date.parse(status?.ts ?? "");
+  if (!unclaimedMaintenanceIssue(fresh, current) || fresh.number !== issue.number || !issue.milestone ||
+      fresh.milestone?.number !== issue.milestone.number || fresh.milestone?.title !== issue.milestone.title ||
+      !fresh.labels?.some(l => l.name === labels.done) || fresh.labels.some(l => l.name === labels.failed) ||
+      status?.state !== "done" || status.phase !== "finished" || status.host !== hostname() || status.pid !== process.pid ||
+      !Number.isFinite(ts) || ts < terminalAt || ts > Date.now() || status.note !== `PR: ${prUrl}` ||
+      pr?.number !== Number(match[3]) || pr.state !== "open" || pr.head?.ref !== ws.branch || pr.base?.ref !== ws.base ||
+      pr.head?.repo?.full_name?.toLowerCase() !== config.repo.toLowerCase() || pr.base?.repo?.full_name?.toLowerCase() !== config.repo.toLowerCase() ||
+      pr.head?.sha !== head || remote !== head || !/^[a-f\d]{40}$/i.test(pr.base?.sha ?? "")) throw new Error("Publication/ordinary completion readback missing, stale or changed");
+  if (shutdown.signal.aborted) throw new Error("shutdown during workspace cleanup observation");
+  ws.cleanupEvidence = { jobOutcome: "published", completion: { status, issue: fresh, pr, remote, terminalAt,
+    guard: "ordinary observation; weaker than maintenance nonce/event proof" } };
+}
+
 async function handle(issue: gh.Issue, base: string): Promise<void> {
   const ilog = forIssue(issue.number);
   const started = Date.now();
@@ -67,6 +107,9 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
   ilog.info(`start (${startedIn}): ${issue.title}`);
   let ws: Workspace | undefined;
   let claimed = false;
+  let prUrl: string | undefined;
+  let published: { terminalAt: number } | undefined;
+  let originalOutcome: unknown = { kind: "setup" };
   try {
     // Refusal or partial preparation must not create a working/blocked claim. In
     // particular, retained work is never removed just to make a queued issue runnable.
@@ -95,12 +138,18 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
       return;
     }
     ilog.info(`diff:\n${await diffStat(ws)}`);
-    const prUrl = await publishPR(issue, ws, base, out, ilog);
+    prUrl = await publishPR(issue, ws, base, out, ilog);
+    const terminalAt = Date.now();
     await gh.markDone(issue, prUrl);
+    published = { terminalAt };
+    originalOutcome = { kind: "published", prUrl };
     doneCount++;
     ilog.info(`✔ ${out.draft ? "draft " : ""}PR ${prUrl}`);
   } catch (e: any) {
-    if (!claimed) {
+    originalOutcome = { kind: prUrl ? "published-terminal-unverified" : "failed-or-aborted", name: e.name, message: e.message, stack: e.stack, stop: e.stop, resetsAt: e.resetsAt };
+    if (prUrl) {
+      ilog.warn(`published ${prUrl}; terminal delivery unverified: ${e.message}; workspace retained`);
+    } else if (!claimed) {
       // A failed claim call may have delivered some mutations. Without verified
       // ownership, neither generic terminal helpers nor workspace deletion are safe.
       failedCount++;
@@ -132,7 +181,19 @@ async function handle(issue: gh.Issue, base: string): Promise<void> {
     ilog.info(`finished in ${fmtDuration(Date.now() - started)}, ${startedIn === "codex" ? "cost unreported" : "cost $" + (a?.costUsd ?? 0).toFixed(2)}`);
     activity.delete(issue.number);
     preparing.delete(issue.number);
-    if (ws && claimed) await removeWorkspace(ws);
+    if (ws && (claimed || existsSync(ws.dir))) {
+      try {
+        ws.cleanupEvidence = { jobOutcome: published ? "published" : "unpublished-or-uncertain", completion: originalOutcome };
+        // publishPR may have committed a CI-label refresh. Capture only AFTER it
+        // and markDone; a cleanup failure never becomes a second failed job.
+        const head = published ? await workspaceHead(ws) : undefined;
+        const cleanup = await removeWorkspace(ws, head, published ? () => ordinaryCompletion(issue, ws!, prUrl!, head!, published!.terminalAt) : undefined);
+        const message = `workspace cleanup ${cleanup.kind}: ${cleanup.reason}; path ${cleanup.verifiedPath ?? cleanup.requestedPath}; receipt ${cleanup.receiptPath ?? "unverified"}; archive ${cleanup.archivePath ?? "none verified"}`;
+        if (cleanup.kind === "removed" && cleanup.receiptVerified) ilog.info(message); else ilog.warn(message);
+      } catch (error) {
+        ilog.warn(`workspace cleanup observation unknown at ${ws.dir}: ${String((error as Error).message)}`);
+      }
+    }
   }
 }
 

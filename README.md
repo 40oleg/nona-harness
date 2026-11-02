@@ -252,6 +252,32 @@ normal priority and concurrency 1; full Windows/Linux validation runs in hosted 
 
 ## Layout
 
+Clean published workspaces are removed only after a verified local evidence archive
+and final publication/completion observations. Ignored files (including dependencies)
+and untracked diagnostic `work/` files are inventoried explicitly; ordinary Git status
+does not detect ignored evidence. Archives and read-back receipts live outside the
+worktrees at `NONA_WORKDIR/repos/<owner>__<name>/evidence/<attempt>/`, alongside an exact
+path/size/SHA256 manifest and internal file-link metadata. Defaults are 512 MiB total,
+10,000 entries, 384 MiB per file and a 60-second observation budget. Payload hashing,
+copying and readback use sequential chunks of at most 64 KiB without whole-file buffers.
+The real installed dependency capacity test runs only when both `GITHUB_ACTIONS=true`
+and `RUNNER_ENVIRONMENT=github-hosted`; other environments skip before dependency access.
+It uses read-only installed dependencies and an external disposable archive, reporting
+compact proof without uploading payloads. Windows/Linux capacity and full validation
+remain hosted acceptance requirements.
+
+Failure, abort, setup uncertainty, dirty/index/merge state, unpublished product files,
+unsafe paths, changed sources, failed readback or exceeded limits retain the workspace
+for explicit coordinator preservation/resumption. Successful archival frees the fixed
+issue directory for later conflict/CI maintenance. Removal errors after dispatch are
+reported as unknown, with any verified archive location; they are never blindly retried.
+Cleanup warnings do not rewrite publication success or the original implementation error.
+
+Ordinary completion readback is weaker than maintenance's nonce/comment/event proof.
+Filesystem hashing and GitHub observations are not atomic against external writers or
+other hosts. This preserves bytes still present at cleanup; it cannot recover previously
+lost logs or protect evidence deleted by earlier reset/clean steps.
+
 ```
 src/main.ts      loop, concurrency, heartbeat, credits → subscription switch
 src/pipeline.ts  plan → implement steps → review/fix; builds the PR body
