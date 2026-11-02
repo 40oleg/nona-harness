@@ -81,9 +81,27 @@ test("private70 real installed dependency capacity and verified archive (hosted 
     // identity checks, observed-result receipt. Never dispatch real removal.
     await archive.record({ ...outcome, reason: "cleanup not verified", receiptVerified: false, archivePath: undefined });
     const items = await inventory();
-    assert.ok(items.some(e => e.path.startsWith("@anthropic-ai/claude-agent-sdk/")), "actual npm-ci dependency installation required");
     const total = items.reduce((n, e) => n + e.size, 0), maximum = Math.max(...items.map(e => e.size));
-    assert.ok(total > 0 && total <= archiveLimits.bytes); assert.ok(maximum <= archiveLimits.fileBytes);
+    // Bounded metadata only, before assertions: this measurement is not an archive proof.
+    const sdkPackagePaths = [...new Set(items.flatMap(e => {
+      const match = e.path.match(/^(@anthropic-ai\/claude-agent-sdk(?:-[^/]+)?)\//);
+      return match ? [match[1]] : [];
+    }))].sort();
+    console.log(JSON.stringify({ measurement: "private70-installed-dependency-inventory", platform: process.platform, arch: process.arch,
+      entries: items.length, bytes: total, maximumFileBytes: maximum, links: items.filter(e => e.link !== undefined).length,
+      limits: archiveLimits, sdkPackageCount: sdkPackagePaths.length, sdkPackagesOmitted: Math.max(0, sdkPackagePaths.length - 16),
+      sdkPackages: sdkPackagePaths.slice(0, 16).map(path => {
+        const entries = items.filter(e => e.path.startsWith(`${path}/`));
+        return { path: path.slice(0, 240), pathTruncated: path.length > 240,
+          entries: entries.length, bytes: entries.reduce((n, e) => n + e.size, 0) };
+      }),
+      largestFiles: items.filter(e => e.link === undefined).sort((a, b) => b.size - a.size || a.path.localeCompare(b.path)).slice(0, 5)
+        .map(e => ({ path: e.path.slice(0, 240), pathTruncated: e.path.length > 240, bytes: e.size })) }));
+    assert.ok(items.some(e => e.path.startsWith("@anthropic-ai/claude-agent-sdk/")), "actual npm-ci dependency installation required");
+    assert.ok(total > 0 && total <= archiveLimits.bytes,
+      `installed dependency bytes=${total}, maximumFileBytes=${maximum}; require 0 < bytes <= ${archiveLimits.bytes}, maximumFileBytes <= ${archiveLimits.fileBytes}`);
+    assert.ok(maximum <= archiveLimits.fileBytes,
+      `installed dependency maximumFileBytes=${maximum}, bytes=${total}; limits fileBytes=${archiveLimits.fileBytes}, bytes=${archiveLimits.bytes}`);
     await archive.archive(items.map(e => e.path));
     const manifestPath = join(archive.archivePath, "manifest.json");
     const manifestBytes = await readFile(manifestPath);
