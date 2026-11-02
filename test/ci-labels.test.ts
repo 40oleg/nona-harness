@@ -39,8 +39,74 @@ test("a declaration requests only the named CI label", () => {
   assert.deepEqual(classify("Required PR labels: full-ci-notes and gc-stress-report."), []);
   assert.deepEqual(classify("Required PR labels: bug, complex. Previous runs used full-ci and gc-stress."), []);
 });
-test("file-based CI requirements retain their existing independent behavior", () => {
+test("backend and shared runtime paths independently require their CI labels", () => {
   assert.deepEqual(classify("", ["src/backend/arm64/operations.ts"]), ["full-ci"]);
-  assert.deepEqual(classify("", ["src/runtime/gc.ts"]), ["gc-stress"]);
+  assert.deepEqual(classify("", ["src/runtime/gc.ts"]), ["full-ci", "gc-stress"]);
   assert.deepEqual(classify("Required PR labels: full-ci.", ["src/runtime/gc.ts"]), ["full-ci", "gc-stress"]);
 });
+
+for (const body of [
+  "",
+  "Public Nona PR #639 changed src/lib/runtime/process.js but was created with only bug and complex; full-ci and gc-stress were absent until the coordinator repaired and read back the metadata.",
+  "Do not apply required full-ci and gc-stress PR labels.",
+]) {
+  test(`shared process prelude requires both CI labels independently of prose: ${body}`, () => {
+    assert.deepEqual(classify(body, ["src/lib/runtime/process.js"]), ["full-ci", "gc-stress"]);
+  });
+}
+
+for (const path of ["src/lib/modules/assert.js", "src/runtime/value.ts", "src/runtime/abi.ts"]) {
+  test(`shared emitted runtime requires both CI labels: ${path}`, () => {
+    assert.deepEqual(classify("", [path]), ["full-ci", "gc-stress"]);
+  });
+}
+
+for (const path of [
+  "src/lib/runtime.js",
+  "src/lib/runtime-extra/process.js",
+  "src/lib/module/assert.js",
+  "src/lib/modules-extra/assert.js",
+  "src/runtime.ts",
+  "src/runtime-extra/value.ts",
+  "src/compiler/value.ts",
+  "src/lib/helpers.js",
+  "docs/src/lib/runtime/process.js",
+  "docs/src/lib/modules/assert.js",
+  "docs/src/runtime/gc.ts",
+  "test/src/lib/runtime/process.js",
+  "tests/src/lib/modules/assert.js",
+  "tests/src/runtime/gc.ts",
+  "README.md",
+]) {
+  test(`non-runtime or lookalike path does not require CI labels: ${path}`, () => {
+    assert.deepEqual(classify("", [path]), []);
+  });
+}
+
+for (const path of ["src/lib/runtime/process.js", "src/lib/modules/assert.js", "src/runtime/value.ts"]) {
+  test(`one shared runtime path among mixed changes requires both labels once: ${path}`, () => {
+    assert.deepEqual(classify("", ["README.md", "src/backend/arm64/operations.ts", path, "test/diagnostic.test.ts", path]),
+      ["full-ci", "gc-stress"]);
+  });
+}
+
+for (const path of [
+  "src/backend/bsd/operations.ts",
+  "src/backend/darwin/operations.ts",
+  "src/backend/macho/operations.ts",
+  "src/loader.ts",
+  "scripts/bootstrap-selfhost.mjs",
+  "scripts/verify-selfhost.mjs",
+  "scripts/native-cli-smoke.mjs",
+  "scripts/package-native-cli.mjs",
+  "tests/selfhost-smoke.ts",
+  ".github/workflows/self-hosting.yml",
+  ".github/workflows/native-platforms.yml",
+  ".github/workflows/release.yml",
+  "package.json",
+  "package-lock.json",
+]) {
+  test(`existing platform, loader, selfhost and packaging requirement stays full-ci only: ${path}`, () => {
+    assert.deepEqual(classify("", [path]), ["full-ci"]);
+  });
+}
