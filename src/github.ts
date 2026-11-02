@@ -202,8 +202,9 @@ const PR_LABELS = new Set(["bug", "enhancement", "documentation", "complex"]);
  * CI labels a pull request needs (AGENTS.md, #353, #372): `full-ci` when it touches code
  * generation or runtime of a target other than linux-x64/win32-x64, the loaders, self-hosting
  * or packaging, or when its issue asks for the label; `gc-stress` when it touches the collector,
- * allocation or GC roots, or its issue asks for it. Without them the platform suites never run on
- * the PR and a fix for a red `main` merges untested.
+ * allocation or GC roots, or its issue asks for it. Shared emitted runtime and module preludes
+ * require both labels on every target. Without them the platform suites never run on the PR
+ * and a fix for a red `main` merges untested.
  */
 export function ciLabels(issue: Issue, files: string[]): string[] {
   const text = `${issue.title}\n${issue.body ?? ""}`;
@@ -223,9 +224,10 @@ export function ciLabels(issue: Issue, files: string[]): string[] {
   const asks = (label: string) => requested.has(label) || new RegExp("`" + label + "`|\\b" + label + " label", "i").test(text);
   const fullCi = /^(src\/backend\/(arm64|bsd|darwin|macho)\/|src\/.*loader|scripts\/(bootstrap-selfhost|verify-selfhost|native-cli-smoke|package-native-cli)|tests\/selfhost-|\.github\/workflows\/(self-hosting|native-platforms|release)\.yml|package(-lock)?\.json$)/;
   const gcStress = /^src\/runtime\/(gc|memory|heap-layout|roots?|alloc[a-z-]*)\.ts$/;
+  const sharedRuntime = files.some((f) => /^src\/(lib\/(runtime|modules)|runtime)\//.test(f));
   const out: string[] = [];
-  if (asks("full-ci") || files.some((f) => fullCi.test(f))) out.push("full-ci");
-  if (asks("gc-stress") || files.some((f) => gcStress.test(f))) out.push("gc-stress");
+  if (sharedRuntime || asks("full-ci") || files.some((f) => fullCi.test(f))) out.push("full-ci");
+  if (sharedRuntime || asks("gc-stress") || files.some((f) => gcStress.test(f))) out.push("gc-stress");
   return out;
 }
 
