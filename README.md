@@ -78,6 +78,8 @@ NONA_CLAIM_LABEL=blocked
 NONA_GIT_AUTHOR=helgus <oleg.merkulov701@gmail.com>
 ```
 
+For `40oleg/nona`, startup requires `NONA_ADOPT_VERSION_ISSUES=false`, as set in `repos/40oleg__nona.env`. The owner applies `nona-agent` to authorize ready tasks; keep umbrellas and tasks waiting on unmerged dependencies out of the queue. Use `blocked` only for an actual worker claim. Before starting or restarting an older installation, update its per-repository settings or put `NONA_ADOPT_VERSION_ISSUES=false` in its existing `.env`. Process environment overrides `.env`, which overrides per-repository settings, so any existing `true` override must also be changed to `false` for Nona. The generic adoption default for other repositories remains `true`.
+
 ## Crash recovery
 
 While an issue is being worked on, the harness keeps one **status comment** on it (edited in place, so no notification spam): state, phase, model, host and the time of the last update. It is refreshed every `NONA_GH_HEARTBEAT` minutes (30). After every step the branch `nona/issue-N` is pushed, so finished work survives a crash.
@@ -229,7 +231,7 @@ normal priority and concurrency 1; full Windows/Linux validation runs in hosted 
 | `NONA_MERGE_METHOD`     | `squash`       | `squash` \| `merge` \| `rebase` (falls back to what the repo allows) |
 | `NONA_CI_FIX_ATTEMPTS`  | `0`            | agent attempts to fix failing CI before giving up; `0` = keep fixing until green (sonnet first, then opus) |
 | `NONA_NO_CI_WAIT`       | `10`           | legacy name for the grace period after a push while checks may describe the old head; never permits merging without CI |
-| `NONA_ADOPT_VERSION_ISSUES` | `true`   | issues of the current version without the harness label (trusted author, nobody on them) get it and are worked on |
+| `NONA_ADOPT_VERSION_ISSUES` | `true`   | issues of the current version without the harness label (trusted author, nobody on them) get it and are worked on; Nona per-repo default: `false` (see Per-repository settings) |
 | `NONA_FOREIGN_STALE_HOURS` | `12`      | deprecated compatibility setting; claimed blockers stay in their milestone regardless of age |
 | `NONA_WORK_AHEAD`       | `0`            | strict serial releases; any nonzero or invalid value rejects startup |
 | `NONA_RELEASE_ENFORCEMENT_FLOOR` | `v0.0.0` | evidence threshold; when explicitly configured, also the first known release anchor; Nona settings use `v0.34.0` |
