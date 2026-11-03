@@ -287,7 +287,7 @@ for (const mutation of ["own-update", "modified", "linked", "replaced"]) test(`p
   else { await assert.rejects(archive.record({ ...outcome, reason: "must not overwrite" }), /receipt|identity/i); assert.deepEqual(readFileSync(archive.receiptPath), expected); }
 });
 test("private70 exact production bounds and tiny injected byte/file/entry/time boundaries", async () => {
-  assert.deepEqual(archiveLimits, { bytes: 536870912, entries: 10000, fileBytes: 402653184, ms: 60000 });
+  assert.deepEqual(archiveLimits, { bytes: 805306368, entries: 10000, fileBytes: 402653184, ms: 60000 });
   const one = "work/tiny"; writeFileSync(join(ws.dir, one), "1234");
   const make = (limits: typeof archiveLimits, attempt?: string) => evidenceReceipt({ workspace: ws.dir, repositoryRoot: repo, repository: "40oleg/archive-fixture", issue: 70, jobOutcome: "published", attempt }, limits);
   const exact = await make({ bytes: 4, entries: 1, fileBytes: 4, ms: 60000 }); await exact.archive([one]);
@@ -315,11 +315,16 @@ function wrapHandle(handle: filesystem.FileHandle, methods: Record<string, unkno
     const value = Reflect.get(target, key, target); return typeof value === "function" ? value.bind(target) : value;
   } });
 }
-test("private70 capacity defaults fit measured installed metadata without reading dependencies", () => {
-  assert.ok(archiveLimits.bytes >= 343923554, "normal installed total must fit default archive");
-  assert.ok(archiveLimits.fileBytes >= 269231264, "normal installed largest regular file must fit");
-  assert.equal(archiveLimits.bytes, 536870912); assert.equal(archiveLimits.fileBytes, 402653184);
-  assert.equal(archiveLimits.entries, 10000); assert.equal(archiveLimits.ms, 60000);
+// Numeric observations only: Linux run 41505487716/job 125483602101 at fff592f4;
+// prior Windows metadata is a fit control, not archive throughput acceptance.
+for (const measured of [
+  { platform: "Linux", bytes: 610130574, maximumFileBytes: 265342136 },
+  { platform: "Windows", bytes: 343923554, maximumFileBytes: 269231264 },
+]) test(`private70 capacity defaults fit recorded ${measured.platform} installed metadata without reading dependencies`, () => {
+  assert.ok(measured.bytes <= archiveLimits.bytes,
+    `${measured.platform} recorded total ${measured.bytes} must fit default ${archiveLimits.bytes}`);
+  assert.ok(measured.maximumFileBytes <= archiveLimits.fileBytes,
+    `${measured.platform} recorded largest file ${measured.maximumFileBytes} must fit default ${archiveLimits.fileBytes}`);
 });
 test("private70 capacity streaming forbids whole-payload accumulation in every archive pass", async () => {
   const expected = tinyPayload(); const other = "work/second.bin"; writeFileSync(join(ws.dir, other), "second payload");

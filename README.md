@@ -257,7 +257,7 @@ and final publication/completion observations. Ignored files (including dependen
 and untracked diagnostic `work/` files are inventoried explicitly; ordinary Git status
 does not detect ignored evidence. Archives and read-back receipts live outside the
 worktrees at `NONA_WORKDIR/repos/<owner>__<name>/evidence/<attempt>/`, alongside an exact
-path/size/SHA256 manifest and internal file-link metadata. Defaults are 512 MiB total,
+path/size/SHA256 manifest and internal file-link metadata. Defaults are 768 MiB total,
 10,000 entries, 384 MiB per file and a 60-second observation budget. Payload hashing,
 copying and readback use sequential chunks of at most 64 KiB without whole-file buffers.
 The real installed dependency capacity test runs only when both `GITHUB_ACTIONS=true`

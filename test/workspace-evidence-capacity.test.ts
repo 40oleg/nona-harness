@@ -63,7 +63,7 @@ test("private70 real installed dependency capacity and verified archive (hosted 
     }
   }
   await preflight();
-  assert.deepEqual(archiveLimits, { bytes: 536870912, fileBytes: 402653184, entries: 10000, ms: 60000 });
+  assert.deepEqual(archiveLimits, { bytes: 805306368, fileBytes: 402653184, entries: 10000, ms: 60000 });
   const temp = await realpath(tmpdir());
   const owned = await mkdtemp(join(temp, "private70-hosted-capacity-"));
   const ownedIdentity = await lstat(owned);

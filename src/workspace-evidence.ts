@@ -3,7 +3,7 @@ import { lstat, mkdir, open, readFile, readlink, realpath } from "node:fs/promis
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export interface ArchiveLimits { readonly bytes: number; readonly entries: number; readonly fileBytes: number; readonly ms: number }
-export const archiveLimits: ArchiveLimits = Object.freeze({ bytes: 512 * 1024 * 1024, entries: 10000, fileBytes: 384 * 1024 * 1024, ms: 60000 });
+export const archiveLimits: ArchiveLimits = Object.freeze({ bytes: 768 * 1024 * 1024, entries: 10000, fileBytes: 384 * 1024 * 1024, ms: 60000 });
 export interface CleanupOutcome {
   kind: "removed" | "retained" | "unknown";
   reason: string;
