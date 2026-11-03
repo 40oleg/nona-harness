@@ -1,0 +1,194 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import { test } from "node:test";
+import { runInNewContext } from "node:vm";
+
+// Read, erase types and evaluate real function bodies in a closed VM. Never import
+// main/config/provider/SDK, install process handlers, or launch a real controller.
+function source(name: string): string {
+  return stripTypeScriptTypes(readFileSync(new URL(`../src/${name}.ts`, import.meta.url), "utf8")
+    .replace(/^import .*;\r?$/gm, ""), { mode: "strip" });
+}
+const mainSource = source("main").split("// Anything that escapes the normal flow")[0];
+const githubSource = source("github").replace(/^export /gm, "");
+const now = Date.parse("2026-11-03T20:14:00Z");
+const fresh = "2026-11-03T20:13:00Z";
+const old = "2000-01-01T00:00:00Z";
+
+function fixture(body?: string, owned = false, outcome = "success") {
+  const issue = { number: 73, title: "fixture", body: "", url: "https://example.test/issues/73",
+    author: { login: "owner" }, state: "OPEN", assignees: [],
+    milestone: { number: 1, title: "v0.1.0" },
+    labels: ["nona-agent", "bug", "keep", ...(owned ? [] : ["nona-agent:wip", "blocked"])].map(name => ({ name })) };
+  const comments = [{ id: 1, body: "unrelated comment\r\nkeep bytes" },
+    ...(body === undefined ? [] : [{ id: 2, body }])];
+  const writes: string[][] = [], messages: string[] = [], probes: number[] = [];
+  let pipelineRuns = 0, removed = 0, queueScans = 0, wipScans = 0;
+  let api: any;
+  const config = { repo: "fixture/private", label: "nona-agent", claimLabel: "blocked",
+    provider: "codex", auth: "auto", maxParallel: 1, staleMin: 75,
+    autoRelease: false, ghHeartbeatMin: 30, priority: "normal", preventSleep: false };
+  const labels = { wip: "nona-agent:wip", done: "nona-agent:done", failed: "nona-agent:failed" };
+  const sh = async (command: string, args: string[]) => {
+    assert.equal(command, "gh");
+    const path = args.find(a => a.startsWith("repos/")) ?? "";
+    if (args[0] === "api" && path.includes("comments?")) {
+      return comments.filter(c => c.body.includes("<!-- nona-status")).map(c => JSON.stringify(c)).join("\n");
+    }
+    if (args[0] === "api" && (args.includes("PATCH") || args.includes("POST"))) {
+      writes.push([...args]);
+      const text = args.find(a => a.startsWith("body="))!.slice(5);
+      if (args.includes("PATCH")) comments.find(c => c.id === Number(path.split("/").pop()))!.body = text;
+      else comments.push({ id: 3, body: text });
+      return "3";
+    }
+    if (args[0] === "issue" && args[1] === "list") {
+      if (args.includes("--search")) { queueScans++; return JSON.stringify(owned && !pipelineRuns ? [issue] : []); }
+      wipScans++;
+      return JSON.stringify(issue.labels.some(l => l.name === labels.wip) ? [issue] : []);
+    }
+    if (args[0] === "issue" && args[1] === "view") return JSON.stringify(issue);
+    if (args[0] === "issue" && args[1] === "edit") {
+      writes.push([...args]);
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === "--remove-label") { const name = args[++i]; issue.labels = issue.labels.filter(l => l.name !== name); }
+        else if (args[i] === "--add-label") issue.labels.push({ name: args[++i] });
+      }
+      return "";
+    }
+    if (args[0] === "issue" && ["close", "comment"].includes(args[1])) {
+      writes.push([...args]); if (args[1] === "close") issue.state = "CLOSED";
+      return "";
+    }
+    throw new Error(`unexpected gh boundary: ${args.join(" ")}`);
+  };
+  const activity = new Map<number, any>();
+  class FixedDate extends Date {
+    constructor(value: string | number = now) { super(value); }
+    static now() { return now; }
+  }
+  const context = {
+    Date: FixedDate, AbortController, config, labels, sh, hostname: () => "this-host",
+    process: { pid: 7300, argv: ["--once"], env: {}, platform: "fixture",
+      kill: (pid: number) => { probes.push(pid); throw Object.assign(new Error("dead"), { code: "ESRCH" }); },
+      once: () => { throw new Error("real signal handlers forbidden in this fixture"); } },
+    activity, MODEL: {}, NETWORK_TEXT: /network error/,
+    logDir: "fixture", fmtDuration: () => "old", log: (_level: string, _scope: string, text: string) => messages.push(text),
+    forIssue: () => ({ info: (s: string) => messages.push(s), warn: (s: string) => messages.push(s), error: (s: string) => messages.push(s) }),
+    setPhase: (n: number, phase: string) => activity.set(n, { issue: n, phase, startedAt: now, lastEventAt: now, costUsd: 0 }),
+    currentVersion: async () => "v0.1.0", maintainPRs: async () => [],
+    tendCurrentVersion: async () => {}, ensureMilestone: async () => {}, releaseGate: async () => true,
+    unclaimedMaintenanceIssue: (i: typeof issue) => !i.labels.some(l => [labels.wip, "blocked"].includes(l.name)),
+    createWorkspace: async () => ({ dir: "fixture", branch: "fixture" }),
+    removeWorkspace: async () => { removed++; }, commitsAhead: async () => 0,
+    StopError: class extends Error {},
+    runPipeline: async () => {
+      pipelineRuns++;
+      // Exercise the actual recovery entrypoint and heartbeat while this job is
+      // locally running: neither may release it; its own heartbeat still works.
+      await api.recoverStale("v0.1.0");
+      await api.githubHeartbeat();
+      if (outcome === "shutdown") { api.shutdown.abort(); throw new Error("fixture stopped"); }
+      if (outcome === "failure") throw new Error("fixture pipeline failed");
+      return { noChangesNeeded: true, body: "verified fixture" };
+    },
+  };
+  const gh: any = runInNewContext(`(() => { ${githubSource}; return {
+    listWip, readStatus, release, claim, updateStatus, markDone, markFailed,
+    closeVerified, getIssue, listFreeIssues
+  }; })()`, context);
+  gh.isAuthorized = async () => ({ ok: true });
+  api = runInNewContext(`(() => { ${mainSource}; return {
+    recoverStale, tick, handle, githubHeartbeat, main, running, setupHolds, shutdown
+  }; })()`, { ...context, gh });
+  return { api, issue, comments, writes, messages, probes, gh,
+    counts: () => ({ pipelineRuns, removed, queueScans, wipScans }) };
+}
+const status = (data: object) => `<!-- nona-status ${JSON.stringify(data)} -->`;
+
+// Reintroducing gh.release (or any status/label write) in recovery must fail
+// these tests, even when worker metadata appears stale or locally recognizable.
+const cases: [string, string | undefined][] = [
+  ["missing status", undefined],
+  ["malformed status", '<!-- nona-status {"state":broken} -->'],
+  ["old working status", status({ state: "working", ts: old, host: "foreign", pid: 17 })],
+  ["fresh foreign worker", status({ state: "working", ts: fresh, host: "foreign", pid: 17 })],
+  ["same-host dead PID", status({ state: "working", ts: fresh, host: "this-host", pid: 17 })],
+  ["same-host current PID", status({ state: "working", ts: fresh, host: "this-host", pid: 7300 })],
+  ["missing timestamp", status({ state: "working", host: "foreign", pid: 17 })],
+  ["malformed timestamp", status({ state: "working", ts: "invalid", host: "this-host", pid: 17 })],
+  ["inconsistent worker metadata", status({ state: "working", ts: old, host: 123, pid: "7300" })],
+  ["terminal status with WIP labels", status({ state: "released", ts: old, host: "this-host", pid: 7300 })],
+];
+for (const [name, body] of cases) {
+  test(`actual recovery poll observes ${name} without taking ownership`, async () => {
+    const f = fixture(body);
+    const before = JSON.stringify([f.issue, f.comments]);
+    await f.api.tick("main");
+    await f.api.tick("main");
+    assert.deepEqual(f.writes, [], "pre-existing claim must never be released or have labels/status rewritten");
+    assert.equal(JSON.stringify([f.issue, f.comments]), before);
+    assert.equal(f.counts().pipelineRuns, 0, "pre-existing worker must not be taken over");
+    assert.deepEqual(f.probes, [], "PID liveness is not ownership evidence");
+    assert.equal(f.counts().wipScans, 2, "exercise real repeated poll recovery");
+    assert.ok(f.messages.some(s => /operator.*ownership verification/i.test(s)), "explain the explicit operator requirement");
+  });
+}
+
+test("startup reports observation and completes its first recovery scan without mutation", async () => {
+  const f = fixture();
+  // All startup effects are fake: no real handlers, intervals, clone or GH call.
+  // Reuse the exact startup body in a fresh closed VM with its entrypoint exposed.
+  const startup = mainSource.slice(mainSource.indexOf("async function main()"));
+  const run = runInNewContext(`(() => { ${startup}; return main; })()`, {
+    config: { ghHeartbeatMin: 30, maxParallel: 1 }, process: { env: {}, once: () => {} },
+    lowerPriority: () => {}, preventSleep: () => {}, mode: "codex", MODEL: {}, logDir: "fixture",
+    log: (_l: string, _s: string, text: string) => f.messages.push(text),
+    gh: { trustedUsers: async () => new Set(), ensureLabels: async () => {}, defaultBranch: async () => "main" },
+    ensureClone: async () => {}, setInterval: () => 1, clearInterval: () => {},
+    heartbeat: () => {}, githubHeartbeat: () => {}, shutdown: new AbortController(),
+    tick: f.api.tick, once: true, running: new Map(), doneCount: 0, failedCount: 0,
+  });
+  await run();
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.counts().wipScans, 1);
+  const message = f.messages.find(s => s.startsWith("github status:"));
+  assert.match(message!, /operator.*ownership verification/i);
+  assert.doesNotMatch(message!, /are taken over/i);
+});
+
+test("recovery preserves milestone scope and local running/setup holds", async () => {
+  const f = fixture();
+  await f.api.recoverStale(undefined);
+  assert.equal(f.counts().wipScans, 0);
+  f.issue.milestone.title = "v0.2.0";
+  await f.api.recoverStale("v0.1.0");
+  f.issue.milestone.title = "v0.1.0";
+  f.api.running.set(73, Promise.resolve());
+  await f.api.recoverStale("v0.1.0");
+  f.api.running.clear(); f.api.setupHolds.add(73);
+  await f.api.recoverStale("v0.1.0");
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.messages, []);
+});
+
+for (const outcome of ["success", "failure", "shutdown"]) {
+  test(`current controller's verified claim retains ${outcome} finalization`, async () => {
+    const f = fixture(undefined, true, outcome);
+    await f.api.tick("main");
+    await Promise.all(f.api.running.values());
+    assert.equal(f.counts().pipelineRuns, 1);
+    assert.equal(f.counts().removed, 1);
+    assert.ok(f.writes.some(args => args.includes("--add-label") && args.includes("blocked")), "claim must be installed first");
+    assert.ok(f.writes.some(args => args.includes("--remove-label") && args.includes("blocked")), "owned finalization must release its claim");
+    assert.deepEqual(f.issue.labels.map(l => l.name), ["nona-agent", "bug", "keep",
+      ...(outcome === "shutdown" ? [] : [outcome === "success" ? "nona-agent:done" : "nona-agent:failed"])]);
+    assert.equal(f.issue.state, outcome === "success" ? "CLOSED" : "OPEN");
+    const final = await f.gh.readStatus(73);
+    assert.equal(final.state, outcome === "shutdown" ? "released" : outcome === "success" ? "done" : "failed");
+    assert.ok(f.writes.filter(args => args.includes("PATCH") || args.includes("POST")).length >= 3, "claim, owned heartbeat and final status remain active");
+    const claimBody = f.writes.find(args => args.includes("POST"))!.find(s => s.startsWith("body="))!;
+    assert.match(claimBody, /operator.*ownership verification/i, "working status must describe explicit recovery");
+  });
+}

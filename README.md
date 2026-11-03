@@ -85,11 +85,11 @@ For `40oleg/nona`, startup requires `NONA_ADOPT_VERSION_ISSUES=false`, as set in
 
 While an issue is being worked on, the harness keeps one **status comment** on it (edited in place, so no notification spam): state, phase, model, host and the time of the last update. It is refreshed every `NONA_GH_HEARTBEAT` minutes (30). After every step the branch `nona/issue-N` is pushed, so finished work survives a crash.
 
-On startup and on every poll the harness looks at current-milestone issues labelled `<label>:wip`; later and historical claims remain untouched. One is considered **abandoned** when its status is older than `NONA_STALE_AFTER` minutes (75), it has no status comment, or it was run on this machine by a process that no longer exists. Abandoned issues go back to the queue; the next run starts from the pushed branch and the planner decides: **continue** (keep the commits, plan only what is left) or **redo** (reset the branch, start over). If the earlier run had already opened the PR, it is reused. Version tending preserves other workers' claims and milestones regardless of age; their blockers must be resolved before release completion.
+On startup and on every poll the harness observes current-milestone issues labelled `<label>:wip` and reports pre-existing claims for **explicit operator ownership verification**. This scan never removes claim labels, rewrites status or takes over a worker. Missing, malformed or old status, host identity and PID liveness (including this controller's PID) do not prove ownership. `NONA_STALE_AFTER` does not authorize automatic recovery. An operator must verify ownership and resolve the previous worker before explicitly recovering its claim; restarting the harness alone leaves it intact. Later and historical claims remain untouched. Normal finalization of jobs successfully claimed by this controller is unchanged. Version tending preserves other workers' claims and milestones regardless of age; their blockers must be resolved before release completion.
 
 ## Running on your own machine
 
-Agents build and test the target repo locally. A full test suite (e.g. `node --test` over hundreds of files, which by default starts one process per CPU core) can eat all RAM and make the machine unusable. Defaults keep it in check: agents are told to run only relevant tests with at most `NONA_TEST_CONCURRENCY` workers and leave the full suite to CI, the harness and all its children run at below-normal priority, and `NONA_MAX_PARALLEL=1` is a good start on a laptop. Issues left `wip` by a killed harness are taken over (see Crash recovery).
+Agents build and test the target repo locally. A full test suite (e.g. `node --test` over hundreds of files, which by default starts one process per CPU core) can eat all RAM and make the machine unusable. Defaults keep it in check: agents are told to run only relevant tests with at most `NONA_TEST_CONCURRENCY` workers and leave the full suite to CI, the harness and all its children run at below-normal priority, and `NONA_MAX_PARALLEL=1` is a good start on a laptop. Issues left `wip` by a killed harness require explicit operator ownership verification before recovery (see Crash recovery).
 
 ## Requirements
 
@@ -139,7 +139,7 @@ On Windows, run it in the background with no console window:
 npm run bg                     # start hidden (npm run bg -- -Parallel 2 to override NONA_MAX_PARALLEL)
 npm run bg:status              # running? + last log lines
 npm run bg:restart             # e.g. after git pull
-npm run bg:stop                # stop the harness and its agents; wip issues are resumed on the next start
+npm run bg:stop                # stop the harness and its agents; leftover wip claims require operator verification
 npm run logs                   # follow the log
 ```
 
