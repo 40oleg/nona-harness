@@ -431,6 +431,16 @@ async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCt
   onClaim(claim);
   let ws: Workspace | undefined;
   let terminalAttempted = false;
+  const cleanup = async (head?: string, beforeRemove?: () => Promise<void>) => {
+    if (!ws) return;
+    try {
+      const result = await removeWorkspace(ws, head, beforeRemove);
+      const message = `workspace cleanup ${result.kind}: ${result.reason}; path ${result.verifiedPath ?? result.requestedPath}; receipt ${result.receiptPath ?? "unverified"}; archive ${result.archivePath ?? "none verified"}`;
+      if (result.kind === "removed" && result.receiptVerified) ilog.info(message); else ilog.warn(message);
+    } catch (error) {
+      ilog.warn(`workspace cleanup observation unknown at ${ws.dir}: ${String((error as Error).message)}`);
+    }
+  };
   const guard = async () => {
     if (ctx.signal.aborted) throw new Error("PR maintenance cancelled");
     const fresh = await claim.assertOwned();
@@ -505,7 +515,9 @@ ${rules}`);
     recentPush.set(n, Date.now());
     terminalAttempted = true;
     await claim.finish("done", `${kind}: pushed ${publishedHead}; waiting for CI. PR: ${pr.url}`);
-    await removeWorkspace(ws, publishedHead, async () => {
+    ws.cleanupEvidence = { jobOutcome: "published", completion: { kind, pr: pr.url, publishedHead,
+      provenance: claim.provenance, guard: "verified maintenance finish; final nonce/comment/event/live-base assertReleased" } };
+    await cleanup(publishedHead, async () => {
       await claim.assertReleased();
       if (ctx.signal.aborted) throw new Error("PR maintenance cancelled before workspace removal");
     });
@@ -516,7 +528,10 @@ ${rules}`);
     // Unknown ownership or failed delivery deliberately leaves the blocked label untouched.
     if (!terminalAttempted) await claim.finish(ctx.signal.aborted ? "released" : "failed", note, kind === "update-branch" ? ctx.signal : undefined)
       .catch(e => ilog.warn(`maintenance terminal/claim cleanup unverified; no further label changes: ${e.message}`));
-    error.message = note;
+    if (ws) ws.cleanupEvidence = { jobOutcome: "failed-or-uncertain", completion: {
+      kind, name: error.name, message: error.message, stack: error.stack, stop: error.stop, resetsAt: error.resetsAt,
+      terminalAttempted, provenance: claim.provenance } };
+    await cleanup();
     throw error;
   }
 }

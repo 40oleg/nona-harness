@@ -5,6 +5,8 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { config } from "./config.js";
 import { sh } from "./sh.js";
+import { archiveLimits, evidenceReceipt, type CleanupOutcome } from "./workspace-evidence.js";
+export type { CleanupOutcome } from "./workspace-evidence.js";
 
 // One clone per target repo, so switching NONA_REPO never reuses another repo's checkout.
 const repoRoot = join(config.workDir, "repos", config.repo.replace("/", "__"));
@@ -42,6 +44,8 @@ export interface Workspace {
   base: string;
   /** The branch already existed on origin with commits (an earlier, interrupted attempt). */
   resumed: boolean;
+  /** Cleanup observation only; does not establish ordinary claim ownership. */
+  cleanupEvidence?: { jobOutcome: string; completion?: unknown };
 }
 
 export function createWorkspace(issueNumber: number, base: string): Promise<Workspace> {
@@ -66,42 +70,124 @@ export function createWorkspace(issueNumber: number, base: string): Promise<Work
   });
 }
 
-export function removeWorkspace(ws: Workspace, publishedHead?: string, beforeRemove?: () => Promise<void>): Promise<void> {
+/** Preserve exact NUL-delimited names: sh().trim() would corrupt a leading name. */
+function rawFiles(ws: Workspace, ignored: boolean): Promise<string[]> {
+  return new Promise((done, reject) => {
+    execFile("git", ["ls-files", "--others", ...(ignored ? ["--ignored"] : []), "--exclude-standard", "-z"],
+      { cwd: ws.dir, encoding: "buffer", maxBuffer: 8 * 1024 * 1024, timeout: 60000, killSignal: "SIGKILL" },
+      (error, stdout) => {
+        if (error) { reject(error); return; }
+        const bytes = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
+        const names = bytes.toString("utf8");
+        if (!Buffer.from(names, "utf8").equals(bytes)) { reject(new Error("Unsupported raw filename encoding; original workspace retained")); return; }
+        if (names && !names.endsWith("\0")) { reject(new Error("Incomplete raw evidence inventory")); return; }
+        done(names ? names.slice(0, -1).split("\0") : []);
+      });
+  });
+}
+
+export function removeWorkspace(ws: Workspace, publishedHead?: string, beforeRemove?: () => Promise<void>): Promise<CleanupOutcome> {
   return serialized(async () => {
     const target = resolve(ws.dir);
-    if (!/^nona\/issue-[1-9]\d*$/.test(ws.branch) || target !== resolve(wtRoot, ws.branch.replace("nona/", "")))
-      throw new Error(`Refusing workspace removal outside its exact intended target: ${target}`);
-    // Check every existing ancestor: Windows junctions are symbolic links to Node.
-    for (let path = target; ; path = dirname(path)) {
-      if ((await lstat(path)).isSymbolicLink() || (await realpath(path)).toLowerCase() !== path.toLowerCase())
-        throw new Error(`Refusing workspace removal through a reparse/redirected path: ${path}`);
-      if (dirname(path) === path) break;
-    }
-    const checkContents = async (path: string): Promise<void> => {
-      for (const entry of await readdir(path, { withFileTypes: true })) {
-        const child = join(path, entry.name);
-        if ((await lstat(child)).isSymbolicLink()) {
-          const destination = resolve(dirname(child), await readlink(child));
-          const within = relative(target, destination);
-          // npm's .bin links are file leaves. Git removes these with lstat/unlink,
-          // not recursive traversal; only admit a direct, internal regular file.
-          if (!within || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within) ||
-              !(await lstat(destination)).isFile() ||
-              (await realpath(destination)) !== destination)
-            throw new Error(`Refusing workspace removal containing a reparse/redirected path: ${child}`);
-          continue;
-        }
-        if ((await realpath(child)).toLowerCase() !== child.toLowerCase())
-          throw new Error(`Refusing workspace removal containing a reparse/redirected path: ${child}`);
-        if (entry.isDirectory()) await checkContents(child);
-      }
+    const began = Date.now();
+    const checkBudget = () => { if (Date.now() - began >= archiveLimits.ms) throw new Error("Workspace cleanup observation time limit exceeded"); };
+    const result: CleanupOutcome = { kind: "retained", reason: "cleanup not verified", requestedPath: target,
+      removalAttempted: false, receiptVerified: false };
+    let evidence: Awaited<ReturnType<typeof evidenceReceipt>> | undefined;
+    const observe = async () => {
+      result.workspacePresent = await lstat(target).then(() => true, (e: NodeJS.ErrnoException) => e.code === "ENOENT" ? false : undefined);
     };
-    await checkContents(target);
-    await beforeRemove?.();
-    if (publishedHead && (await workspaceHead(ws) !== publishedHead || await git(ws.dir, "status", "--porcelain")))
-      throw new Error(`Workspace has unpublished changes; retained: ${target}`);
-    await git(repoDir, "worktree", "remove", "--force", target);
-    await git(repoDir, "worktree", "prune").catch(() => {});
+    try {
+      if (!/^nona\/issue-[1-9]\d*$/.test(ws.branch) || target !== resolve(wtRoot, ws.branch.replace("nona/", "")))
+        throw new Error(`Refusing workspace removal outside its exact intended target: ${target}`);
+      const preflight = async () => {
+        checkBudget();
+        // Check every existing ancestor: Windows junctions are symbolic links to Node.
+        for (let path = target; ; path = dirname(path)) {
+          if ((await lstat(path)).isSymbolicLink() || (await realpath(path)).toLowerCase() !== path.toLowerCase())
+            throw new Error(`Refusing workspace removal through a reparse/redirected path: ${path}`);
+          if (dirname(path) === path) break;
+        }
+        const checkContents = async (path: string): Promise<void> => {
+          for (const entry of await readdir(path, { withFileTypes: true })) {
+            checkBudget();
+            const child = join(path, entry.name);
+            if ((await lstat(child)).isSymbolicLink()) {
+              const destination = resolve(dirname(child), await readlink(child));
+              const within = relative(target, destination);
+              // npm's .bin links are file leaves. Git removes these with lstat/unlink,
+              // not recursive traversal; only admit a direct, internal regular file.
+              if (!within || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within) ||
+                  !(await lstat(destination)).isFile() ||
+                  (await realpath(destination)) !== destination)
+                throw new Error(`Refusing workspace removal containing a reparse/redirected path: ${child}`);
+              continue;
+            }
+            if ((await realpath(child)).toLowerCase() !== child.toLowerCase())
+              throw new Error(`Refusing workspace removal containing a reparse/redirected path: ${child}`);
+            if (entry.isDirectory()) await checkContents(child);
+          }
+        };
+        await checkContents(target);
+      };
+      await preflight();
+      result.verifiedPath = target;
+      await observe();
+      const publication = () => ({ head: publishedHead, branch: ws.branch, base: ws.base, completion: ws.cleanupEvidence?.completion });
+      evidence = await evidenceReceipt({ workspace: target, repositoryRoot: repoRoot, repository: config.repo,
+        issue: Number(ws.branch.slice("nona/issue-".length)), jobOutcome: ws.cleanupEvidence?.jobOutcome ?? (publishedHead ? "published" : "unpublished-or-failed"),
+        publication: publication() });
+      result.receiptPath = evidence.receiptPath;
+      await evidence.record(result);
+      result.receiptVerified = true;
+      if (!publishedHead || !beforeRemove) throw new Error("No verified published completion guard; original workspace retained");
+      const inventory = async () => {
+        const untracked = await rawFiles(ws, false);
+        if (untracked.some(p => !p.startsWith("work/"))) throw new Error("Workspace has unpublished untracked product files");
+        return [...new Set([...await rawFiles(ws, true), ...untracked])].sort();
+      };
+      const clean = async () => {
+        if (await workspaceHead(ws) !== publishedHead || await git(ws.dir, "rev-parse", "--abbrev-ref", "HEAD") !== ws.branch ||
+            await git(ws.dir, "status", "--porcelain", "--untracked-files=no")) throw new Error("Workspace has unpublished changes or wrong branch/head");
+        const mergePath = await git(ws.dir, "rev-parse", "--git-path", "MERGE_HEAD");
+        if (!mergePath) throw new Error("Unknown workspace merge metadata");
+        const merging = await lstat(resolve(ws.dir, mergePath)).then(() => true, (e: NodeJS.ErrnoException) => {
+          if (e.code !== "ENOENT") throw e; return false;
+        });
+        if (merging) throw new Error("Workspace has a merge in progress");
+      };
+      await beforeRemove(); await clean();
+      await evidence.archive(await inventory());
+      result.archivePath = evidence.archivePath;
+      result.reason = "archive bytes, manifest and receipt verified before removal";
+      await evidence.record(result, publication());
+      await evidence.record({ ...result, kind: "unknown", reason: "destructive removal dispatch pending" }, publication());
+      // Complete expensive archive/source hashing before the last caller/clean checks.
+      await evidence.verifySource(await inventory());
+      await beforeRemove(); await clean(); await preflight();
+      await evidence.verifyBoundary(await inventory()); evidence.checkTime(); checkBudget();
+      result.removalAttempted = true;
+      // Await execFile settlement, including timeout/kill acknowledgement. No racing
+      // timeout Promise, destructive retry, or premature release of the shared slot.
+      await git(repoDir, "worktree", "remove", "--force", target);
+      await observe();
+      if (result.workspacePresent !== false) throw new Error("Removal returned without confirmed workspace absence");
+      result.kind = "removed"; result.reason = "verified archive and confirmed workspace absence";
+      await git(repoDir, "worktree", "prune").catch((e: Error) => { result.reason += `; prune warning: ${e.message}`; });
+    } catch (error) {
+      result.kind = result.removalAttempted ? "unknown" : "retained";
+      result.reason = String((error as Error)?.message ?? error);
+      if (evidence && !evidence.archiveVerified) result.archivePath = undefined;
+      await observe();
+    }
+    if (evidence) {
+      try {
+        await evidence.record(result, { head: publishedHead, branch: ws.branch, base: ws.base, completion: ws.cleanupEvidence?.completion });
+        result.receiptVerified = true;
+      }
+      catch (error) { result.receiptVerified = false; result.reason += `; receipt update unverified: ${String((error as Error).message)}`; }
+    }
+    return result;
   });
 }
 

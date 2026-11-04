@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { after, beforeEach, mock, test } from "node:test";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 
-const work = resolve("work");
+const work = resolve(tmpdir());
 mkdirSync(work, { recursive: true });
 const directory = mkdtempSync(join(work, "maintenance63-git-"));
 process.env.NONA_REPO = "40oleg/workspace-fixture";
@@ -21,6 +22,7 @@ let directoriesRead: string[];
 // Windows may deny link creation. Simulate only the selected link/redirect metadata;
 // unselected paths (including the real-symlink regression) use the actual filesystem.
 mock.module("node:fs/promises", { namedExports: {
+  ...filesystem,
   mkdir: filesystem.mkdir,
   realpath: async (path: string) => path === redirectedDestination
     ? join(directory, "preserve-outside.txt") : filesystem.realpath(path),
@@ -39,17 +41,36 @@ mock.module("node:fs/promises", { namedExports: {
     return stat;
   },
 } });
+mock.module("node:child_process", { namedExports: {
+  execFile: (_cmd: string, args: string[], _options: any, cb: any) => {
+    assert.equal(args[0], "ls-files");
+    const files: string[] = [];
+    const walk = (p: string) => { for (const e of readdirSync(p, { withFileTypes: true })) {
+      const child = join(p, e.name);
+      if (e.isDirectory()) walk(child); else if (child.includes(`${sep}node_modules${sep}`)) files.push(child.slice(ws.dir.length + 1).split(sep).join("/"));
+    } };
+    if (args.includes("--ignored")) walk(ws.dir);
+    cb(null, files.map(p => p + "\0").join(""), ""); return {};
+  },
+} });
 mock.module("../src/sh.ts", { namedExports: {
   sh: async (command: string, args: string[]) => {
     assert.equal(command, "git"); calls.push(args);
-    if (args.includes("MERGE_HEAD") && !merging) throw new Error("no merge in progress");
+    if (args.includes("MERGE_HEAD") && args.includes("--verify") && !merging) throw new Error("no merge in progress");
     if (args.includes("--abbrev-ref")) return currentBranch;
+    if (args.includes("--git-path")) return join(ws.dir, "absent-merge");
     if (args[0] === "rev-parse") return "a".repeat(40);
     if (args[0] === "status") return changed;
     return "";
   },
 } });
 const git = await import("../src/git.js");
+async function held(result: ReturnType<typeof git.removeWorkspace>, reason?: RegExp) {
+  const value = await result; assert.equal(value.kind, "retained"); assert.equal(value.removalAttempted, false);
+  if (reason) assert.match(value.reason, reason);
+  return value;
+}
+const completionGuard = async () => {};
 beforeEach(() => { calls = []; changed = ""; currentBranch = ws.branch; merging = false; reparsePath = undefined; reparseTarget = undefined; nonFileDestination = undefined; redirectedDestination = undefined; directoriesRead = []; });
 after(() => {
   // Exact temporary target, under this worktree; refuse any reparse path before recursive removal.
@@ -94,20 +115,22 @@ test("initial dispatch keeps its existing publication semantics", async () => {
 });
 
 test("cleanup rejects an escaped workspace target without invoking git remove", async () => {
-  await assert.rejects(git.removeWorkspace({ ...ws, dir: directory }), /exact intended target/);
+  await held(git.removeWorkspace({ ...ws, dir: directory }), /exact intended target/);
   assert.deepEqual(calls, []);
 });
 
 test("postpublication edits or unexpected local commits are retained instead of force-removed", async () => {
   changed = "?? unpublished.txt";
-  await assert.rejects(git.removeWorkspace(ws, "a".repeat(40)), /unpublished changes/);
+  await held(git.removeWorkspace(ws, "a".repeat(40), completionGuard), /unpublished changes/);
   changed = "";
-  await assert.rejects(git.removeWorkspace(ws, "b".repeat(40)), /unpublished changes/);
+  await held(git.removeWorkspace(ws, "b".repeat(40), completionGuard), /unpublished changes/);
   assert.ok(!calls.some(a => a.includes("remove")));
 });
 
 test("verified publication supports normal cleanup at the exact safe target", async () => {
-  await git.removeWorkspace(ws, "a".repeat(40));
+  const result = await git.removeWorkspace(ws, "a".repeat(40), completionGuard);
+  assert.equal(result.kind, "unknown", result.reason); // no actual deletion: absence cannot be proved
+  assert.equal(result.workspacePresent, true); assert.equal(result.receiptVerified, true);
   assert.ok(calls.some(a => a.join("|") === ["worktree", "remove", "--force", resolve(ws.dir)].join("|")));
 });
 
@@ -125,10 +148,11 @@ test("cleanup accepts npm file-link leaves for maintenance and ordinary handle c
   reparseTarget = "../typescript/bin/tsc";
   try {
     let guarded = false;
-    await git.removeWorkspace(ws, "a".repeat(40), async () => { guarded = true; });
+    const result = await git.removeWorkspace(ws, "a".repeat(40), async () => { guarded = true; });
+    assert.equal(result.kind, "unknown", result.reason);
     assert.equal(guarded, true);
-    await git.removeWorkspace(ws); // main.handle's ordinary finally path has no head/guard.
-    assert.equal(calls.filter(a => a[0] === "worktree" && a[1] === "remove").length, 2);
+    await held(git.removeWorkspace(ws)); // an unverified ordinary completion must retain.
+    assert.equal(calls.filter(a => a[0] === "worktree" && a[1] === "remove").length, 1);
     assert.ok(!directoriesRead.includes(link), "a file symlink must never be traversed");
     assert.equal(readFileSync(destination, "utf8"), "compiler fixture\n");
   } finally { unlinkSync(link); }
@@ -152,9 +176,9 @@ test("cleanup accepts a real ordinary node_modules/.bin file symlink without tra
   }
   try {
     assert.equal(lstatSync(link).isSymbolicLink(), true);
-    await git.removeWorkspace(ws, "a".repeat(40));
-    await git.removeWorkspace(ws);
-    assert.equal(calls.filter(a => a[0] === "worktree" && a[1] === "remove").length, 2);
+    await git.removeWorkspace(ws, "a".repeat(40), completionGuard);
+    await held(git.removeWorkspace(ws));
+    assert.equal(calls.filter(a => a[0] === "worktree" && a[1] === "remove").length, 1);
     assert.ok(!directoriesRead.includes(link));
     assert.equal(readFileSync(destination, "utf8"), "real compiler fixture\n");
   } finally { unlinkSync(link); }
@@ -181,8 +205,8 @@ for (const kind of ["directory", "absolute escape", "relative escape", "dangling
     if (kind === "link chain") nonFileDestination = join(ws.dir, "node_modules", "typescript", "bin", "tsc");
     if (kind === "redirected destination") redirectedDestination = join(compiler, "tsc");
     try {
-      await assert.rejects(git.removeWorkspace(ws, "a".repeat(40)));
-      await assert.rejects(git.removeWorkspace(ws));
+      await held(git.removeWorkspace(ws, "a".repeat(40)));
+      await held(git.removeWorkspace(ws));
       assert.ok(!calls.some(a => a[0] === "worktree" && a[1] === "remove"));
       assert.ok(!directoriesRead.includes(link));
       assert.equal(readFileSync(outside, "utf8"), "external file must survive\n");
@@ -216,7 +240,7 @@ test("host commit checks ownership after asynchronous staging, before invoking g
 });
 
 test("cleanup guard runs after filesystem preflight and can retain a published workspace", async () => {
-  await assert.rejects(git.removeWorkspace(ws, "a".repeat(40), async () => { throw new Error("ownership changed before cleanup"); }), /ownership changed/);
+  await held(git.removeWorkspace(ws, "a".repeat(40), async () => { throw new Error("ownership changed before cleanup"); }), /ownership changed/);
   assert.ok(!calls.some(a => a.includes("remove")));
 });
 
@@ -226,7 +250,7 @@ test("cleanup and future preparation reject a junction at the intended target", 
   const link = join(wtRoot, "issue-2");
   mkdirSync(link);
   reparsePath = link;
-  await assert.rejects(git.removeWorkspace({ ...ws, dir: link, branch: "nona/issue-2" }), /reparse\/redirected/);
+  await held(git.removeWorkspace({ ...ws, dir: link, branch: "nona/issue-2" }), /reparse\/redirected/);
   await assert.rejects(git.createWorkspace(2, "main"), /retained or unknown/);
   assert.deepEqual(calls, []);
 });
@@ -239,7 +263,7 @@ test("cleanup rejects a junction inside the workspace before recursive removal",
   mkdirSync(link);
   reparsePath = link;
   reparseTarget = target;
-  await assert.rejects(git.removeWorkspace(ws, "a".repeat(40)), /containing a reparse\/redirected/);
+  await held(git.removeWorkspace(ws, "a".repeat(40)), /containing a reparse\/redirected/);
   assert.deepEqual(calls, []);
   assert.equal(readFileSync(join(target, "preserve.txt"), "utf8"), "preserve external target");
 });
