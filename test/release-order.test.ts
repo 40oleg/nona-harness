@@ -756,9 +756,13 @@ test("real poll repairs current CI with auto-merge off and never dispatches futu
   assert.ok(!fixture.actions.includes("claim:351"), "later issue must stay untouched");
   assert.ok(!fixture.actions.includes("claim:342"), "a created but unverified release issue must not reach a worker");
   assert.ok(logMessages.some(message => /release issue metadata could not be verified/.test(message)));
-  assert.ok(fixture.actions.includes("release-claim:340"), "abandoned current harness work should be recoverable");
+  assert.ok(!fixture.actions.includes("release-claim:340"), "pre-existing current claims must be preserved until explicit operator ownership verification");
   assert.ok(!fixture.actions.includes("release-claim:404"), "future claims must not be reset");
+  assert.ok(!fixture.queries.includes("status:340"), "observing current work must not read its pre-existing claim status");
   assert.ok(!fixture.queries.includes("status:404"), "filter future work before recovery examines or mutates its claim");
+  assert.ok(!fixture.actions.includes("status:340"), "pre-existing current claim status must not be rewritten");
+  assert.ok(!fixture.actions.includes("status:404"), "pre-existing future claim status must not be rewritten");
+  assert.ok(logMessages.some(message => /#340 is already wip; claim preserved; explicit operator ownership verification required before recovery/.test(message)));
   assert.ok(!fixture.actions.some((s) => s.startsWith("merge:")), "CI repair must not grant merge permission");
   assert.ok(ownHeartbeatObserved, "main heartbeat must edit the new maintenance comment");
   assert.deepEqual(fixture.claimComments![0], history);

@@ -91,7 +91,7 @@ export async function claim(issue: Issue): Promise<void> {
 
 // ---- status comment (heartbeat) -------------------------------------------------------------
 // One comment per issue, edited in place (edits don't notify watchers). The hidden JSON lets
-// another harness instance tell a live run from an abandoned one.
+// operators observe worker metadata; it does not prove ownership or authorize takeover.
 
 const MARKER = "<!-- nona-status ";
 const statusIds = new Map<number, number>();
@@ -136,7 +136,7 @@ export async function updateStatus(issueNumber: number, st: Status): Promise<voi
     `- host: \`${full.host}\` (pid ${full.pid})`,
     ...(st.startedAt ? [`- started: ${st.startedAt}`] : []),
     `- last update: ${now.toISOString().replace("T", " ").slice(0, 16)} UTC` +
-      (st.state === "working" ? ` — refreshed every ${config.ghHeartbeatMin} min; if it is older than ${config.staleMin} min the run is considered dead and will be taken over` : ""),
+      (st.state === "working" ? ` — refreshed every ${config.ghHeartbeatMin} min; recovery requires explicit operator ownership verification; no automatic takeover` : ""),
     ...(st.note ? ["", st.note] : []),
     "",
     `${MARKER}${JSON.stringify(full)} -->`,

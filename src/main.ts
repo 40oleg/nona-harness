@@ -1,4 +1,4 @@
-import { constants as osConstants, hostname, setPriority } from "node:os";
+import { constants as osConstants, setPriority } from "node:os";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { NETWORK_TEXT, type AuthMode } from "./agent.js";
@@ -272,39 +272,17 @@ function preventSleep(): void {
   }
 }
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e: any) {
-    return e.code === "EPERM";
-  }
-}
-
 /**
- * Issues marked wip that nobody is working on any more go back to the queue. A run counts as dead
- * when its status comment is older than NONA_STALE_AFTER, or it ran on this machine and its process
- * is gone. Work it already pushed is resumed (or redone) by the next run.
+ * Observe pre-existing claims without changing them. Status age, host and PID cannot prove
+ * ownership; recovery requires explicit operator ownership verification outside this poll.
  */
 async function recoverStale(current: string | undefined): Promise<void> {
   if (!current) return;
   for (const issue of await gh.listWip()) {
     if (running.has(issue.number) || setupHolds.has(issue.number)) continue;
     if (issue.milestone?.title !== current) continue;
-    const st = await gh.readStatus(issue.number).catch(() => null);
-    const age = st?.ts ? Date.now() - Date.parse(st.ts) : Infinity;
-    // ours but not running (e.g. its release failed while offline) counts as dead too
-    const sameHostDead = st?.host === hostname() && st.pid !== undefined && (st.pid === process.pid || !pidAlive(st.pid));
-    // finished / released runs: the wip label is just lagging behind (GitHub lists are eventually consistent)
-    if (st && st.state !== "working") continue;
-    if (st && age < config.staleMin * 60_000 && !sameHostDead) continue; // alive elsewhere
-    const why = !st
-      ? "no status comment"
-      : sameHostDead
-        ? `its process ${st.pid} on this machine is gone`
-        : `last status update ${fmtDuration(age)} ago on ${st.host}`;
-    log("warn", "nona", `#${issue.number} is wip but abandoned (${why}) → back to queue; pushed work will be resumed`, issue.number);
-    await gh.release(issue, `The previous run was abandoned (${why}). Back in the queue; work it already pushed to \`nona/issue-${issue.number}\` will be continued or redone.`).catch(() => {});
+    skipOnce(`claim-review-${issue.number}`, () =>
+      log("warn", "nona", `#${issue.number} is already wip; claim preserved; explicit operator ownership verification required before recovery`, issue.number));
   }
 }
 
@@ -328,7 +306,7 @@ async function main(): Promise<void> {
   preventSleep();
   log("info", "nona", `repo=${config.repo} label=${config.label} parallel=${config.maxParallel} provider=${config.provider} auth=${config.auth} mode=${mode} review=${config.review}`);
   log("info", "nona", `resources: priority=${config.priority} tests=${config.testPolicy} test-concurrency=${config.testConcurrency}`);
-  log("info", "nona", `github status: every ${config.ghHeartbeatMin} min, wip issues older than ${config.staleMin} min are taken over`);
+  log("info", "nona", `github status: every ${config.ghHeartbeatMin} min; pre-existing wip claims are observed only; recovery requires explicit operator ownership verification`);
   log("info", "nona", `commits as ${process.env.GIT_AUTHOR_NAME} <${process.env.GIT_AUTHOR_EMAIL}>${config.claimLabel ? `, claim label "${config.claimLabel}"` : ""}${config.repoEnvFile ? ` (repo settings: ${config.repoEnvFile})` : ""}`);
   log("info", "nona", `trusted: ${[...(await gh.trustedUsers())].join(", ")} (others need a "${config.approveCommand}" comment from them)`);
   log("info", "nona", `auto-merge=${config.autoMerge} (${config.mergeMethod}, CI fix attempts ${config.ciFixAttempts > 0 ? config.ciFixAttempts : "until green"}) auto-release=${config.autoRelease}`);
