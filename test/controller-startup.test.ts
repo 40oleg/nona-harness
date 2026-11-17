@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+
+const config = new URL("../src/config.ts", import.meta.url).href;
+const main = new URL("../src/main.ts", import.meta.url).href;
+const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("NONA_")));
+function execute(cwd: string, expression: string, env: Record<string, string> = {}) {
+  return spawnSync(process.execPath, ["--experimental-test-module-mocks", "--import", import.meta.resolve("tsx"), "--input-type=module", "-e", expression, "--", "--once"], {
+    cwd, encoding: "utf8", timeout: 6000, env: { ...cleanEnv, NONA_REPO: "40oleg/nona", NONA_WORKDIR: "active", ...env },
+  });
+}
+for (const fail of [false, true]) {
+  test(`Windows releases its keep-awake helper on ${fail ? "startup failure" : "--once completion"}`, { skip: process.platform !== "win32" }, () => {
+    const cwd = mkdtempSync(join(tmpdir(), "nona-keep-awake-"));
+    const sh = new URL("../src/sh.ts", import.meta.url).href;
+    const release = new URL("../src/release.ts", import.meta.url).href;
+    // Only external boundaries are substituted. A real bounded child exposes the helper's lifetime.
+    const script = `
+      import { mock } from "node:test";
+      import * as processes from "node:child_process";
+      mock.module("node:child_process", { namedExports: { ...processes, spawn(cmd, args, opts) {
+        if (cmd !== "powershell") throw Error("unexpected command " + cmd);
+        const child = processes.spawn(process.execPath, ["-e", "setTimeout(() => process.exit(42), 1800)"], opts);
+        child.on("close", (code, signal) => console.log("helper closed", code, signal));
+        return child;
+      } } });
+      mock.module(${JSON.stringify(sh)}, { namedExports: { sh: async (cmd, args) => {
+        if (args[0] === "api" && args[1] === "user") {
+          if (${fail}) throw Error("startup failure fixture");
+          return "owner";
+        }
+        if (cmd === "git" && args[0] === "remote") return "https://github.com/owner/fixture.git";
+        return "[]";
+      } } });
+      mock.module(${JSON.stringify(release)}, { namedExports: {
+        currentVersion: async () => undefined, maintainPRs: async () => [], tendCurrentVersion() {},
+        ensureMilestone() {}, manageReleases() {}, releaseGate() {}
+      } });
+      await import(${JSON.stringify(main)});
+    `;
+    try {
+      const result = execute(cwd, script, { NONA_REPO: "owner/fixture", NONA_PRIORITY: "normal", NONA_BASE_BRANCH: "main" });
+      assert.equal(result.status, fail ? 1 : 0, result.stderr);
+      assert.match(result.stdout, /helper closed/);
+      assert.doesNotMatch(result.stdout, /helper closed 42/);
+      if (!fail) assert.match(result.stdout, /bye/);
+    } finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+}
+test("Nona startup defaults to targeted concurrency one and rejects invalid local resource settings", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "nona-startup-"));
+  const expression = `const {config} = await import(${JSON.stringify(config)}); console.log(config.testConcurrency)`;
+  try {
+    assert.equal(execute(cwd, expression).stdout.trim(), "1");
+    for (const [key, value] of Object.entries({ NONA_MAX_PARALLEL: "4", NONA_TEST_POLICY: "full",
+      NONA_TEST_CONCURRENCY: "2", NONA_PRIORITY: "normal" })) {
+      const result = execute(cwd, expression, { [key]: value });
+      assert.notEqual(result.status, 0, key);
+      assert.match(result.stderr, new RegExp(key));
+      assert.equal(execute(cwd, expression, { [key]: value, NONA_REPO: "owner/other" }).status, 0);
+    }
+    for (const value of ["0", "-1", "0.5", "NaN", "3.1"]) {
+      assert.notEqual(execute(cwd, expression, { NONA_MAX_PARALLEL: value }).status, 0);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+for (const location of [".nona", "active"]) {
+  test(`the real controller honors a hold in ${location} before creating logs or contacting GitHub`, () => {
+    const cwd = mkdtempSync(join(tmpdir(), "nona-controller-hold-"));
+    mkdirSync(join(cwd, location));
+    writeFileSync(join(cwd, location, "operator-hold.json"), "{}");
+    try {
+      // An empty PATH makes any unexpected attempt at gh/git or helper startup harmless.
+      const result = execute(cwd, `await import(${JSON.stringify(main)})`, { PATH: cwd });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /operator-hold\.json/);
+      assert.equal(existsSync(resolve(cwd, "active/logs")), false);
+    } finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+}

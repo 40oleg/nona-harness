@@ -6,12 +6,13 @@ Harness that turns GitHub issues into pull requests. It loops forever, picks up 
 while true:
     issues = open issues with label "nona-agent", no assignee, not wip/done/failed
     for each issue (up to NONA_MAX_PARALLEL at once):
-        label nona-agent:wip → git worktree on nona/issue-N
+        prepare worktree on nona/issue-N → acquire and verify the issue claim
         triage (sonnet) ──complex?──► deep plan (opus)
         for each subtask:  trivial → haiku · standard → sonnet · hard → opus   (commit after each)
         if complex:  review (fable, fallback opus) ⇄ fix (opus)   up to NONA_REVIEW_ROUNDS
-        push → gh pr create "Closes #N" (draft if review never approved) → label nona-agent:done
-        (on failure → label nona-agent:failed + comment with reason)
+        publish as draft → verify metadata, head and review → mark approved work ready
+        record PR or verified no-change closure → label nona-agent:done
+        on failure, preserve work and report the reason through the owned claim
     sleep NONA_POLL_INTERVAL
 ```
 
@@ -68,7 +69,9 @@ Rules live in `src/models.ts` — change the tables there to re-route.
 - **BEHIND updates** use a worker slot and a fresh maintenance claim, with no agent or workspace. The [branch-update REST request](https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request-branch) sends the mandatory expected head; its asynchronous acknowledgement supplies no resulting SHA. The claim serializes heartbeats with reconciliation (at most 30 observations and a 30-second deadline checked between bounded requests). Only a commit whose exact parents are the owned old head and execution-time live base, with matching PR/remote head and unchanged ownership/release/base guards, is adopted. PR base comparison metadata may lag the live base. Proven up-to-date history releases as a no-op. Rejection, transport/pending uncertainty or ownership/base/head changes hold the claim for coordinator review, without retry, agent fallback or historical status cleanup. Successful terminal delivery/read-back precedes removal of only this attempt's own claim. These API guards provide no atomic cross-controller lock; this is a source-path correction, not evidence of an observed foreign branch mutation.
 - **Auto-release** (`NONA_AUTO_RELEASE`): when every issue of the current version is closed, the harness opens a "Release vX" issue (label `<label>:release`). An agent prepares its version bump and changelog; after merge the harness pushes `vX` on the merge commit to start publication. The milestone stays current until release evidence is verified; only then is it closed. With auto-release disabled, an owner must finish publication and close the milestone before the next one can start.
 - **Lead time** is measured from issue creation to the published release time. On verified publication the harness logs median/max lead time, appends `.nona/leadtime.csv` and posts a table on the release issue. The historical `node scripts/leadtime.mjs [owner/repo] [--issues]` report uses tag dates as its release-time approximation.
-- **Verification tasks**: when every step reports that nothing has to change (e.g. "check that library X works" and it does), the issue is closed with the agents' report instead of failing for lack of changes.
+- Before auto-merge the harness reads the live PR, its current checks, its source repository and its target branch. An open PR based on the candidate's branch holds the merge until the owner retargets the dependent PR. The merge request pins the source commit and preserves the branch.
+- A behind-branch update reads the complete PR file list, including the former paths of renamed files. The required CI labels must be visible on the pinned head before the update can trigger CI.
+- Verification tasks close when every successful step ends with its own `NONA_RESULT: no-changes-needed` line, any required review approves, and the clean source still matches the live base. The status comment records the verified commit and GitHub closure time. A no-change release uses that commit. If tagging was interrupted after creating the local annotated tag, a retry can publish it after verifying its target.
 
 ## Per-repository settings
 
@@ -83,9 +86,15 @@ For `40oleg/nona`, startup requires `NONA_ADOPT_VERSION_ISSUES=false`, as set in
 
 ## Crash recovery
 
-While an issue is being worked on, the harness keeps one **status comment** on it (edited in place, so no notification spam): state, phase, model, host and the time of the last update. It is refreshed every `NONA_GH_HEARTBEAT` minutes (30). After every step the branch `nona/issue-N` is pushed, so finished work survives a crash.
+Each worker attempt creates a new status comment with its identity. Heartbeats edit that comment. Before publication and terminal updates the controller checks the comment, issue, milestone and claim label history again. An uncertain change of ownership leaves the worktree and claim for the operator.
 
-On startup and on every poll the harness observes current-milestone issues labelled `<label>:wip` and reports pre-existing claims for **explicit operator ownership verification**. This scan never removes claim labels, rewrites status or takes over a worker. Missing, malformed or old status, host identity and PID liveness (including this controller's PID) do not prove ownership. `NONA_STALE_AFTER` does not authorize automatic recovery. An operator must verify ownership and resolve the previous worker before explicitly recovering its claim; restarting the harness alone leaves it intact. Later and historical claims remain untouched. Normal finalization of jobs successfully claimed by this controller is unchanged. Version tending preserves other workers' claims and milestones regardless of age; their blockers must be resolved before release completion.
+Ordinary pushes are fast-forward only. Steps awaiting mandatory review keep their commits in the local worktree. When the reviewer times out, returns an invalid verdict or leaves blocking findings, the final PR stays in draft. Publication verifies the reviewed commit before marking the PR ready. A commit added solely to trigger CI must have the reviewed commit as its only parent and an identical file tree.
+
+After interruption, preserve the path reported in the log. Successful automatic cleanup requires the verified head and a worktree free of uncommitted, untracked and ignored files. Ignored diagnostics and installed dependencies can therefore keep the worktree on disk. The operator can archive the retained files and explicitly resume the task. A planner's request to redo a published branch also requires operator resolution.
+
+If the adapter cannot confirm that a cancelled process tree exited, the controller reports the PID, preserves the claim and workspace, and stops dispatch. Verify the reported process tree before restarting.
+
+On startup and on every poll the harness reports pre-existing `<label>:wip` claims in the current milestone for **explicit operator ownership verification**. The operator must establish who owns the attempt and resolve it before recovering the claim. This applies even when the heartbeat exceeds `NONA_STALE_AFTER` or the recorded PID matches the current controller. Outstanding claims continue to block release completion.
 
 ## Running on your own machine
 
@@ -129,7 +138,7 @@ git clone https://github.com/40oleg/nona-harness.git
 cd nona-harness
 npm install
 cp .env.example .env   # fill it in; .env is loaded automatically
-npm start              # poll forever (Ctrl+C to stop; running issues go back to the queue)
+npm start              # poll until Ctrl+C; interrupted worktrees are retained
 npm run once           # one poll, wait for started agents, exit
 ```
 
@@ -143,6 +152,16 @@ npm run bg:stop                # stop the harness and its agents; leftover wip c
 npm run logs                   # follow the log
 ```
 
+The background launcher records the checkout, executable, PID and exact UTC start time in
+`.nona/harness-process.json`. Stop and restart verify that identity before terminating the
+process tree. For an unverified or legacy record, check the original process on the host.
+Logs use `NONA_WORKDIR/logs`, including when `NONA_WORKDIR` comes from `.env`.
+
+An `operator-hold.json` in the checkout's `.nona` directory or configured work directory
+holds controller startup. Resolve the recorded conditions before starting again.
+The Nona profile requires one to three workers and serial targeted tests. On Windows,
+all workers share logical processors 0 and 1 with BelowNormal priority.
+
 Then put the `nona-agent` label on an issue. Labels are created automatically on start. Variables already set in the environment override `.env`, e.g. in PowerShell: `$env:NONA_LABEL="test"; npm start`.
 
 ## State on GitHub
@@ -151,10 +170,10 @@ Then put the `nona-agent` label on an issue. Labels are created automatically on
 |---------------|--------------------------------------|
 | `nona-agent`        | issue is eligible for the harness    |
 | `nona-agent:wip`    | an agent is working on it            |
-| `nona-agent:done`   | PR opened (link in a comment)        |
+| `nona-agent:done`   | PR published or verified no-change task closed |
 | `nona-agent:failed` | agent gave up; reason in a comment   |
 
-To retry an issue, remove `nona-agent:failed`. Assigning someone to an issue takes it out of the queue.
+To retry an issue with a retained workspace, first archive or explicitly resume its local work, then clear the failure label. Assigning someone to an issue takes it out of the queue.
 
 ### PR maintenance ownership
 
@@ -224,10 +243,10 @@ normal priority and concurrency 1; full Windows/Linux validation runs in hosted 
 | `NONA_STALL_WARN`       | `5`            | minutes of silence before a "may be stuck" warning |
 | `NONA_RATE_LIMIT_PAUSE` | `30`           | pause (min) after a limit hit when reset time is unknown |
 | `NONA_TEST_POLICY`      | `targeted`     | `targeted`: agents run only tests related to the change, CI runs the full suite · `full` |
-| `NONA_TEST_CONCURRENCY` | `2`            | max parallel test/build workers agents may use |
+| `NONA_TEST_CONCURRENCY` | Nona: `1`, otherwise `2` | max parallel test/build workers agents may use |
 | `NONA_PRIORITY`         | `below_normal` | OS priority of the harness and everything it spawns: `low` \| `below_normal` \| `normal` |
 | `NONA_GH_HEARTBEAT`     | `30`           | minutes between status-comment updates on GitHub |
-| `NONA_STALE_AFTER`      | `75`           | a wip issue whose status is older than this (min) is taken over |
+| `NONA_STALE_AFTER`      | `75`           | legacy setting. Recovery of existing claims requires operator verification |
 | `NONA_AUTO_MERGE`       | `true`         | permit current-version merges when CI is green; CI repair/branch maintenance also run when false |
 | `NONA_MERGE_METHOD`     | `squash`       | `squash` \| `merge` \| `rebase` (falls back to what the repo allows) |
 | `NONA_CI_FIX_ATTEMPTS`  | `0`            | agent attempts to fix failing CI before giving up; `0` = keep fixing until green (sonnet first, then opus) |

@@ -14,6 +14,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Preserve uncertain worktrees and ignored evidence. Ordinary workers verify attempt ownership through publication and cleanup, use fast-forward pushes and retain previous work on a planner-requested redo.
+- Require a successful, valid review verdict and an explicit final no-change result. Verify draft state, metadata and head when publishing a new or existing PR.
+- Check stacked PRs and current CI before merging. Apply required CI labels before behind-branch updates, including cross-platform Linux shims and renamed files.
+- Read every milestone page and tag verified release commits. Interrupted tag pushes can resume from a matching local annotated tag.
+- Enforce Nona resource limits and operator holds on normal startup. Windows background commands verify process identity and use the configured log directory. One-shot runs dispose of their sleep helper, and Claude CLI cancellation stops the owned process tree.
+
 - Acquire an attempt-owned blocked claim before conflict/CI maintenance work, preserve historical statuses, route heartbeats/terminal delivery only to the new comment, and fail closed on changed ownership or release/source-head/target-identity facts. Pin the live target branch tip at acquisition independently of the PR comparison base SHA, which may be older or refresh while that live tip stays stable. Recheck the pin through publication, terminal delivery/removal and cleanup, including after CI-label preparation; use nonforce maintenance pushes, and retain unpublished/uncertain work across errors, cancellation and controller restarts (#63).
 - Require complete workflow evidence within the single 100-run page; partial, oversized or unknown run counts hold release completion without extra API crawling (#49).
 - Verify an explicitly empty REST open-member response, including pull requests, before release advancement, final milestone closure or tagging. Open, malformed or unavailable membership evidence holds completion without blocking current-version CI repair (#47).

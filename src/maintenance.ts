@@ -2,14 +2,12 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { setTimeout as pause } from "node:timers/promises";
 import { config, labels } from "./config.js";
-import { getIssue, maintenanceAPI as api, updateBranch, type Issue, type PrInfo } from "./github.js";
+import { claimHistory, positiveId as id, type ClaimComment as Comment, type ClaimEvent as Event } from "./claim-history.js";
+import { addPRLabels, getIssue, maintenanceAPI as api, pullRequestCILabels, updateBranch, type Issue, type PrInfo } from "./github.js";
 
 const MARK = "<!-- nona-maintenance ";
 const sha = (s: unknown): s is string => typeof s === "string" && /^[a-f\d]{40}$/i.test(s);
-const id = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) > 0;
 const fail = (why: string): never => { throw new Error(`PR maintenance held: ${why}`); };
-type Comment = { id: number; body: string; user: { login: string } };
-type Event = { id: number; event: string; label: { name: string }; actor: { login: string }; created_at: string };
 
 /** Ordinary eligibility never recognizes an owned claim. Unknown metadata is a hold. */
 export function unclaimedMaintenanceIssue(issue: Issue, current: string | undefined): boolean {
@@ -44,12 +42,6 @@ export class MaintenanceClaim {
     return next;
   }
 
-  private async list(path: string): Promise<any[]> {
-    const pages = await api("--paginate", "--slurp", path + "?per_page=100");
-    if (!Array.isArray(pages) || !pages.length || !pages.every(Array.isArray)) fail("unavailable paginated ownership metadata");
-    return pages.flat();
-  }
-
   private async snapshot(expectedHead = this.head || this.pr.headRefOid) {
     const version = await this.current();
     const pr = await api(`repos/${config.repo}/pulls/${this.pr.number}`);
@@ -57,18 +49,7 @@ export class MaintenanceClaim {
     // Pin the live target independently, including terminal delivery/removal and cleanup.
     const refs = await Promise.all([this.remote(this.pr.headRefName), this.remote(this.base)]);
     const issue = await getIssue(this.issue);
-    const comments = await this.list(`repos/${config.repo}/issues/${this.issue}/comments`) as Comment[];
-    const allEvents = await this.list(`repos/${config.repo}/issues/${this.issue}/events`);
-    if (!allEvents.every(e => id(e?.id) && typeof e.event === "string")) fail("unknown issue event metadata");
-    const events = allEvents.filter(e => ["labeled", "unlabeled"].includes(e.event)).filter(e => {
-      if (typeof e.label?.name !== "string") fail("unknown label event metadata");
-      return [labels.wip, config.claimLabel].includes(e.label.name);
-    }) as Event[];
-    if (!events.every(e => typeof e.actor?.login === "string" && Number.isFinite(Date.parse(e.created_at))) ||
-      new Set(events.map(e => e.id)).size !== events.length) fail("ambiguous claim event identity");
-    events.sort((a, b) => a.id - b.id);
-    if (!comments.every(c => id(c?.id) && typeof c.body === "string" && typeof c.user?.login === "string") ||
-      new Set(comments.map(c => c.id)).size !== comments.length) fail("unknown claim comment metadata");
+    const { comments, events } = await claimHistory(this.issue, [labels.wip, config.claimLabel], this.commentId, fail);
     if (!version || issue.number !== this.issue || issue.milestone?.title !== version || !id(issue.milestone.number) ||
       (this.milestone && this.milestone !== issue.milestone.number) || (this.version && this.version !== version) ||
       typeof issue.state !== "string" || issue.state.toUpperCase() !== "OPEN" || !Array.isArray(issue.assignees) || issue.assignees.length ||
@@ -86,16 +67,6 @@ export class MaintenanceClaim {
       const last = events.filter(e => e.label.name === label).at(-1);
       const present = issue.labels!.some(l => l.name === label);
       if ((last?.event === "labeled") !== present) fail("label/event revision is unavailable or inconsistent");
-    }
-    for (const c of comments) {
-      if (c.id === this.commentId) continue;
-      for (const marker of [MARK, "<!-- nona-status "]) {
-        if (!c.body.includes(marker.trim())) continue;
-        const tail = c.body.slice(c.body.indexOf(marker) + marker.length);
-        let state: unknown;
-        try { state = JSON.parse(tail.slice(0, tail.indexOf(" -->"))).state; } catch { fail("unknown foreign claim comment"); }
-        if (!["done", "failed", "released"].includes(String(state))) fail("active or unknown foreign claim comment");
-      }
     }
     return { issue, version, pr, comments, events, liveBaseSha: refs[1] };
   }
@@ -231,6 +202,19 @@ export class MaintenanceClaim {
           return { head: oldHead, updated: false };
         }
         if (!["behind", "diverged"].includes(comparison.status)) fail("inconsistent behind comparison");
+        const currentIssue = await this.check();
+        const pull = await api(`repos/${config.repo}/pulls/${this.pr.number}`);
+        if (pull?.head?.sha !== oldHead) fail("PR head changed before reading CI requirements");
+        const required = await pullRequestCILabels(currentIssue, this.pr.number, pull.changed_files);
+        await this.check();
+        signal.throwIfAborted();
+        if (required.length) {
+          const verified = await addPRLabels(this.pr.url, required, async () => {
+            await this.check();
+            signal.throwIfAborted();
+          });
+          if (verified.headSha !== oldHead) fail("PR head changed while verifying CI labels");
+        }
         // Last owned current-release/head/live-base check immediately precedes the sole write.
         await this.check();
         signal.throwIfAborted();

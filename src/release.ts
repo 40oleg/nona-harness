@@ -1,4 +1,5 @@
 import { runAgent, type AuthMode } from "./agent.js";
+import { AgentCleanupError } from "./agent-process.js";
 import { config, labels } from "./config.js";
 import {
   baseHead, commitAll, createWorkspace, hasConflicts, mergeBaseInto, remoteTagExists, removeWorkspace, stageResolvedConflicts, tagAndPush, workspaceHead, type Workspace,
@@ -90,11 +91,24 @@ export async function ensureMilestone(issue: gh.Issue, ilog: IssueLog): Promise<
     log("info", "versions", `created version ${title}`);
   }
 
+  const eligible = await gh.getIssue(issue.number);
+  if (eligible.number !== issue.number || eligible.milestone != null || eligible.state !== "OPEN" ||
+      !Array.isArray(eligible.assignees) || eligible.assignees.length || !Array.isArray(eligible.labels) ||
+      !eligible.labels.some(l => l.name === config.label) || eligible.labels.some(l => [labels.wip, labels.done, labels.failed, config.claimLabel].includes(l.name)))
+    throw new Error(`Issue #${issue.number} eligibility or milestone changed during assignment`);
+  const release = isReleaseIssue(issue);
   await gh.setMilestone(issue.number, title);
-  if (isReleaseIssue(issue)) frozen.add(title);
-  else assigned.set(title, new Set([...(assigned.get(title) ?? []), issue.number]));
-  if (isReleaseIssue(issue)) await gh.addLabel(issue.number, labels.release).catch(() => {});
-  issue.milestone = { number: 0, title };
+  if (release) await gh.addLabel(issue.number, labels.release);
+  const verified = await gh.getIssue(issue.number);
+  if (verified.number !== issue.number || verified.milestone?.title !== title ||
+      !Number.isSafeInteger(verified.milestone.number) || verified.milestone.number <= 0 ||
+      (release && !verified.labels?.some(l => l.name === labels.release)))
+    throw new Error(`Issue #${issue.number} milestone or release label assignment unverified`);
+  issue.milestone = { number: verified.milestone.number, title };
+  if (release) {
+    frozen.add(title);
+    if (!issue.labels?.some(l => l.name === labels.release)) issue.labels = [...(issue.labels ?? []), { name: labels.release }];
+  } else assigned.set(title, new Set([...(assigned.get(title) ?? []), issue.number]));
   ilog.info(`version · ${title}`);
   return title;
 }
@@ -148,7 +162,7 @@ export async function currentVersion(): Promise<string | undefined> {
     const strict = requiresReleaseEvidence(m.title);
     const tagged = tags.has(tagFor(m.title));
     if (!strict && tagged) continue; // historical compatibility before the explicit floor
-    const issues = await gh.issuesInMilestone(m.title);
+    const issues = await gh.issuesInMilestone(m);
     verifyMilestoneMembers(m, issues);
     if (issues.length === 0 && !assigned.has(m.title) && m.state === "open" && !tagged && !isReleaseAnchor(m.title)) continue;
     if (strict && tagged) {
@@ -235,7 +249,12 @@ export async function releaseGate(issue: gh.Issue, ilog: IssueLog): Promise<bool
   const others = (await gh.issuesInMilestone(title)).filter((i) => !isReleaseIssue(i) && i.state === "OPEN");
   if (others.length) return false;
   try {
-    await gh.ensureIssueMetadata(issue.number, releaseIssueLabels(), title, "dispatch");
+    const required = releaseIssueLabels();
+    await gh.ensureIssueMetadata(issue.number, required, title, "dispatch");
+    // Keep the selection's title, body and other labels pinned. Only the required
+    // additions verified by this repair may become inputs to ordinary claiming.
+    const prior = issue.labels ?? [];
+    issue.labels = [...prior, ...required.filter(name => !prior.some(l => l.name === name)).map(name => ({ name }))];
     return true;
   } catch (error: any) {
     ilog.warn(`release issue metadata could not be verified; dispatch is held: ${error.message}`);
@@ -325,7 +344,7 @@ function maintenanceJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCtx
 export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Promise<Job[]> {
   const jobs: Job[] = [];
   const current = await currentVersion();
-  for (const pr of await gh.listHarnessPRs()) {
+  for (const pr of await gh.listHarnessPRs(ctx.base)) {
     const n = Number(pr.headRefName.split("-").pop());
     const tag = `#${n}`;
     if (busy(n) || pr.isDraft) continue;
@@ -398,14 +417,16 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
     }
     if (!config.autoMerge) continue; // repair/update permission never implies merge permission
     const outcomes = checks.map((check: any) => String(check.conclusion ?? check.state ?? "").toUpperCase());
-    if (!outcomes.includes("SUCCESS") || outcomes.some((outcome) => !["SUCCESS", "SKIPPED", "NEUTRAL"].includes(outcome))) {
+    if (!gh.checksSucceeded(checks)) {
       once(`unverified-ci-${pr.number}-${pr.headRefOid}-${outcomes.join(",")}`, () => log("warn", tag, `PR ${pr.url} has no positive successful CI evidence or has unknown check outcomes → waiting`, n));
       continue;
     }
     try {
-      const latestVersion = await currentVersion();
-      if (!maintenanceAllowed(await gh.getIssue(n), latestVersion)) continue;
-      await gh.mergePR(pr);
+      await gh.mergePR(pr, ctx.base, async () => {
+        const latestVersion = await currentVersion();
+        if (ctx.signal.aborted || !maintenanceAllowed(await gh.getIssue(n), latestVersion))
+          throw new Error("Issue eligibility changed before merge");
+      });
       log("info", tag, `✔ merged ${pr.url} (CI: ${checks.length ? `${checks.length} check(s) green` : "none"})`, n);
       // Merge activity is recorded by GitHub; no worker comment is owned by this poll.
     } catch (e: any) {
@@ -441,6 +462,7 @@ async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCt
     await guard();
     setPhase(n, label, tier);
     const r = await runAgent({ issue: n, log: ilog, label, prompt, cwd: ws!.dir, model: MODEL[tier], mode: ctx.mode(), signal: ctx.signal });
+    if (r.error === "cleanup_failed") throw new AgentCleanupError(r.text);
     await guard();
     if (r.stop) throw new StopError(r.stop, r.resetsAt);
     if (!r.ok) throw new Error(`${label} failed: ${r.text}`);
@@ -514,7 +536,7 @@ ${rules}`);
     const note = `${error.message}${ws ? `; unpublished/uncertain work retained at ${ws.dir}; coordinator must explicitly preserve/resume it` : ""}`;
     ilog.warn(note);
     // Unknown ownership or failed delivery deliberately leaves the blocked label untouched.
-    if (!terminalAttempted) await claim.finish(ctx.signal.aborted ? "released" : "failed", note, kind === "update-branch" ? ctx.signal : undefined)
+    if (!terminalAttempted && !(error instanceof AgentCleanupError)) await claim.finish(ctx.signal.aborted ? "released" : "failed", note, kind === "update-branch" ? ctx.signal : undefined)
       .catch(e => ilog.warn(`maintenance terminal/claim cleanup unverified; no further label changes: ${e.message}`));
     error.message = note;
     throw error;
@@ -557,7 +579,7 @@ export async function manageReleases(base: string): Promise<void> {
       if (ms.state === "open") await gh.closeMilestone(ms.number);
       continue;
     }
-    const issues = await gh.issuesInMilestone(ms.title);
+    const issues = await gh.issuesInMilestone(ms);
     verifyMilestoneMembers(ms, issues);
     if (issues.length === 0 && ms.state === "open" && !tags.includes(tag) && !isReleaseAnchor(ms.title)) continue;
     if (strict && tags.includes(tag)) {
@@ -603,14 +625,12 @@ async function releaseVersion(ms: gh.Milestone, tag: string, issues: gh.Mileston
       return;
     }
     const last = rel[rel.length - 1];
-    // the merged release PR; if the release needed no changes (closed as verified), the current base head
-    const verified = (last.labels ?? []).some((l) => l.name === labels.done);
-    const sha = (await gh.closingMergeCommit(last.number)) ?? (verified ? await baseHead(base) : null);
+    const sha = (await gh.closingMergeCommit(last.number, base)) ?? (await gh.verifiedReleaseHead(last.number, ms, base));
     if (!sha) {
-      once(`nosha-${ms.number}`, () => log("warn", "release", `release issue #${last.number} is closed but no merged PR closed it — not tagging ${tag}`, last.number));
+      once(`nosha-${ms.number}`, () => log("warn", "release", `release issue #${last.number} lacks a merged release PR or verified no-change SHA; holding ${tag}`, last.number));
       return;
     }
-    await tagAndPush(tag, sha, `Release ${tag}`);
+    await tagAndPush(tag, sha, `Release ${tag}`, base);
     await gh.comment({ number: last.number } as gh.Issue, `🤖 nona tagged \`${tag}\` at ${sha.slice(0, 7)}. Version \`${ms.title}\` remains current until the published release, exact tag workflow and required uploads are verified and the milestone is closed.`).catch(() => {});
     log("info", "release", `🚀 tagged ${tag} at ${sha.slice(0, 7)}; waiting for verified publication`, last.number);
   }

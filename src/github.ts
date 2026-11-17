@@ -1,4 +1,3 @@
-import { hostname } from "node:os";
 import { config, labels } from "./config.js";
 import { sh } from "./sh.js";
 
@@ -80,21 +79,8 @@ export async function ensureLabels(): Promise<void> {
   }
 }
 
-/** Labels marking an issue as taken (ours + the repo's own claim label, if configured). */
-const takenLabels = () => [labels.wip, ...(config.claimLabel ? [config.claimLabel] : [])];
-const unclaim = () => takenLabels().flatMap((l) => ["--remove-label", l]);
-
-export async function claim(issue: Issue): Promise<void> {
-  await gh("issue", "edit", String(issue.number), "-R", config.repo, ...takenLabels().flatMap((l) => ["--add-label", l]));
-  await updateStatus(issue.number, { state: "working", phase: "starting" });
-}
-
-// ---- status comment (heartbeat) -------------------------------------------------------------
-// One comment per issue, edited in place (edits don't notify watchers). The hidden JSON lets
-// operators observe worker metadata; it does not prove ownership or authorize takeover.
-
+/** Read-only status discovery. Mutation requires the attempt-owned comment and label event history. */
 const MARKER = "<!-- nona-status ";
-const statusIds = new Map<number, number>();
 
 export interface Status {
   state: "working" | "done" | "failed" | "released";
@@ -116,7 +102,6 @@ async function findStatusComment(issueNumber: number): Promise<{ id: number; bod
 export async function readStatus(issueNumber: number): Promise<Status | null> {
   const c = await findStatusComment(issueNumber);
   if (!c) return null;
-  statusIds.set(issueNumber, c.id);
   const m = c.body.match(/<!-- nona-status (\{.*?\}) -->/s);
   try {
     return m ? (JSON.parse(m[1]) as Status) : null;
@@ -125,66 +110,27 @@ export async function readStatus(issueNumber: number): Promise<Status | null> {
   }
 }
 
-export async function updateStatus(issueNumber: number, st: Status): Promise<void> {
-  const now = new Date();
-  const full: Status = { ...st, ts: now.toISOString(), host: hostname(), pid: process.pid };
-  const icon = { working: "⏳", done: "✅", failed: "❌", released: "⏸️" }[st.state];
-  const body = [
-    `${icon} **nona status: ${st.state}**`,
-    "",
-    `- phase: ${st.phase}`,
-    `- host: \`${full.host}\` (pid ${full.pid})`,
-    ...(st.startedAt ? [`- started: ${st.startedAt}`] : []),
-    `- last update: ${now.toISOString().replace("T", " ").slice(0, 16)} UTC` +
-      (st.state === "working" ? ` — refreshed every ${config.ghHeartbeatMin} min; recovery requires explicit operator ownership verification; no automatic takeover` : ""),
-    ...(st.note ? ["", st.note] : []),
-    "",
-    `${MARKER}${JSON.stringify(full)} -->`,
-  ].join("\n");
-  let id = statusIds.get(issueNumber);
-  if (id === undefined) id = (await findStatusComment(issueNumber))?.id;
-  if (id !== undefined) {
-    await gh("api", "-X", "PATCH", `repos/${config.repo}/issues/comments/${id}`, "-f", `body=${body}`);
-    statusIds.set(issueNumber, id);
-  } else {
-    const created = await gh("api", "-X", "POST", `repos/${config.repo}/issues/${issueNumber}/comments`, "-f", `body=${body}`, "--jq", ".id");
-    statusIds.set(issueNumber, Number(created));
-  }
+const prIdentityFields = "url,state,baseRefName,headRefName,headRepository,isCrossRepository";
+const harnessBranch = /^nona\/issue-[1-9]\d*$/;
+
+function sameRepoPR(pr: Partial<PrInfo>, base: string, branch: string): boolean {
+  return pr?.state === "OPEN" && pr.baseRefName === base && typeof branch === "string" && branch.length > 0 &&
+    pr.headRefName === branch && pr.isCrossRepository === false &&
+    pr.headRepository?.nameWithOwner?.toLowerCase() === config.repo.toLowerCase();
 }
 
-/** URL of an open PR from this branch, if a previous run already opened one. */
-export async function findOpenPR(branch: string): Promise<string | null> {
-  const out = await gh("pr", "list", "-R", config.repo, "--head", branch, "--state", "open", "--json", "url", "--jq", ".[0].url // empty");
-  return out || null;
-}
-
-export async function markDone(issue: Issue, prUrl: string): Promise<void> {
-  await gh("issue", "edit", String(issue.number), "-R", config.repo,
-    ...unclaim(), "--add-label", labels.done);
-  await updateStatus(issue.number, { state: "done", phase: "finished", note: `PR: ${prUrl}` }).catch(() => {});
-  await comment(issue, `🤖 nona opened ${prUrl}`);
-}
-
-export async function markFailed(issue: Issue, reason: string): Promise<void> {
-  await gh("issue", "edit", String(issue.number), "-R", config.repo,
-    ...unclaim(), "--add-label", labels.failed);
-  await updateStatus(issue.number, { state: "failed", phase: "finished" }).catch(() => {});
-  await comment(issue, `🤖 nona could not solve this.\n\n\`\`\`\n${reason.slice(0, 3000)}\n\`\`\``);
-}
-
-/** Close an issue that needed no code change (verified), with the agents' report. */
-export async function closeVerified(issue: Issue, report: string): Promise<void> {
-  await gh("issue", "edit", String(issue.number), "-R", config.repo,
-    ...unclaim(), "--add-label", labels.done);
-  await updateStatus(issue.number, { state: "done", phase: "verified — no changes needed" }).catch(() => {});
-  await gh("issue", "close", String(issue.number), "-R", config.repo, "--reason", "completed",
-    "--comment", `🤖 nona verified this; no changes were needed.\n\n${report}`.slice(0, 60000));
-}
-
-/** Put the issue back in the queue (harness stopped, credits or limits ran out, takeover). */
-export async function release(issue: Issue, note?: string): Promise<void> {
-  await gh("issue", "edit", String(issue.number), "-R", config.repo, ...unclaim());
-  await updateStatus(issue.number, { state: "released", phase: "back in queue", note }).catch(() => {});
+/** Never publish through an ambiguous branch name or a competing base. */
+export async function findOpenPR(branch: string, base: string): Promise<string | null> {
+  if (!harnessBranch.test(branch)) throw new Error("Unexpected publication branch");
+  const rows = JSON.parse(await gh("pr", "list", "-R", config.repo, "--head", branch, "--state", "open",
+    "--json", prIdentityFields, "--limit", "100"));
+  if (!Array.isArray(rows) || rows.length >= 100) throw new Error("Incomplete open PR lookup");
+  const local = rows.filter(row => row?.isCrossRepository !== true);
+  if (local.length > 1) throw new Error("Multiple open PRs share the publication branch");
+  if (!local.length) return null;
+  if (!sameRepoPR(local[0], base, branch)) throw new Error("Open PR repository, base or head does not match the workspace");
+  prNumber(local[0].url);
+  return local[0].url;
 }
 
 export async function comment(issue: Issue, body: string): Promise<void> {
@@ -196,7 +142,7 @@ export async function defaultBranch(): Promise<string> {
 }
 
 /** Labels a pull request takes over from its issue (AGENTS.md: the PR has its issue's type label). */
-const PR_LABELS = new Set(["bug", "enhancement", "documentation", "complex"]);
+const prTypes = new Set(["bug", "enhancement", "documentation"]);
 
 /**
  * CI labels a pull request needs (AGENTS.md, #353, #372): `full-ci` when it touches code
@@ -221,12 +167,14 @@ export function ciLabels(issue: Issue, files: string[]): string[] {
     for (const label of (match?.[1] ?? match?.[2] ?? "").toLowerCase().match(/[a-z][a-z0-9_:-]*/g) ?? [])
       requested.add(label);
   }
-  const asks = (label: string) => requested.has(label) || new RegExp("`" + label + "`|\\b" + label + " label", "i").test(text);
+  const asks = (label: string) => issue.labels?.some(l => l.name === label) ||
+    requested.has(label) || new RegExp("`" + label + "`|\\b" + label + " label", "i").test(text);
   const fullCi = /^(src\/backend\/(arm64|bsd|darwin|macho)\/|src\/.*loader|scripts\/(bootstrap-selfhost|verify-selfhost|native-cli-smoke|package-native-cli)|tests\/selfhost-|\.github\/workflows\/(self-hosting|native-platforms|release)\.yml|package(-lock)?\.json$)/;
   const gcStress = /^src\/runtime\/(gc|memory|heap-layout|roots?|alloc[a-z-]*)\.ts$/;
   const sharedRuntime = files.some((f) => /^src\/(lib\/(runtime|modules)|runtime)\//.test(f));
   const out: string[] = [];
-  if (sharedRuntime || asks("full-ci") || files.some((f) => fullCi.test(f))) out.push("full-ci");
+  // Darwin and BSD also emit their native runtime through the Linux shim generator.
+  if (sharedRuntime || asks("full-ci") || files.some((f) => fullCi.test(f) || f === "src/backend/linux/shims.ts")) out.push("full-ci");
   if (sharedRuntime || asks("gc-stress") || files.some((f) => gcStress.test(f))) out.push("gc-stress");
   return out;
 }
@@ -237,53 +185,161 @@ async function readPRMetadata(prUrl: string): Promise<any> {
   return metadata;
 }
 
-async function verifyPRLabels(prUrl: string, required: string[], milestone?: string): Promise<any> {
+async function verifyPRLabels(prUrl: string, required: string[]): Promise<any> {
   const metadata = await readPRMetadata(prUrl);
   const names = new Set(metadata.labels.map((label: any) => label.name));
   const missing = required.filter((name) => !names.has(name));
   if (missing.length) throw new Error(`PR is missing required labels: ${missing.join(", ")}`);
-  if (milestone && metadata.milestone?.title !== milestone)
-    throw new Error(`PR is missing required milestone ${milestone}`);
   return metadata;
 }
 
-/** CI labels are a publication requirement: failed edits or missing read-back evidence stop a push. */
-export async function addPRLabels(prUrl: string, add: string[]): Promise<{ added: boolean; headSha?: string }> {
-  if (add.length === 0) return { added: false };
+function prNumber(prUrl: string): number {
   const url = new URL(prUrl);
   const match = /^\/([^/]+)\/([^/]+)\/pull\/([1-9]\d*)\/?$/.exec(url.pathname);
   if (url.protocol !== "https:" || url.hostname !== "github.com" || url.port || url.username || url.password ||
     url.search || url.hash || !match || `${match[1]}/${match[2]}`.toLowerCase() !== config.repo.toLowerCase() ||
     !Number.isSafeInteger(Number(match[3])))
     throw new Error(`Invalid PR URL for ${config.repo}: ${prUrl}`);
+  return Number(match[3]);
+}
+
+/** CI labels are a publication requirement: failed edits or missing read-back evidence stop a push. */
+export async function addPRLabels(prUrl: string, add: string[], beforeWrite?: () => Promise<void>): Promise<{ added: boolean; headSha?: string }> {
+  if (add.length === 0) return { added: false };
+  const number = prNumber(prUrl);
   const before = await readPRMetadata(prUrl);
   const present = new Set(before.labels.map((label: any) => label.name));
   const missing = add.filter((name) => !present.has(name));
   const added = missing.length > 0;
   // gh pr edit queries organization metadata even for a label-only change.
   // The repository-scoped REST endpoint needs no read:org token permission.
-  if (added) await gh("api", "-X", "POST", `repos/${config.repo}/issues/${match[3]}/labels`,
-    ...missing.flatMap((name) => ["-f", `labels[]=${name}`]));
+  if (added) {
+    await beforeWrite?.();
+    await gh("api", "-X", "POST", `repos/${config.repo}/issues/${number}/labels`,
+      ...missing.flatMap((name) => ["-f", `labels[]=${name}`]));
+  }
   const after = await verifyPRLabels(prUrl, add);
   if (!/^[a-f\d]{40}$/i.test(after.headRefOid ?? ""))
     throw new Error(`Invalid PR head SHA after repairing labels for ${prUrl}`);
   return { added, headSha: after.headRefOid };
 }
 
-export async function openPR(issue: Issue, branch: string, base: string, body: string, draft = false, extraLabels: string[] = []): Promise<string> {
-  // the PR takes the type label and the milestone (version) of its issue
-  const prLabels = [...(issue.labels ?? []).map((l) => l.name).filter((l) => PR_LABELS.has(l)), ...extraLabels];
+function publicationLabels(issue: Issue, extraLabels: string[]): string[] {
+  const inherited = (issue.labels ?? []).map(l => l.name).filter(name => prTypes.has(name) || name === "complex");
+  const required = [...new Set([...inherited, ...extraLabels])];
+  requiredIssueTypes(required);
+  if (config.repo.toLowerCase() === "40oleg/nona" && !issue.milestone?.title)
+    throw new Error(`Missing planned release milestone for issue #${issue.number}`);
+  if (issue.milestone && (!Number.isSafeInteger(issue.milestone.number) || issue.milestone.number <= 0))
+    throw new Error(`Invalid planned milestone for issue #${issue.number}`);
+  return required;
+}
+
+const publicationBody = (issue: Issue, body: string) => `Closes #${issue.number}\n\n${body}`.replaceAll("\r\n", "\n").slice(0, 60000);
+
+async function publicationState(url: string, branch: string, base: string) {
+  prNumber(url);
+  const pr = JSON.parse(await gh("pr", "view", url, "-R", config.repo, "--json",
+    prIdentityFields + ",headRefOid,body,isDraft,labels,milestone"));
+  if (!harnessBranch.test(branch) || !sameRepoPR(pr, base, branch) || pr.url !== url || typeof pr.body !== "string" || typeof pr.isDraft !== "boolean" ||
+    !Array.isArray(pr.labels) || !pr.labels.every((l: any) => typeof l?.name === "string" && l.name) ||
+    !/^[a-f\d]{40}$/i.test(pr.headRefOid ?? ""))
+    throw new Error(`Invalid publication metadata for ${url}`);
+  return { url, headRefOid: pr.headRefOid as string, body: (pr.body as string).replaceAll("\r\n", "\n"), isDraft: pr.isDraft as boolean,
+    milestone: pr.milestone as Issue["milestone"], names: pr.labels.map((l: { name: string }) => l.name) as string[] };
+}
+
+function plannedMilestoneMatches(issue: Issue, actual: Issue["milestone"]): boolean {
+  return !issue.milestone || (actual?.title === issue.milestone.title && actual?.number === issue.milestone.number);
+}
+
+const wrongType = (name: string, required: string[]) => prTypes.has(name) && required.some(l => prTypes.has(l)) && !required.includes(name);
+
+function verifyPublication(pr: Awaited<ReturnType<typeof publicationState>>, issue: Issue, body: string,
+  required: string[], draft: boolean, head?: string): void {
+  if (pr.isDraft !== draft || pr.body !== publicationBody(issue, body) ||
+    (head !== undefined && pr.headRefOid !== head) ||
+    !plannedMilestoneMatches(issue, pr.milestone) ||
+    required.some(label => !pr.names.includes(label)) ||
+    pr.names.some(label => wrongType(label, required)))
+    throw new Error(`PR publication metadata or head changed for ${pr.url}`);
+}
+
+async function ensureDraft(url: string, branch: string, base: string, beforeWrite?: () => Promise<void>) {
+  let pr = await publicationState(url, branch, base);
+  if (!pr.isDraft) {
+    await beforeWrite?.();
+    await gh("pr", "ready", url, "-R", config.repo, "--undo");
+    pr = await publicationState(url, branch, base);
+    if (!pr.isDraft) throw new Error("PR is still ready after draft conversion");
+  }
+  return pr;
+}
+
+export async function holdPRForReview(branch: string, base: string, beforeWrite?: () => Promise<void>): Promise<void> {
+  const url = await findOpenPR(branch, base);
+  if (url) await ensureDraft(url, branch, base, beforeWrite);
+}
+
+/** Keep a reused PR in draft throughout metadata repair and code publication. */
+export async function stagePR(url: string, issue: Issue, branch: string, base: string, body: string,
+  ci: string[], beforeWrite?: () => Promise<void>): Promise<string> {
+  const required = publicationLabels(issue, ci);
+  const endpoint = `repos/${config.repo}/issues/${prNumber(url)}`;
+  let pr = await ensureDraft(url, branch, base, beforeWrite);
+  const missing = required.filter(label => !pr.names.includes(label));
+  if (missing.length) {
+    await beforeWrite?.();
+    await gh("api", "-X", "POST", endpoint + "/labels", ...missing.flatMap(label => ["-f", `labels[]=${label}`]));
+  }
+  for (const label of pr.names) {
+    if (wrongType(label, required)) {
+      await beforeWrite?.();
+      await gh("api", "-X", "DELETE", endpoint + "/labels/" + encodeURIComponent(label));
+    }
+  }
+  const fields = [];
+  if (pr.body !== publicationBody(issue, body)) fields.push("-f", "body=" + publicationBody(issue, body));
+  if (issue.milestone && !plannedMilestoneMatches(issue, pr.milestone))
+    fields.push("-F", "milestone=" + issue.milestone.number);
+  if (fields.length) {
+    await beforeWrite?.();
+    await gh("api", "-X", "PATCH", endpoint, ...fields);
+  }
+  pr = await publicationState(url, branch, base);
+  verifyPublication(pr, issue, body, required, true);
+  return pr.headRefOid;
+}
+
+/** Verify the exact synchronized head before exposing it as ready, then read readiness back. */
+export async function finishPR(url: string, issue: Issue, branch: string, base: string, body: string,
+  ci: string[], draft: boolean, head: string, beforeWrite?: () => Promise<void>): Promise<void> {
+  const required = publicationLabels(issue, ci);
+  const pr = await publicationState(url, branch, base);
+  verifyPublication(pr, issue, body, required, true, head);
+  if (!draft) {
+    await beforeWrite?.();
+    await gh("pr", "ready", url, "-R", config.repo);
+    verifyPublication(await publicationState(url, branch, base), issue, body, required, false, head);
+  }
+}
+
+export async function openPR(issue: Issue, branch: string, base: string, body: string, draft = false,
+  extraLabels: string[] = [], beforeWrite?: () => Promise<void>): Promise<string> {
+  const prLabels = publicationLabels(issue, extraLabels);
   const milestone = issue.milestone?.title;
+  await beforeWrite?.();
   const url = await gh(
     "pr", "create", "-R", config.repo,
     "--head", branch, "--base", base,
     "--title", `[nona] ${issue.title}`,
-    "--body", `Closes #${issue.number}\n\n${body}`.slice(0, 60000),
+    "--body", publicationBody(issue, body),
     ...prLabels.flatMap((l) => ["--label", l]),
     ...(milestone ? ["--milestone", milestone] : []),
-    ...(draft ? ["--draft"] : []),
+    "--draft",
   );
-  await verifyPRLabels(url, prLabels, milestone);
+  const head = await stagePR(url, issue, branch, base, body, extraLabels, beforeWrite);
+  if (!draft) await finishPR(url, issue, branch, base, body, extraLabels, false, head, beforeWrite);
   return url;
 }
 
@@ -302,7 +358,9 @@ export interface Milestone {
 }
 
 export async function listMilestones(state: "open" | "all" = "open"): Promise<Milestone[]> {
-  return JSON.parse(await gh("api", `repos/${config.repo}/milestones?state=${state}&per_page=100`));
+  const pages = await maintenanceAPI("--paginate", "--slurp", `repos/${config.repo}/milestones?state=${state}&per_page=100`);
+  if (!Array.isArray(pages) || !pages.length || !pages.every(Array.isArray)) throw new Error("Invalid milestone pages");
+  return pages.flat();
 }
 
 export async function createMilestone(title: string): Promise<Milestone> {
@@ -366,18 +424,19 @@ export interface MilestoneIssue {
  * `gh issue list --milestone` now and then came back empty for a version that still had open issues,
  * and the harness then took the next version as the current one and started its issues.
  */
-export async function issuesInMilestone(title: string): Promise<MilestoneIssue[]> {
-  const ms =
-    (await listMilestones("open")).find((m) => m.title === title) ??
-    (await listMilestones("all")).find((m) => m.title === title);
-  if (!ms) throw new Error(`Requested milestone ${title} is unavailable; cannot verify its issues`);
+export async function issuesInMilestone(milestone: string | Milestone): Promise<MilestoneIssue[]> {
+  const ms = typeof milestone === "string"
+    ? (await listMilestones("all")).find(m => m.title === milestone)
+    : milestone;
+  if (!ms || !Number.isSafeInteger(ms.number) || ms.number <= 0)
+    throw new Error(`Requested milestone ${ms?.title ?? milestone} is unavailable; cannot verify its issues`);
   const out = await gh(
     "api", "--paginate", `repos/${config.repo}/issues?milestone=${ms.number}&state=all&per_page=100`,
     "--jq", ".[] | select(.pull_request == null) | {number, title, state: (.state | ascii_upcase), labels: [.labels[] | {name}], createdAt: .created_at}",
   );
   const issues = out.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as MilestoneIssue);
   if (issues.length === 0 && (ms.open_issues !== 0 || ms.closed_issues !== 0))
-    throw new Error(`Milestone ${title} returned no issues without verified zero counters`);
+    throw new Error(`Milestone ${ms.title} returned no issues without verified zero counters`);
   return issues;
 }
 
@@ -516,6 +575,10 @@ export async function releaseWorkflowRuns(sha: string): Promise<ReleaseWorkflowR
 export interface PrInfo {
   number: number;
   url: string;
+  state?: string;
+  baseRefName?: string;
+  isCrossRepository?: boolean;
+  headRepository?: { nameWithOwner?: string };
   headRefName: string;
   headRefOid: string;
   isDraft: boolean;
@@ -526,11 +589,11 @@ export interface PrInfo {
 }
 
 /** Open PRs the harness opened (branch nona/issue-N). */
-export async function listHarnessPRs(): Promise<PrInfo[]> {
+export async function listHarnessPRs(base: string): Promise<PrInfo[]> {
   const prs: PrInfo[] = JSON.parse(await gh("pr", "list", "-R", config.repo, "--state", "open", "--limit", "100",
-    "--json", "number,url,headRefName,headRefOid,isDraft,mergeable,mergeStateStatus,createdAt,statusCheckRollup"));
+    "--base", base, "--json", prIdentityFields + ",number,headRefOid,isDraft,mergeable,mergeStateStatus,createdAt,statusCheckRollup"));
   return prs
-    .filter((p) => /^nona\/issue-\d+$/.test(p.headRefName))
+    .filter(p => harnessBranch.test(p.headRefName) && sameRepoPR(p, base, p.headRefName))
     .map((p) => ({ ...p, statusCheckRollup: latestChecks(p.statusCheckRollup ?? []) }));
 }
 
@@ -560,9 +623,42 @@ async function pickMergeMethod(): Promise<string> {
   return allowedMethods.includes(config.mergeMethod) ? config.mergeMethod : (allowedMethods[0] ?? "merge");
 }
 
-export async function mergePR(pr: PrInfo): Promise<void> {
+export function checksSucceeded(checks: any[]): boolean {
+  const outcomes = checks.map(c => String(c.conclusion ?? c.state ?? "").toUpperCase());
+  return !checks.some(isPending) && outcomes.includes("SUCCESS") &&
+    outcomes.every(outcome => ["SUCCESS", "SKIPPED", "NEUTRAL"].includes(outcome));
+}
+
+export async function mergePR(pr: PrInfo, base?: string, beforeMerge?: () => Promise<void>): Promise<void> {
+  const expectedBase = base ?? (config.baseBranch || await defaultBranch());
+  await beforeMerge?.();
+  // Some repositories delete merged branches automatically. Even without --delete-branch
+  // a dependent PR needs its parent preserved until the stack has been retargeted.
+  const children = await maintenanceAPI(`repos/${config.repo}/pulls?state=open&base=${encodeURIComponent(pr.headRefName)}&per_page=1`);
+  if (!Array.isArray(children) || children.length) throw new Error("Dependent PRs or unknown stack state; preserving the parent branch");
+  const live = JSON.parse(await gh("pr", "view", String(pr.number), "-R", config.repo, "--json",
+    prIdentityFields + ",number,headRefOid,isDraft,mergeable,mergeStateStatus,statusCheckRollup"));
+  if (!sameRepoPR(live, expectedBase, pr.headRefName) || live.number !== pr.number || live.isDraft !== false ||
+    !/^[a-f\d]{40}$/i.test(pr.headRefOid) || live.headRefOid !== pr.headRefOid ||
+    live.mergeable !== "MERGEABLE" || !["CLEAN", "HAS_HOOKS"].includes(live.mergeStateStatus) ||
+    !Array.isArray(live.statusCheckRollup) || !checksSucceeded(latestChecks(live.statusCheckRollup)))
+    throw new Error("PR identity, base, mergeability or current checks no longer authorize this merge");
   const method = await pickMergeMethod();
-  await gh("pr", "merge", String(pr.number), "-R", config.repo, `--${method}`, "--delete-branch", "--match-head-commit", pr.headRefOid);
+  await gh("pr", "merge", String(pr.number), "-R", config.repo, `--${method}`, "--match-head-commit", pr.headRefOid);
+}
+
+/** Compare the complete REST file inventory to the pinned PR's changed_files count.
+ * The GitHub API returns at most 3000 files. A partial inventory cannot select CI. */
+export async function pullRequestCILabels(issue: Issue, number: number, count: number): Promise<string[]> {
+  if (!Number.isSafeInteger(count) || count < 0 || count > 3000) throw new Error("PR changed-file count unavailable or exceeds API limit");
+  const rows = await gh("api", "--paginate", `repos/${config.repo}/pulls/${number}/files?per_page=100`,
+    "--jq", ".[] | {filename,previous_filename}");
+  const files = rows.split("\n").filter(Boolean).map(line => JSON.parse(line));
+  if (files.length !== count || new Set(files.map(f => f?.filename)).size !== count ||
+    !files.every(f => typeof f?.filename === "string" && f.filename.length &&
+      (f.previous_filename == null || (typeof f.previous_filename === "string" && f.previous_filename.length))))
+    throw new Error("Incomplete PR file inventory");
+  return ciLabels(issue, files.flatMap(f => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
 }
 
 /** Accepted is asynchronous: the response has no resulting commit SHA. Never retry here. */
@@ -654,12 +750,6 @@ export async function closePR(prNumber: number, body: string): Promise<void> {
   await gh("pr", "close", String(prNumber), "-R", config.repo, "--comment", body, "--delete-branch");
 }
 
-/** Close an issue as not planned with a comment, releasing the harness claim. */
-export async function closeIssue(issueNumber: number, body: string): Promise<void> {
-  await gh("issue", "edit", String(issueNumber), "-R", config.repo, ...unclaim()).catch(() => {});
-  await gh("issue", "close", String(issueNumber), "-R", config.repo, "--reason", "not planned", "--comment", body);
-}
-
 export async function commentPR(prNumber: number, body: string): Promise<void> {
   await gh("pr", "comment", String(prNumber), "-R", config.repo, "--body", body);
 }
@@ -671,14 +761,47 @@ export async function countPRComments(prNumber: number, needle: string): Promise
 }
 
 /** Merge commit of the merged PR that closed this issue, if any. */
-export async function closingMergeCommit(issueNumber: number): Promise<string | null> {
+export async function closingMergeCommit(issueNumber: number, base: string): Promise<string | null> {
   const prs = JSON.parse(await gh("issue", "view", String(issueNumber), "-R", config.repo, "--json", "closedByPullRequestsReferences",
     "--jq", ".closedByPullRequestsReferences"));
-  for (const p of prs ?? []) {
-    const info = JSON.parse(await gh("pr", "view", String(p.number), "-R", config.repo, "--json", "state,mergeCommit"));
-    if (info.state === "MERGED" && info.mergeCommit?.oid) return info.mergeCommit.oid;
+  if (!Array.isArray(prs)) throw new Error("Closing PR inventory is unavailable");
+  const commits = new Set<string>();
+  for (const p of prs) {
+    if (`${p?.repository?.owner?.login}/${p?.repository?.name}`.toLowerCase() !== config.repo.toLowerCase()) continue;
+    const info = JSON.parse(await gh("pr", "view", String(p.number), "-R", config.repo, "--json", "state,baseRefName,mergeCommit"));
+    if (info.state !== "MERGED" || info.baseRefName !== base) continue;
+    if (!/^[a-f\d]{40}$/i.test(info.mergeCommit?.oid ?? "")) throw new Error("Merged release PR commit unavailable");
+    commits.add(info.mergeCommit.oid);
   }
-  return null;
+  if (commits.size > 1) throw new Error("Multiple closing release PR commits require an operator decision");
+  return [...commits][0] ?? null;
+}
+
+/** New attempts write a verified no-change receipt only after confirming closure.
+ * A generic done label also means "opened a PR", and carries no verified SHA. */
+export async function verifiedReleaseHead(issue: number, milestone: Milestone, base: string): Promise<string | null> {
+  const endpoint = `repos/${config.repo}/issues/${issue}`;
+  const closed = await maintenanceAPI(endpoint);
+  if (closed?.number !== issue || closed.state !== "closed" || closed.state_reason !== "completed" ||
+    !Number.isFinite(Date.parse(closed.closed_at)) || !Array.isArray(closed.labels) ||
+    !closed.labels.some((l: any) => l?.name === labels.done) ||
+    closed.labels.some((l: any) => !l?.name || [labels.wip, labels.failed, config.claimLabel].includes(l.name)) ||
+    closed.milestone?.number !== milestone.number || closed.milestone?.title !== milestone.title) return null;
+  const login = await gh("api", "user", "--jq", ".login");
+  const comments = await gh("api", "--paginate", endpoint + "/comments?per_page=100", "--jq",
+    '.[] | select(.body | contains("<!-- nona-status ")) | {body,author:.user.login}');
+  const last = comments.split("\n").filter(Boolean).at(-1);
+  if (!last) return null;
+  const comment = JSON.parse(last);
+  if (!login || comment.author?.toLowerCase() !== login.toLowerCase() || typeof comment.body !== "string") return null;
+  const marker = comment.body.slice(comment.body.lastIndexOf(MARKER));
+  const match = /^<!-- nona-status (\{[^\n]*\}) -->\s*$/.exec(marker);
+  if (!match) return null;
+  const s = JSON.parse(match[1]);
+  if (s.state !== "done" || s.phase !== "verified — no changes needed" || s.repo !== config.repo || s.issue !== issue ||
+    s.closedAt !== closed.closed_at || s.milestone !== milestone.number || s.version !== milestone.title || s.base !== base || typeof s.nonce !== "string" ||
+    !s.nonce || !/^[a-f\d]{40}$/i.test(s.verifiedHead ?? "")) return null;
+  return s.verifiedHead;
 }
 
 export async function setLabels(issueNumber: number, add: string[], remove: string[]): Promise<void> {

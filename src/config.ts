@@ -1,11 +1,9 @@
-import { existsSync } from "node:fs";
+import "../scripts/environment.mjs";
+import { existsSync, lstatSync } from "node:fs";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-// Load .env if present. Variables already set in the environment win.
-if (existsSync(".env")) process.loadEnvFile(".env");
-// Per-target-repo settings committed with the harness: repos/<owner>__<name>.env (lowest priority).
 const repoEnv = process.env.NONA_REPO ? `repos/${process.env.NONA_REPO.replace("/", "__")}.env` : "";
-if (repoEnv && existsSync(repoEnv)) process.loadEnvFile(repoEnv);
 
 function env(name: string, fallback?: string): string {
   const v = process.env[name] ?? fallback;
@@ -97,12 +95,12 @@ export const config = {
    */
   testPolicy: env("NONA_TEST_POLICY", "targeted") as "targeted" | "full",
   /** Max parallel test processes agents may use (e.g. node --test --test-concurrency). */
-  testConcurrency: Number(env("NONA_TEST_CONCURRENCY", "2")),
+  testConcurrency: Number(env("NONA_TEST_CONCURRENCY", env("NONA_REPO").toLowerCase() === "40oleg/nona" ? "1" : "2")),
   /** OS priority of the harness and everything it spawns: low | below_normal | normal. */
   priority: env("NONA_PRIORITY", "below_normal") as "low" | "below_normal" | "normal",
   /** Every N minutes the status comment on each in-progress issue is refreshed on GitHub. */
   ghHeartbeatMin: Number(env("NONA_GH_HEARTBEAT", "30")),
-  /** A wip issue whose status comment is older than this is considered abandoned and taken over. */
+  /** Legacy observation setting. Recovery of an existing claim requires operator verification. */
   staleMin: Number(env("NONA_STALE_AFTER", "75")),
   /** Merge the harness's own PRs once CI is green (draft PRs are never merged). */
   autoMerge: env("NONA_AUTO_MERGE", "true") === "true",
@@ -166,6 +164,23 @@ export const config = {
   rateLimitPauseMin: Number(env("NONA_RATE_LIMIT_PAUSE", "30")),
   repoEnvFile: repoEnv && existsSync(repoEnv) ? repoEnv : "",
 };
+
+export const isNona = config.repo.toLowerCase() === "40oleg/nona";
+if (isNona) {
+  if (!Number.isInteger(config.maxParallel) || config.maxParallel < 1 || config.maxParallel > 3)
+    throw new Error("NONA_MAX_PARALLEL must be an integer from 1 to 3 for Nona");
+  if (config.testPolicy !== "targeted") throw new Error("NONA_TEST_POLICY must be targeted for Nona");
+  if (config.testConcurrency !== 1) throw new Error("NONA_TEST_CONCURRENCY must be 1 for Nona");
+  if (config.priority !== "below_normal") throw new Error("NONA_PRIORITY must be below_normal for Nona");
+}
+
+export function assertNoOperatorHold(): void {
+  const checkoutState = fileURLToPath(new URL("../.nona", import.meta.url));
+  for (const directory of new Set([checkoutState, resolve(".nona"), config.workDir])) {
+    const hold = resolve(directory, "operator-hold.json");
+    if (lstatSync(hold, { throwIfNoEntry: false })) throw new Error(`Controller startup held by ${hold}`);
+  }
+}
 
 // Commit identity for everything we spawn (git, agents): env vars beat any git config.
 {

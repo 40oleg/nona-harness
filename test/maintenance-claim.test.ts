@@ -5,7 +5,7 @@ process.env.NONA_REPO = "40oleg/maintenance-fixture";
 process.env.NONA_PROVIDER = "codex";
 process.env.NONA_CLAIM_LABEL = "blocked";
 const head = "a".repeat(40), base = "b".repeat(40);
-const pr = { number: 1001, url: "https://example.test/pr/1001", headRefName: "nona/issue-1", headRefOid: head,
+const pr = { number: 1001, url: "https://github.com/40oleg/maintenance-fixture/pull/1001", headRefName: "nona/issue-1", headRefOid: head,
   isDraft: false, mergeable: "CONFLICTING" as const, mergeStateStatus: "DIRTY", createdAt: "2026-11-01T00:00:00Z", statusCheckRollup: [] };
 const historical = [
   { id: 10, body: '✅ old DONE\n<!-- nona-status {"state":"done","note":"original bytes"} -->', user: { login: "old-worker" } },
@@ -18,6 +18,7 @@ let sequence = 100;
 let update: (number: number, expected: string) => Promise<void>;
 let compare: any, commit: any;
 let onWait: (() => void) | undefined;
+let files: { filename: string; previous_filename?: string }[], prLabels: string[];
 mock.module("node:timers/promises", { namedExports: { setTimeout: async (_ms: number, _value: unknown, options: any) => {
   options?.signal?.throwIfAborted(); onWait?.(); options?.signal?.throwIfAborted();
 } } });
@@ -36,6 +37,12 @@ mock.module("../src/sh.ts", { namedExports: {
     if (failure === `${method}:${path}`) throw new Error("fixture transport failure");
     const body = args.find(a => a.startsWith("body="))?.slice(5);
     if (args[0] === "issue") return JSON.stringify(issue);
+    if (args[0] === "pr" && args[1] === "view") return JSON.stringify({ labels: prLabels.map(name => ({ name })), headRefOid: pull.head.sha });
+    if (path.endsWith("/files?per_page=100")) return files.map(f => JSON.stringify(f)).join("\n");
+    if (path.endsWith("/issues/1001/labels") && method === "POST") {
+      prLabels.push(...args.filter(a => a.startsWith("labels[]=")).map(a => a.slice(9)));
+      return JSON.stringify(prLabels);
+    }
     if (path === "user") return JSON.stringify({ login: "owner" });
     if (path.endsWith("/update-branch") && method === "PUT") {
       const expected = args.find(a => a.startsWith("expected_head_sha="))!.split("=")[1];
@@ -75,13 +82,31 @@ beforeEach(() => {
   comments = structuredClone(historical); events = [];
   issue = { number: 1, title: "fix", body: "", url: "https://example.test/issues/1", state: "OPEN", assignees: [],
     milestone: { number: 5, title: "v0.1.0" }, labels: ["nona-agent", "bug", "nona-agent:done", "nona-agent:failed", "keep"].map(name => ({ name })) };
-  pull = { number: 1001, state: "open", draft: false,
+  files = [{ filename: "README.md" }]; prLabels = [];
+  pull = { number: 1001, state: "open", draft: false, changed_files: files.length,
     head: { ref: "nona/issue-1", sha: head, repo: { full_name: "40oleg/maintenance-fixture" } },
     base: { ref: "main", sha: base, repo: { full_name: "40oleg/maintenance-fixture" } } };
   compare = { base_commit: { sha: base }, merge_base_commit: { sha: "d".repeat(40) }, status: "behind", ahead_by: 0, behind_by: 1 };
   commit = { sha: "c".repeat(40), parents: [{ sha: head }, { sha: base }] };
   update = async (_number, expected) => { assert.equal(expected, head); pull.head.sha = commit.sha; };
   onWait = undefined;
+});
+
+test("BEHIND repairs validation labels for the pinned diff before triggering CI", async () => {
+  files = [{ filename: "misc/moved.ts", previous_filename: "src/runtime/gc.ts" }];
+  const c = claim(); await c.acquire();
+  update = async () => {
+    assert.deepEqual(prLabels.sort(), ["full-ci", "gc-stress"]);
+    pull.head.sha = commit.sha;
+  };
+  assert.equal((await c.updateBranch(new AbortController().signal)).updated, true);
+});
+
+test("BEHIND stops before updating when the PR file inventory is incomplete", async () => {
+  pull.changed_files = 2;
+  const c = claim(); await c.acquire();
+  await assert.rejects(c.updateBranch(new AbortController().signal), /file/i);
+  assert.ok(!requests.some(args => args.includes("PUT")));
 });
 
 test("BEHIND owned API transition verifies parents, pins own new head, serializes heartbeat and releases only its claim", async () => {

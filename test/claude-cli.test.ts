@@ -1,0 +1,83 @@
+import assert from "node:assert/strict";
+import { spawn, type SpawnOptions } from "node:child_process";
+import { after, mock, test } from "node:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
+
+const directory = mkdtempSync(join(tmpdir(), "nona-claude-cli-"));
+Object.assign(process.env, { NONA_REPO: "owner/fixture", NONA_PROVIDER: "claude", NONA_WORKDIR: directory });
+after(() => rmSync(directory, { recursive: true, force: true }));
+const fixture = `
+  const { spawn } = require("node:child_process");
+  const { writeFileSync, renameSync } = require("node:fs");
+  let prompt = ""; process.stdin.on("data", d => prompt += d);
+  process.stdin.on("end", () => {
+    const {scenario, file} = JSON.parse(prompt);
+    if (scenario === "wait") {
+      const worker = spawn(process.execPath, ["-e", "setTimeout(()=>{}, 8000)"], { stdio: "ignore", windowsHide: true });
+      writeFileSync(file + ".tmp", String(worker.pid)); renameSync(file + ".tmp", file);
+    }
+    if (scenario === "rate_limit" || scenario === "billing_error")
+      console.log(JSON.stringify({type: "assistant", error: scenario}));
+    console.log(JSON.stringify({type: "result", subtype: "success", result: "done", num_turns: 1, total_cost_usd: 0.1}));
+    if (scenario !== "ok") process.exitCode = 9;
+  });
+`;
+let launches = 0;
+mock.module("node:child_process", { namedExports: { spawn: (cmd: string, args: string[], options: SpawnOptions) => {
+  if (cmd !== "claude-fixture") return spawn(cmd, args, options);
+  launches++;
+  return spawn(process.execPath, ["-e", fixture], options);
+} } });
+process.env.NONA_CLAUDE_BIN = "claude-fixture";
+const { runAgent } = await import("../src/agent.js");
+function run(scenario: string, signal = new AbortController().signal, file?: string) {
+  return runAgent({ issue: 1, label: "cli", log: { info() {}, warn() {}, error() {} },
+    prompt: JSON.stringify({ scenario, file }), cwd: directory, model: "fixture", mode: "subscription", signal });
+}
+
+test("an already cancelled CLI request never launches an agent", async () => {
+  const before = launches;
+  const result = await run("ok", AbortSignal.abort());
+  assert.equal(launches, before);
+  assert.equal(result.ok, false);
+  assert.match(result.text, /abort/i);
+});
+test("a successful Claude event cannot hide a nonzero exit", async () => {
+  const result = await run("nonzero");
+  assert.equal(result.ok, false);
+  assert.equal(result.costUsd, 0.1);
+  assert.match(result.text, /code 9/);
+});
+for (const [error, stop] of [["rate_limit", "rate_limit"], ["billing_error", "billing"]]) {
+  test(`a nonzero exit retains Claude's ${stop} classification`, async () => {
+    const result = await run(error);
+    assert.equal(result.ok, false);
+    assert.equal(result.stop, stop);
+  });
+}
+test("cancelling a CLI request after its success event terminates its working descendant", async () => {
+  const controller = new AbortController();
+  const file = join(directory, "child.pid");
+  const pending = run("wait", controller.signal, file);
+  try {
+    for (let i = 0; i < 150 && !existsSync(file); i++) await pause(20);
+    const pid = Number(readFileSync(file, "utf8"));
+    assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid);
+    controller.abort();
+    const result = await pending;
+    let gone = false;
+    for (let i = 0; i < 100 && !gone; i++) {
+      try { process.kill(pid, 0); } catch (error) {
+        assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
+        gone = true;
+      }
+      if (!gone) await pause(20);
+    }
+    assert.ok(gone, "the CLI's descendant must be gone before cancellation settles");
+    assert.equal(result.ok, false);
+    assert.match(result.text, /abort/i);
+  } finally { controller.abort(); await pending; }
+});

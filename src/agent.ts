@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { config } from "./config.js";
 import { runCodex } from "./codex-agent.js";
+import { AgentCleanupError, waitForAgentExit } from "./agent-process.js";
 import { addCost, fmtDuration, touch, type IssueLog } from "./log.js";
 
 /**
@@ -129,7 +130,8 @@ class Tracker {
   finish(err?: unknown): AgentResult {
     if (err) {
       this.r.ok = false;
-      this.r.text ||= String((err as any)?.message ?? err);
+      const cause = String((err as any)?.message ?? err);
+      this.r.text = this.r.text ? `${cause}\n${this.r.text}` : cause;
     }
     if (!this.r.ok && BILLING_TEXT.test(this.r.text)) this.r.stop = "billing";
     if (!this.r.ok && !this.r.stop && NETWORK_TEXT.test(this.r.text)) this.r.stop = "network";
@@ -160,7 +162,7 @@ async function runSdk(o: RunOptions, abortController: AbortController, t: Tracke
   for await (const msg of run) t.feed(msg);
 }
 
-function runCli(o: RunOptions, signal: AbortSignal, t: Tracker): Promise<void> {
+async function runCli(o: RunOptions, signal: AbortSignal, t: Tracker): Promise<void> {
   const args = [
     "-p", "--output-format", "stream-json", "--verbose",
     "--model", o.model,
@@ -174,30 +176,30 @@ function runCli(o: RunOptions, signal: AbortSignal, t: Tracker): Promise<void> {
   delete env.ANTHROPIC_API_KEY;
   delete env.ANTHROPIC_AUTH_TOKEN;
 
-  return new Promise((resolve, reject) => {
-    const child = spawn(config.claudeBin, args, { cwd: o.cwd, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-    const onAbort = () => child.kill();
-    signal.addEventListener("abort", onAbort, { once: true });
-    let stderr = "";
-    child.stderr.on("data", (d) => {
-      stderr = (stderr + d).slice(-8000);
-    });
-    createInterface({ input: child.stdout }).on("line", (line) => {
-      if (!line.startsWith("{")) return;
-      try {
-        t.feed(JSON.parse(line));
-      } catch {
-        /* ignore non-JSON noise */
-      }
-    });
-    child.on("error", reject);
-    child.on("close", (code) => {
-      signal.removeEventListener("abort", onAbort);
-      if (code === 0 || t.r.turns > 0 || t.r.stop) resolve();
-      else reject(new Error(`claude exited with code ${code}: ${stderr.trim()}`));
-    });
-    child.stdin.end(o.prompt);
+  if (signal.aborted) throw new Error("Claude run aborted before launch");
+  const child = spawn(config.claudeBin, args, { cwd: o.cwd, env, stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true, detached: process.platform !== "win32" });
+  let spawnError: Error | undefined;
+  child.stdin.on("error", (e: NodeJS.ErrnoException) => { if (e.code !== "EPIPE") spawnError ??= e; });
+  let stderr = "";
+  child.stderr.on("data", (d) => {
+    stderr = (stderr + d).slice(-8000);
   });
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    if (!line.startsWith("{")) return;
+    try {
+      t.feed(JSON.parse(line));
+    } catch {
+      /* ignore non-JSON noise */
+    }
+  });
+  child.once("error", (e) => { spawnError = e; });
+  const exited = waitForAgentExit(child, signal);
+  child.stdin.end(o.prompt);
+  const { code, exitSignal } = await exited;
+  if (signal.aborted) throw new Error("Claude run aborted");
+  if (spawnError) throw spawnError;
+  if (code !== 0) throw new Error(`claude exited with ${exitSignal ?? "code " + code}: ${stderr.trim()}`);
 }
 
 /** Run one agent to completion (or timeout / abort) and report what happened. */
@@ -228,11 +230,13 @@ export async function runAgent(o: RunOptions): Promise<AgentResult> {
     clearTimeout(timer);
     o.signal.removeEventListener("abort", onAbort);
   }
-  const r = codexResult ?? t.finish(timedOut ? new Error(`timed out after ${config.agentTimeoutMin} min`) : err);
+  const r = codexResult ?? t.finish(err);
+  if (err instanceof AgentCleanupError) r.error = "cleanup_failed";
   if (config.provider === "codex") r.costKnown = false;
   if (timedOut) {
     r.ok = false;
-    r.text = `timed out after ${config.agentTimeoutMin} min`;
+    const timeout = `timed out after ${config.agentTimeoutMin} min`;
+    r.text = r.error === "cleanup_failed" ? `${timeout}; ${r.text}` : timeout;
   }
   r.timedOut = timedOut;
   addCost(o.issue, r.costUsd);

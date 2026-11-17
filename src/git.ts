@@ -55,15 +55,48 @@ export function createWorkspace(issueNumber: number, base: string): Promise<Work
       throw error;
     });
     if (existing) throw new Error(`Workspace retained or unknown; coordinator must explicitly preserve/resume it: ${dir}`);
-    await git(repoDir, "fetch", "origin", "--prune");
+    await git(repoDir, "fetch", "--no-prune", "origin");
+    // A deleted remote branch can still have a tracking ref. Select a real origin
+    // commit and prove the local branch is expendable before pruning worktree metadata.
+    const baseRef = `refs/heads/${base}`, branchRef = `refs/heads/${branch}`;
+    const listing = await git(repoDir, "ls-remote", "--heads", "origin", baseRef, branchRef);
+    const heads = new Map<string, string>();
+    for (const row of listing.split(/\r?\n/)) {
+      const [sha, ref] = row.split("\t");
+      if (!/^[\da-f]{40}$/i.test(sha) || ![baseRef, branchRef].includes(ref) || heads.has(ref))
+        throw new Error("Unexpected origin branch metadata during workspace preparation");
+      heads.set(ref, sha);
+    }
+    const baseSha = heads.get(baseRef), remote = heads.get(branchRef);
+    if (!baseSha || await git(repoDir, "rev-parse", "--verify", `refs/remotes/origin/${base}`) !== baseSha)
+      throw new Error("Origin base changed or is unavailable during workspace preparation");
+    const count = remote ? await git(repoDir, "rev-list", "--count", `${baseSha}..${remote}`) : "0";
+    if (!/^\d+$/.test(count)) throw new Error("Unknown remote commit count during workspace preparation");
+    const resumed = count !== "0", target = resumed ? remote! : baseSha;
+    const local = await git(repoDir, "for-each-ref", "--format=%(refname) %(objectname)", branchRef);
+    if (local) {
+      const [ref, tip] = local.split(" ");
+      if (ref !== branchRef || !/^[\da-f]{40}$/i.test(tip) || local !== ref + " " + tip)
+        throw new Error(`Local branch metadata uncertain; retained: ${branch}`);
+      await git(repoDir, "merge-base", "--is-ancestor", tip, target).catch(() => {
+        throw new Error(`Local branch may contain unpublished commits; retained: ${branch} at ${tip}`);
+      });
+    }
     await git(repoDir, "worktree", "prune");
-    // Continue from work an interrupted run already pushed, if any.
-    const remote = `origin/${branch}`;
-    const hasRemote = await git(repoDir, "rev-parse", "--verify", "--quiet", remote).then(() => true, () => false);
-    const ahead = hasRemote ? Number(await git(repoDir, "rev-list", "--count", `origin/${base}..${remote}`)) : 0;
-    await git(repoDir, "worktree", "add", "-B", branch, dir, ahead > 0 ? remote : `origin/${base}`);
-    return { dir, branch, base, resumed: ahead > 0 };
+    if (local) {
+      await git(repoDir, "worktree", "add", dir, branch);
+      await git(dir, "merge", "--ff-only", target);
+    } else {
+      await git(repoDir, "worktree", "add", "-b", branch, dir, target);
+    }
+    if (await git(dir, "rev-parse", "HEAD") !== target) throw new Error(`Workspace tip changed during preparation; retained: ${dir}`);
+    return { dir, branch, base, resumed };
   });
+}
+
+export async function workspaceClean(ws: Workspace, includeIgnored = false): Promise<boolean> {
+  const status = await git(ws.dir, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", ...(includeIgnored ? ["--ignored"] : []));
+  return status === "";
 }
 
 export function removeWorkspace(ws: Workspace, publishedHead?: string, beforeRemove?: () => Promise<void>): Promise<void> {
@@ -77,6 +110,10 @@ export function removeWorkspace(ws: Workspace, publishedHead?: string, beforeRem
         throw new Error(`Refusing workspace removal through a reparse/redirected path: ${path}`);
       if (dirname(path) === path) break;
     }
+    // An ignored dependency tree or local evidence already prevents removal.
+    // Let Git summarize whole directories before walking and checking every path.
+    if (publishedHead && await git(target, "status", "--porcelain", "--untracked-files=normal", "--ignored", "--ignore-submodules=none"))
+      throw new Error(`Workspace has unpublished changes; retained: ${target}`);
     const checkContents = async (path: string): Promise<void> => {
       for (const entry of await readdir(path, { withFileTypes: true })) {
         const child = join(path, entry.name);
@@ -98,9 +135,9 @@ export function removeWorkspace(ws: Workspace, publishedHead?: string, beforeRem
     };
     await checkContents(target);
     await beforeRemove?.();
-    if (publishedHead && (await workspaceHead(ws) !== publishedHead || await git(ws.dir, "status", "--porcelain")))
+    if (!publishedHead || await workspaceHead(ws) !== publishedHead || !await workspaceClean(ws, true))
       throw new Error(`Workspace has unpublished changes; retained: ${target}`);
-    await git(repoDir, "worktree", "remove", "--force", target);
+    await git(repoDir, "worktree", "remove", target);
     await git(repoDir, "worktree", "prune").catch(() => {});
   });
 }
@@ -111,8 +148,17 @@ export function removeWorkspace(ws: Workspace, publishedHead?: string, beforeRem
  * the working tree, so the commits are not lost when the harness pushes its own branch.
  */
 export async function reattach(ws: Workspace): Promise<void> {
-  const current = (await git(ws.dir, "rev-parse", "--abbrev-ref", "HEAD").catch(() => "")).trim();
-  if (current !== ws.branch) await git(ws.dir, "checkout", "-B", ws.branch);
+  if (await git(ws.dir, "rev-parse", "--abbrev-ref", "HEAD") === ws.branch) return;
+  const head = await workspaceHead(ws);
+  const ref = `refs/heads/${ws.branch}`;
+  // A local non-forcing fetch checks the ref update under Git's own locks. It
+  // also refuses to advance another worktree's checked-out branch. The index
+  // and working files stay on the agent branch until both tips match.
+  await git(ws.dir, "fetch", "--no-prune", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", ".", `${head}:${ref}`)
+    .catch(error => { throw new Error(`Cannot fast-forward ${ws.branch}; both branches retained: ${error.message}`); });
+  if (await workspaceHead(ws) !== head || await git(ws.dir, "rev-parse", "--verify", ref) !== head)
+    throw new Error(`Branch changed during reattachment; workspace retained: ${ws.dir}`);
+  await git(ws.dir, "checkout", "--no-overwrite-ignore", ws.branch);
 }
 
 /** Commit anything the agent left uncommitted. Returns true if something was committed. */
@@ -146,7 +192,10 @@ export async function diffStat(ws: Workspace): Promise<string> {
 
 /** Paths the branch changes relative to base. */
 export async function changedFiles(ws: Workspace): Promise<string[]> {
-  return (await git(ws.dir, "diff", "--name-only", `origin/${ws.base}...HEAD`)).split(/\r?\n/).filter(Boolean);
+  // Report both sides of moves. NUL-terminated raw stdout preserves quoted and whitespace-leading names.
+  const { stdout } = await execFileAsync("git", ["diff", "--no-renames", "--name-only", "-z", `origin/${ws.base}...HEAD`, "--"],
+    { cwd: ws.dir, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 3 * 60_000, windowsHide: true });
+  return stdout.split("\0").filter(Boolean);
 }
 
 /** One line per commit + diffstat of what the branch already has on top of base. */
@@ -155,22 +204,16 @@ export async function priorWork(ws: Workspace): Promise<string> {
   return `${logs}\n\n${await diffStat(ws)}`;
 }
 
-/** Throw away the branch's commits and start again from base. */
-export async function resetToBase(ws: Workspace): Promise<void> {
-  await git(ws.dir, "reset", "--hard", `origin/${ws.base}`);
-  await git(ws.dir, "clean", "-fd");
-}
-
 /** Push progress so a crashed run can be resumed elsewhere. No-op when there is nothing to push. */
-export async function pushProgress(ws: Workspace): Promise<void> {
-  if ((await commitsAhead(ws)) > 0) await push(ws);
-  else await git(ws.dir, "push", "--force", "origin", `:${ws.branch}`).catch(() => {}); // reset to base → drop stale remote branch
+export async function pushProgress(ws: Workspace, beforePush?: () => Promise<void>): Promise<void> {
+  if ((await commitsAhead(ws)) > 0) await push(ws, beforePush);
 }
 
-export async function push(ws: Workspace, beforePush?: () => Promise<void>, fastForwardOnly = false): Promise<void> {
+export async function push(ws: Workspace, beforePush?: () => Promise<void>, expectedHead?: string): Promise<void> {
   await reattach(ws);
   await beforePush?.();
-  await git(ws.dir, "push", ...(fastForwardOnly ? [] : ["--force"]), "-u", "origin", ws.branch);
+  if (expectedHead !== undefined && !/^[a-f\d]{40}$/i.test(expectedHead)) throw new Error("Invalid expected push head");
+  await git(ws.dir, "push", "-u", "origin", `${expectedHead ?? "HEAD"}:refs/heads/${ws.branch}`);
 }
 
 export async function workspaceHead(ws: Workspace): Promise<string> {
@@ -225,11 +268,19 @@ export async function remoteTagExists(tag: string): Promise<boolean> {
 }
 
 /** Create an annotated tag on `sha` and push it (this is what triggers tag-based release workflows). */
-export function tagAndPush(tag: string, sha: string, message: string): Promise<void> {
+export function tagAndPush(tag: string, sha: string, message: string, base: string): Promise<void> {
   return serialized(async () => {
+    if (!/^v\d+\.\d+\.\d+$/.test(tag) || !/^[a-f\d]{40}$/i.test(sha)) throw new Error("Invalid release tag or commit SHA");
     await git(repoDir, "fetch", "origin");
-    await git(repoDir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
-      "tag", "-a", tag, sha, "-m", message);
+    await git(repoDir, "merge-base", "--is-ancestor", sha, `refs/remotes/origin/${base}`);
+    if (await git(repoDir, "tag", "--list", tag)) {
+      const ref = `refs/tags/${tag}`;
+      if (await git(repoDir, "cat-file", "-t", ref) !== "tag" || await git(repoDir, "rev-parse", `${ref}^{commit}`) !== sha)
+        throw new Error(`Existing local release tag ${tag} does not match the verified annotated tag target ${sha}`);
+    } else {
+      await git(repoDir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
+        "tag", "-a", tag, sha, "-m", message);
+    }
     await git(repoDir, "push", "origin", `refs/tags/${tag}`);
   });
 }

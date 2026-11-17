@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { config } from "./config.js";
 
 const dir = join(config.workDir, "logs");
-mkdirSync(dir, { recursive: true });
 
 const pad = (n: number) => String(n).padStart(2, "0");
 function stamp(): string {
@@ -21,7 +20,10 @@ function write(file: string, line: string): void {
   try {
     const path = join(dir, file);
     // UTF-8 BOM on new files so Windows PowerShell's Get-Content shows "·", "→" etc. correctly.
-    if (!existsSync(path)) appendFileSync(path, "\uFEFF");
+    if (!existsSync(path)) {
+      mkdirSync(dir, { recursive: true });
+      appendFileSync(path, "\uFEFF");
+    }
     appendFileSync(path, line + "\n");
   } catch {
     /* logging must never break the harness */

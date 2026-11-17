@@ -79,18 +79,18 @@ test("next attempt and restarted module both hold existing unpublished/unknown w
 
 test("maintenance pushes check ownership after reattachment and use a nonforce push", async () => {
   currentBranch = "agent-branch";
-  await git.push(ws, async () => { calls.push(["owned-guard"]); }, true);
-  assert.deepEqual(calls.slice(-3), [["checkout", "-B", "nona/issue-1"], ["owned-guard"], ["push", "-u", "origin", "nona/issue-1"]]);
+  await git.push(ws, async () => { calls.push(["owned-guard"]); });
+  assert.deepEqual(calls.slice(-3), [["checkout", "--no-overwrite-ignore", "nona/issue-1"], ["owned-guard"], ["push", "-u", "origin", "HEAD:refs/heads/nona/issue-1"]]);
 });
 
 test("ownership loss at underlying push boundary never invokes git push", async () => {
-  await assert.rejects(git.push(ws, async () => { throw new Error("ownership lost"); }, true), /ownership lost/);
+  await assert.rejects(git.push(ws, async () => { throw new Error("ownership lost"); }), /ownership lost/);
   assert.ok(!calls.some(a => a[0] === "push"));
 });
 
-test("initial dispatch keeps its existing publication semantics", async () => {
+test("initial dispatch also requires a fast-forward push", async () => {
   await git.push(ws);
-  assert.deepEqual(calls.at(-1), ["push", "--force", "-u", "origin", "nona/issue-1"]);
+  assert.deepEqual(calls.at(-1), ["push", "-u", "origin", "HEAD:refs/heads/nona/issue-1"]);
 });
 
 test("cleanup rejects an escaped workspace target without invoking git remove", async () => {
@@ -108,7 +108,15 @@ test("postpublication edits or unexpected local commits are retained instead of 
 
 test("verified publication supports normal cleanup at the exact safe target", async () => {
   await git.removeWorkspace(ws, "a".repeat(40));
-  assert.ok(calls.some(a => a.join("|") === ["worktree", "remove", "--force", resolve(ws.dir)].join("|")));
+  assert.ok(calls.some(a => a.join("|") === ["worktree", "remove", resolve(ws.dir)].join("|")));
+});
+
+test("cleanup preserves unverified work and includes ignored and untracked files in its last clean check", async () => {
+  await assert.rejects(git.removeWorkspace(ws), /verified|unpublished/);
+  await git.removeWorkspace(ws, "a".repeat(40));
+  const status = calls.filter(a => a[0] === "status").at(-1)!;
+  assert.ok(status.includes("--ignored") && status.includes("--untracked-files=all"));
+  assert.ok(!calls.some(a => a.includes("remove") && a.includes("--force")));
 });
 
 test("cleanup accepts npm file-link leaves for maintenance and ordinary handle cleanup", async () => {
@@ -127,8 +135,8 @@ test("cleanup accepts npm file-link leaves for maintenance and ordinary handle c
     let guarded = false;
     await git.removeWorkspace(ws, "a".repeat(40), async () => { guarded = true; });
     assert.equal(guarded, true);
-    await git.removeWorkspace(ws); // main.handle's ordinary finally path has no head/guard.
-    assert.equal(calls.filter(a => a[0] === "worktree" && a[1] === "remove").length, 2);
+    await assert.rejects(git.removeWorkspace(ws), /verified|unpublished/);
+    assert.equal(calls.filter(a => a[0] === "worktree" && a[1] === "remove").length, 1);
     assert.ok(!directoriesRead.includes(link), "a file symlink must never be traversed");
     assert.equal(readFileSync(destination, "utf8"), "compiler fixture\n");
   } finally { unlinkSync(link); }
@@ -153,8 +161,8 @@ test("cleanup accepts a real ordinary node_modules/.bin file symlink without tra
   try {
     assert.equal(lstatSync(link).isSymbolicLink(), true);
     await git.removeWorkspace(ws, "a".repeat(40));
-    await git.removeWorkspace(ws);
-    assert.equal(calls.filter(a => a[0] === "worktree" && a[1] === "remove").length, 2);
+    await assert.rejects(git.removeWorkspace(ws), /verified|unpublished/);
+    assert.equal(calls.filter(a => a[0] === "worktree" && a[1] === "remove").length, 1);
     assert.ok(!directoriesRead.includes(link));
     assert.equal(readFileSync(destination, "utf8"), "real compiler fixture\n");
   } finally { unlinkSync(link); }
@@ -220,6 +228,18 @@ test("cleanup guard runs after filesystem preflight and can retain a published w
   assert.ok(!calls.some(a => a.includes("remove")));
 });
 
+test("cleanup retains ignored work created while verifying ownership", async () => {
+  await assert.rejects(git.removeWorkspace(ws, "a".repeat(40), async () => { changed = "!! local-evidence"; }), /unpublished/);
+  assert.ok(!calls.some(a => a.includes("remove")));
+});
+
+test("already dirty work bypasses recursive preflight and is preserved", async () => {
+  changed = "!! node_modules/";
+  await assert.rejects(git.removeWorkspace(ws, "a".repeat(40)), /unpublished/);
+  assert.equal(directoriesRead.length, 0);
+  assert.ok(!calls.some(a => a.includes("remove")));
+});
+
 test("cleanup and future preparation reject a junction at the intended target", async () => {
   const target = join(directory, "junction-target");
   mkdirSync(target);
@@ -240,6 +260,6 @@ test("cleanup rejects a junction inside the workspace before recursive removal",
   reparsePath = link;
   reparseTarget = target;
   await assert.rejects(git.removeWorkspace(ws, "a".repeat(40)), /containing a reparse\/redirected/);
-  assert.deepEqual(calls, []);
+  assert.ok(calls.every(a => a[0] === "status"), "only the read-only dirtiness preflight may run");
   assert.equal(readFileSync(join(target, "preserve.txt"), "utf8"), "preserve external target");
 });

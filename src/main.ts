@@ -1,13 +1,13 @@
-import { constants as osConstants, setPriority } from "node:os";
-import { spawn } from "node:child_process";
+import { lowerPriority, preventSleep } from "./resources.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import { NETWORK_TEXT, type AuthMode } from "./agent.js";
-import { config, labels } from "./config.js";
-import { commitsAhead, createWorkspace, diffStat, ensureClone, removeWorkspace, type Workspace } from "./git.js";
+import { AgentCleanupError } from "./agent-process.js";
+import { assertNoOperatorHold, config } from "./config.js";
+import { baseHead, commitsAhead, createWorkspace, diffStat, ensureClone, removeWorkspace, workspaceClean, workspaceHead, type Workspace } from "./git.js";
 import * as gh from "./github.js";
 import { activity, fmtDuration, forIssue, log, logDir, setPhase } from "./log.js";
 import { MODEL } from "./models.js";
-import { unclaimedMaintenanceIssue } from "./maintenance.js";
+import { OrdinaryClaim } from "./ordinary.js";
 import { runPipeline, StopError } from "./pipeline.js";
 import { publishPR } from "./publication.js";
 import { currentVersion, ensureMilestone, tendCurrentVersion, maintainPRs, manageReleases, releaseGate, type JobCtx, type Job } from "./release.js";
@@ -15,8 +15,7 @@ import { currentVersion, ensureMilestone, tendCurrentVersion, maintainPRs, manag
 const once = process.argv.includes("--once");
 const running = new Map<number, Promise<void>>();
 const maintenanceHeartbeats = new Map<number, Job["heartbeat"]>();
-/** Setup has no verified ordinary claim, so it must not refresh a cached status comment. */
-const preparing = new Set<number>();
+const ordinaryClaims = new Map<number, OrdinaryClaim>();
 /** Uncertain setup is a coordinator hold, never a stale worker to release next poll. */
 const setupHolds = new Set<number>();
 const shutdown = new AbortController();
@@ -58,81 +57,103 @@ function onRateLimit(resetsAt?: number): void {
   }
 }
 
+function stopForUnverifiedAgent(issue: number, message: string) {
+  setupHolds.add(issue);
+  failedCount++;
+  log("error", "nona", `${message}; controller stopping with claim held; verify the process tree before restarting`, issue);
+  process.exitCode = 1;
+  shutdown.abort();
+}
+
 async function handle(issue: gh.Issue, base: string): Promise<void> {
   const ilog = forIssue(issue.number);
   const started = Date.now();
   const startedIn = mode;
-  preparing.add(issue.number);
+  const claim = new OrdinaryClaim(issue, currentVersion);
   setPhase(issue.number, "setup");
   ilog.info(`start (${startedIn}): ${issue.title}`);
   let ws: Workspace | undefined;
   let claimed = false;
+  let finishing = false;
+  let cleanup: { head: string; verify: () => Promise<void> } | undefined;
+  const guard = async () => {
+    await claim.assertOwned();
+    shutdown.signal.throwIfAborted();
+  };
   try {
     // Refusal or partial preparation must not create a working/blocked claim. In
     // particular, retained work is never removed just to make a queued issue runnable.
     if (shutdown.signal.aborted) throw new Error("stopped before workspace preparation");
     ws = await createWorkspace(issue.number, base);
-    const fresh = await gh.getIssue(issue.number);
-    const current = await currentVersion();
-    if (shutdown.signal.aborted) throw new Error("stopped during workspace preparation");
-    if (fresh.number !== issue.number || !unclaimedMaintenanceIssue(fresh, current) ||
-      !fresh.labels!.some(l => l.name === config.label) ||
-      fresh.labels!.some(l => l.name === labels.done || l.name === labels.failed))
-      throw new Error("issue eligibility changed or ownership metadata is unknown after workspace preparation");
-    issue = fresh;
-    await gh.claim(issue);
+    issue = await claim.acquire(shutdown.signal);
     claimed = true;
-    preparing.delete(issue.number);
-    await ensureMilestone(issue, ilog).catch((e) => ilog.warn(`could not assign a version: ${e.message}`));
+    ordinaryClaims.set(issue.number, claim);
+    await guard();
     if (ws.resumed) ilog.info(`found pushed work on ${ws.branch} from an earlier run`);
-    const out = await runPipeline(issue, ws, startedIn, shutdown.signal, ilog);
+    const out = await runPipeline(issue, ws, startedIn, shutdown.signal, ilog, guard);
     setPhase(issue.number, "publish");
-    if ((await commitsAhead(ws)) === 0) {
-      if (!out.noChangesNeeded) throw new Error("Agents made no changes.");
-      await gh.closeVerified(issue, out.body);
-      doneCount++;
+    await guard();
+    const noCommits = await commitsAhead(ws) === 0;
+    let head = await workspaceHead(ws);
+    if (out.reviewedHead !== undefined && head !== out.reviewedHead)
+      throw new Error("Workspace HEAD changed after review; work retained.");
+    const remote = noCommits ? base : ws.branch;
+    const verify = async () => {
+      if (noCommits && !await workspaceClean(ws!)) throw new Error("Uncommitted workspace changes prevent verified closure");
+      if (await baseHead(remote) !== head || await workspaceHead(ws!) !== head)
+        throw new Error(`Workspace head does not match the live ${remote} head; workspace retained`);
+      shutdown.signal.throwIfAborted();
+    };
+    if (noCommits) {
+      if (!out.noChangesNeeded || out.draft) throw new Error("No approved, verified no-change outcome.");
+      await verify();
+      finishing = true;
+      await claim.finish("done", out.body, verify, { verifiedHead: head, base });
       ilog.info("✔ verified, no changes needed → issue closed");
-      return;
+    } else {
+      ilog.info(`diff:\n${await diffStat(ws)}`);
+      const { url: prUrl, head: publishedHead } = await publishPR(issue, ws, base, out, ilog, guard);
+      head = publishedHead;
+      await verify();
+      finishing = true;
+      await claim.finish("done", `PR: ${prUrl}`, verify);
+      ilog.info(`✔ ${out.draft ? "draft " : ""}PR ${prUrl}`);
     }
-    ilog.info(`diff:\n${await diffStat(ws)}`);
-    const prUrl = await publishPR(issue, ws, base, out, ilog);
-    await gh.markDone(issue, prUrl);
+    cleanup = { head, verify };
     doneCount++;
-    ilog.info(`✔ ${out.draft ? "draft " : ""}PR ${prUrl}`);
   } catch (e: any) {
-    if (!claimed) {
+    if (e instanceof AgentCleanupError) {
+      stopForUnverifiedAgent(issue.number, `${e.message}; workspace retained at ${ws?.dir}`);
+    } else if (!claimed) {
       // A failed claim call may have delivered some mutations. Without verified
       // ownership, neither generic terminal helpers nor workspace deletion are safe.
       failedCount++;
       setupHolds.add(issue.number);
       ilog.warn(`setup held: ${e.message}; worker startup unverified; no terminal/label cleanup attempted${ws ? `; uncertain workspace retained at ${ws.dir}` : ""}; coordinator intervention required`);
-    } else if (shutdown.signal.aborted) {
-      ilog.warn("stopped by shutdown → back to queue");
-      await gh.release(issue, "The harness was stopped before finishing; back in the queue. Pushed work will be continued.").catch(() => {});
-    } else if (e instanceof StopError && e.stop === "billing" && startedIn === "api" && config.auth === "auto") {
-      ilog.warn("API credits ran out → back to queue, will retry on subscription");
-      onBilling();
-      await gh.release(issue, "API credits ran out; will be retried on the subscription.").catch(() => {});
-    } else if (isNetwork(e)) {
-      ilog.warn(`network problem → back to queue, pushed work will be continued (${String(e.message).slice(0, 160)})`);
-      onNetwork();
-      await gh.release(issue, "Network problem (GitHub or the API was unreachable); back in the queue. Pushed work will be continued.").catch(() => {});
-    } else if (e instanceof StopError && e.stop === "rate_limit") {
-      ilog.warn("usage limit → back to queue");
-      onRateLimit(e.resetsAt);
-      await gh.release(issue, "Usage limit reached; will be retried after it resets.").catch(() => {});
     } else {
-      failedCount++;
-      ilog.error(`✘ failed: ${e.message}`);
-      await gh.markFailed(issue, e.message).catch((err) => ilog.error(`could not mark failed: ${err.message}`));
+      setupHolds.add(issue.number);
+      let state: "released" | "failed" = "released";
+      if (shutdown.signal.aborted) ilog.warn("stopped by shutdown");
+      else if (e instanceof StopError && e.stop === "billing" && startedIn === "api" && config.auth === "auto") onBilling();
+      else if (isNetwork(e)) onNetwork();
+      else if (e instanceof StopError && e.stop === "rate_limit") onRateLimit(e.resetsAt);
+      else { failedCount++; state = "failed"; }
+      const note = `${e.message}; workspace retained at ${ws!.dir}; coordinator must explicitly preserve/resume it`;
+      ilog.warn(note);
+      if (!finishing) await claim.finish(state, note)
+        .catch(error => ilog.warn(`ownership/terminal delivery unverified; claim held: ${error.message}`));
     }
   } finally {
     const a = activity.get(issue.number);
     totalCost += a?.costUsd ?? 0;
     ilog.info(`finished in ${fmtDuration(Date.now() - started)}, ${startedIn === "codex" ? "cost unreported" : "cost $" + (a?.costUsd ?? 0).toFixed(2)}`);
     activity.delete(issue.number);
-    preparing.delete(issue.number);
-    if (ws && claimed) await removeWorkspace(ws);
+    ordinaryClaims.delete(issue.number);
+    if (ws && cleanup) {
+      const { head, verify } = cleanup;
+      await removeWorkspace(ws, head, async () => { await verify(); await claim.assertReleased(); shutdown.signal.throwIfAborted(); })
+        .catch(error => { setupHolds.add(issue.number); ilog.warn(`workspace retained at ${ws!.dir}: ${error.message}`); });
+    }
   }
 }
 
@@ -146,7 +167,8 @@ function startJob(job: Job): void {
   setPhase(job.issue, job.kind); // API-only jobs also have heartbeat activity during acquisition/pending
   const p = job.run()
     .catch(async (e: any) => {
-      if (e instanceof StopError && e.stop === "billing" && mode === "api" && config.auth === "auto") onBilling();
+      if (e instanceof AgentCleanupError) stopForUnverifiedAgent(job.issue, e.message);
+      else if (e instanceof StopError && e.stop === "billing" && mode === "api" && config.auth === "auto") onBilling();
       else if (e instanceof StopError && e.stop === "rate_limit") onRateLimit(e.resetsAt);
       else if (isNetwork(e)) onNetwork();
       else if (!shutdown.signal.aborted) ilog.error(`${job.kind} failed: ${e.message}`);
@@ -180,6 +202,7 @@ async function tick(base: string): Promise<void> {
     log("warn", "maintenance", `PR check failed: ${e.message}`);
     return [];
   });
+  if (shutdown.signal.aborted) return;
   for (const job of jobs.slice(0, Math.max(0, config.maxParallel - running.size))) startJob(job);
   if (config.autoRelease) await manageReleases(base).catch((e) => log("warn", "release", `release check failed: ${e.message}`));
   // queue scan runs even when all slots are busy, so versions are assigned as soon as issues appear
@@ -211,7 +234,7 @@ async function tick(base: string): Promise<void> {
   }
   issues.sort((a, b) => a.number - b.number);
   lastPoll = free > 0 ? `${issues.length} free issue(s)` : `all slots busy, ${issues.length} waiting`;
-  if (free <= 0) return;
+  if (free <= 0 || shutdown.signal.aborted) return;
   if (issues.length) log("info", "poll", `${issues.length} free issue(s), taking ${Math.min(free, issues.length)}`);
   for (const issue of issues.slice(0, free)) {
     const job = handle(issue, base)
@@ -241,37 +264,6 @@ function heartbeat(): void {
   }
 }
 
-/** Lower our own priority; on Windows and Unix, agents, builds and tests we spawn inherit it. */
-function lowerPriority(): void {
-  if (config.priority === "normal") return;
-  const p = config.priority === "low" ? osConstants.priority.PRIORITY_LOW : osConstants.priority.PRIORITY_BELOW_NORMAL;
-  try {
-    setPriority(p);
-  } catch (e: any) {
-    log("warn", "nona", `could not lower process priority: ${e.message}`);
-  }
-}
-
-/**
- * Keep Windows from going to sleep on idle while the harness runs (on battery the laptop slept after
- * 15 min and froze agents, CI fixes and merges for hours). Closing the lid or choosing Sleep still
- * works. A helper process holds ES_SYSTEM_REQUIRED and dies with the harness.
- */
-function preventSleep(): void {
-  if (process.platform !== "win32" || !config.preventSleep) return;
-  const ps = `Add-Type -Name P -Namespace W -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);';` +
-    `[W.P]::SetThreadExecutionState([uint32]2147483649) | Out-Null; while ($true) { Start-Sleep 3600 }`;
-  try {
-    const child = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { stdio: "ignore", windowsHide: true });
-    child.on("error", (e) => log("warn", "nona", `could not keep the computer awake: ${e.message}`));
-    const stop = () => { try { child.kill(); } catch { /* already gone */ } };
-    process.on("exit", stop);
-    log("info", "nona", "keeping the computer awake while running (NONA_PREVENT_SLEEP=false to allow sleep)");
-  } catch (e: any) {
-    log("warn", "nona", `could not keep the computer awake: ${e.message}`);
-  }
-}
-
 /**
  * Observe pre-existing claims without changing them. Status age, host and PID cannot prove
  * ownership; recovery requires explicit operator ownership verification outside this poll.
@@ -290,20 +282,15 @@ async function recoverStale(current: string | undefined): Promise<void> {
 async function githubHeartbeat(): Promise<void> {
   for (const a of activity.values()) {
     const maintenance = maintenanceHeartbeats.get(a.issue);
-    if (!maintenance && preparing.has(a.issue)) continue;
-    const status: gh.Status = {
-      state: "working",
-      phase: `${a.phase} [${a.model}], last activity ${fmtDuration(Date.now() - a.lastEventAt)} ago`,
-      startedAt: new Date(a.startedAt).toISOString().replace("T", " ").slice(0, 16) + " UTC",
-    };
-    await (maintenance ? maintenance(status.phase) : gh.updateStatus(a.issue, status))
+    const ordinary = ordinaryClaims.get(a.issue);
+    if (!maintenance && !ordinary) continue;
+    const phase = `${a.phase} [${a.model}], last activity ${fmtDuration(Date.now() - a.lastEventAt)} ago`;
+    await (maintenance ? maintenance(phase) : ordinary!.heartbeat(phase))
       .catch((e) => log("warn", `#${a.issue}`, `status update failed: ${e.message}`, a.issue));
   }
 }
 
 async function main(): Promise<void> {
-  lowerPriority();
-  preventSleep();
   log("info", "nona", `repo=${config.repo} label=${config.label} parallel=${config.maxParallel} provider=${config.provider} auth=${config.auth} mode=${mode} review=${config.review}`);
   log("info", "nona", `resources: priority=${config.priority} tests=${config.testPolicy} test-concurrency=${config.testConcurrency}`);
   log("info", "nona", `github status: every ${config.ghHeartbeatMin} min; pre-existing wip claims are observed only; recovery requires explicit operator ownership verification`);
@@ -344,10 +331,13 @@ async function main(): Promise<void> {
 }
 
 // Anything that escapes the normal flow still ends up in the log file.
+assertNoOperatorHold();
+lowerPriority();
+const stopPreventingSleep = preventSleep();
 process.on("uncaughtException", (e) => log("error", "nona", `uncaught: ${e.stack ?? e}`));
 process.on("unhandledRejection", (e: any) => log("error", "nona", `unhandled rejection: ${e?.stack ?? e}`));
 
-main().catch((e) => {
+main().finally(() => stopPreventingSleep?.()).catch((e) => {
   log("error", "nona", e.stack ?? String(e));
-  process.exit(1);
+  process.exitCode = 1;
 });

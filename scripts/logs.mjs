@@ -2,6 +2,7 @@
 //   npm run logs          → .nona/logs/nona.log
 //   npm run logs -- 289   → .nona/logs/issue-289.log
 //   npm run logs -- 289 200  → also print the last 200 lines first (default 40)
+import "./environment.mjs";
 import { existsSync, openSync, readSync, statSync, readFileSync, closeSync } from "node:fs";
 import { join, resolve } from "node:path";
 

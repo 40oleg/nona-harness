@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { AgentCleanupError } from "../src/agent-process.js";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
+import { ordinaryResponse, type OrdinaryFixture } from "./ordinary-api.fixture.js";
 
 // Read, erase types and evaluate real function bodies in a closed VM. Never import
 // main/config/provider/SDK, install process handlers, or launch a real controller.
@@ -12,6 +14,7 @@ function source(name: string): string {
 }
 const mainSource = source("main").split("// Anything that escapes the normal flow")[0];
 const githubSource = source("github").replace(/^export /gm, "");
+const claimSource = ["claim-history", "ordinary"].map(n => source(n).replace(/^export /gm, "")).join("\n");
 const now = Date.parse("2026-11-03T20:14:00Z");
 const fresh = "2026-11-03T20:13:00Z";
 const old = "2000-01-01T00:00:00Z";
@@ -21,10 +24,12 @@ function fixture(body?: string, owned = false, outcome = "success") {
     author: { login: "owner" }, state: "OPEN", assignees: [],
     milestone: { number: 1, title: "v0.1.0" },
     labels: ["nona-agent", "bug", "keep", ...(owned ? [] : ["nona-agent:wip", "blocked"])].map(name => ({ name })) };
-  const comments = [{ id: 1, body: "unrelated comment\r\nkeep bytes" },
-    ...(body === undefined ? [] : [{ id: 2, body }])];
+  const comments = [{ id: 1, body: "unrelated comment\r\nkeep bytes", user: { login: "owner" } },
+    ...(body === undefined ? [] : [{ id: 2, body, user: { login: "old-worker" } }])];
+  const events: OrdinaryFixture["events"] = [];
   const writes: string[][] = [], messages: string[] = [], probes: number[] = [];
   let pipelineRuns = 0, removed = 0, queueScans = 0, wipScans = 0;
+  let head = "a".repeat(40);
   let api: any;
   const config = { repo: "fixture/private", label: "nona-agent", claimLabel: "blocked",
     provider: "codex", auth: "auto", maxParallel: 1, staleMin: 75,
@@ -33,15 +38,11 @@ function fixture(body?: string, owned = false, outcome = "success") {
   const sh = async (command: string, args: string[]) => {
     assert.equal(command, "gh");
     const path = args.find(a => a.startsWith("repos/")) ?? "";
+    if (args.includes("-X")) writes.push([...args]);
+    const rest = ordinaryResponse(args, { issue, comments, events });
+    if (rest !== undefined) return rest;
     if (args[0] === "api" && path.includes("comments?")) {
       return comments.filter(c => c.body.includes("<!-- nona-status")).map(c => JSON.stringify(c)).join("\n");
-    }
-    if (args[0] === "api" && (args.includes("PATCH") || args.includes("POST"))) {
-      writes.push([...args]);
-      const text = args.find(a => a.startsWith("body="))!.slice(5);
-      if (args.includes("PATCH")) comments.find(c => c.id === Number(path.split("/").pop()))!.body = text;
-      else comments.push({ id: 3, body: text });
-      return "3";
     }
     if (args[0] === "issue" && args[1] === "list") {
       if (args.includes("--search")) { queueScans++; return JSON.stringify(owned && !pipelineRuns ? [issue] : []); }
@@ -81,8 +82,13 @@ function fixture(body?: string, owned = false, outcome = "success") {
     tendCurrentVersion: async () => {}, ensureMilestone: async () => {}, releaseGate: async () => true,
     unclaimedMaintenanceIssue: (i: typeof issue) => !i.labels.some(l => [labels.wip, "blocked"].includes(l.name)),
     createWorkspace: async () => ({ dir: "fixture", branch: "fixture" }),
-    removeWorkspace: async () => { removed++; }, commitsAhead: async () => 0,
-    StopError: class extends Error {},
+    removeWorkspace: async (_ws: unknown, _head: string, guard: () => Promise<void>) => { if (guard) await guard(); removed++; },
+    commitsAhead: async () => ["ci-refresh", "post-publication-drift"].includes(outcome) ? 1 : 0, workspaceHead: async () => head,
+    workspaceClean: async () => outcome !== "dirty", diffStat: async () => "fixture diff",
+    publishPR: async () => { const published = "c".repeat(40); head = outcome === "post-publication-drift" ? "d".repeat(40) : published;
+      return { url: "fixture/pr/1", head: published }; },
+    baseHead: async () => outcome === "base-changed" ? "b".repeat(40) : head,
+    StopError: class extends Error {}, AgentCleanupError,
     runPipeline: async () => {
       pipelineRuns++;
       // Exercise the actual recovery entrypoint and heartbeat while this job is
@@ -91,21 +97,38 @@ function fixture(body?: string, owned = false, outcome = "success") {
       await api.githubHeartbeat();
       if (outcome === "shutdown") { api.shutdown.abort(); throw new Error("fixture stopped"); }
       if (outcome === "failure") throw new Error("fixture pipeline failed");
-      return { noChangesNeeded: true, body: "verified fixture" };
+      if (outcome === "unverified-agent-exit") throw new AgentCleanupError("tree PID 7311 unverified");
+      if (outcome === "handoff") {
+        for (const kind of ["unlabeled", "labeled"]) events.push({ id: events.length + 1,
+          actor: { login: "owner" }, event: kind, label: { name: "blocked" }, created_at: new Date().toISOString() });
+      }
+      return { noChangesNeeded: true, reviewedHead: outcome === "post-review-drift" ? "b".repeat(40) : head,
+        draft: outcome === "draft", body: "verified fixture" };
     },
   };
   const gh: any = runInNewContext(`(() => { ${githubSource}; return {
-    listWip, readStatus, release, claim, updateStatus, markDone, markFailed,
-    closeVerified, getIssue, listFreeIssues
+    listWip, readStatus, getIssue, maintenanceAPI, listFreeIssues
   }; })()`, context);
   gh.isAuthorized = async () => ({ ok: true });
+  const OrdinaryClaim = runInNewContext(`(() => { ${claimSource}; return OrdinaryClaim; })()`, {
+    ...context, getIssue: gh.getIssue, api: gh.maintenanceAPI, randomUUID: () => "796ff73e-c2c4-4639-baf6-c271438f243b",
+  });
   api = runInNewContext(`(() => { ${mainSource}; return {
     recoverStale, tick, handle, githubHeartbeat, main, running, setupHolds, shutdown
-  }; })()`, { ...context, gh });
+  }; })()`, { ...context, gh, OrdinaryClaim, assertNoOperatorHold: () => {} });
   return { api, issue, comments, writes, messages, probes, gh,
     counts: () => ({ pipelineRuns, removed, queueScans, wipScans }) };
 }
 const status = (data: object) => `<!-- nona-status ${JSON.stringify(data)} -->`;
+
+test("ordinary PR completion verifies the final CI refresh commit before pruning the worktree", async () => {
+  const f = fixture(undefined, true, "ci-refresh");
+  await f.api.tick("main"); await Promise.all(f.api.running.values());
+  assert.equal(f.counts().pipelineRuns, 1);
+  assert.equal(f.counts().removed, 1);
+  assert.deepEqual(f.issue.labels.map(l => l.name), ["nona-agent", "bug", "keep", "nona-agent:done"]);
+  assert.equal(f.issue.state, "OPEN");
+});
 
 // Reintroducing gh.release (or any status/label write) in recovery must fail
 // these tests, even when worker metadata appears stale or locally recognizable.
@@ -143,7 +166,7 @@ test("startup reports observation and completes its first recovery scan without 
   const startup = mainSource.slice(mainSource.indexOf("async function main()"));
   const run = runInNewContext(`(() => { ${startup}; return main; })()`, {
     config: { ghHeartbeatMin: 30, maxParallel: 1 }, process: { env: {}, once: () => {} },
-    lowerPriority: () => {}, preventSleep: () => {}, mode: "codex", MODEL: {}, logDir: "fixture",
+    assertNoOperatorHold: () => {}, lowerPriority: () => {}, preventSleep: () => {}, mode: "codex", MODEL: {}, logDir: "fixture",
     log: (_l: string, _s: string, text: string) => f.messages.push(text),
     gh: { trustedUsers: async () => new Set(), ensureLabels: async () => {}, defaultBranch: async () => "main" },
     ensureClone: async () => {}, setInterval: () => 1, clearInterval: () => {},
@@ -179,9 +202,9 @@ for (const outcome of ["success", "failure", "shutdown"]) {
     await f.api.tick("main");
     await Promise.all(f.api.running.values());
     assert.equal(f.counts().pipelineRuns, 1);
-    assert.equal(f.counts().removed, 1);
-    assert.ok(f.writes.some(args => args.includes("--add-label") && args.includes("blocked")), "claim must be installed first");
-    assert.ok(f.writes.some(args => args.includes("--remove-label") && args.includes("blocked")), "owned finalization must release its claim");
+    assert.equal(f.counts().removed, outcome === "success" ? 1 : 0, "failure and cancellation retain ordinary work");
+    assert.ok(f.writes.some(args => args.includes("labels[]=blocked")), "claim must be installed first");
+    assert.ok(f.writes.some(args => args.includes("DELETE") && args.some(a => a.endsWith("/labels/blocked"))), "owned finalization must release its claim");
     assert.deepEqual(f.issue.labels.map(l => l.name), ["nona-agent", "bug", "keep",
       ...(outcome === "shutdown" ? [] : [outcome === "success" ? "nona-agent:done" : "nona-agent:failed"])]);
     assert.equal(f.issue.state, outcome === "success" ? "CLOSED" : "OPEN");
@@ -190,5 +213,33 @@ for (const outcome of ["success", "failure", "shutdown"]) {
     assert.ok(f.writes.filter(args => args.includes("PATCH") || args.includes("POST")).length >= 3, "claim, owned heartbeat and final status remain active");
     const claimBody = f.writes.find(args => args.includes("POST"))!.find(s => s.startsWith("body="))!;
     assert.match(claimBody, /operator.*ownership verification/i, "working status must describe explicit recovery");
+  });
+}
+
+test("an unverified agent exit stops dispatch with the ordinary claim and workspace intact", async () => {
+  const f = fixture(undefined, true, "unverified-agent-exit");
+  await f.api.tick("main");
+  await Promise.all(f.api.running.values());
+  assert.ok(f.api.shutdown.signal.aborted);
+  assert.equal(f.counts().removed, 0);
+  assert.ok(f.issue.labels.some(l => l.name === "blocked"));
+  assert.ok(f.messages.some(s => s.includes("PID 7311")));
+  assert.ok(!f.writes.some(args => args.includes("DELETE")));
+});
+
+for (const outcome of ["draft", "base-changed", "handoff", "dirty", "post-review-drift", "post-publication-drift"]) {
+  test(`ordinary ${outcome} after claimed execution preserves the workspace and cannot close or issue a verified receipt`, async () => {
+    const f = fixture(status({ state: "done", note: "historical" }), true, outcome);
+    const prior = structuredClone(f.comments);
+    await f.api.tick("main"); await Promise.all(f.api.running.values());
+    assert.equal(f.counts().pipelineRuns, 1);
+    assert.equal(f.issue.state, "OPEN");
+    assert.equal(f.counts().removed, 0);
+    assert.deepEqual(f.comments.slice(0, prior.length), prior);
+    assert.ok(!f.comments.some(c => c.body.includes("verifiedHead")));
+    if (outcome === "handoff") {
+      assert.ok(f.issue.labels.some(l => l.name === "blocked"));
+      assert.ok(!f.issue.labels.some(l => l.name === "nona-agent:failed" || l.name === "nona-agent:done"));
+    }
   });
 }
