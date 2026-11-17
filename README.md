@@ -92,6 +92,8 @@ Ordinary pushes are fast-forward only. Steps awaiting mandatory review keep thei
 
 After interruption, preserve the path reported in the log. Successful automatic cleanup requires the verified head and a worktree free of uncommitted, untracked and ignored files. Ignored diagnostics and installed dependencies can therefore keep the worktree on disk. The operator can archive the retained files and explicitly resume the task. A planner's request to redo a published branch also requires operator resolution.
 
+On Windows, use the full directory name in `NONA_WORKDIR` for automatic cleanup. A worktree reached through an 8.3 short-path alias is retained for operator verification.
+
 If the adapter cannot confirm that a cancelled process tree exited, the controller reports the PID, preserves the claim and workspace, and stops dispatch. Verify the reported process tree before restarting.
 
 On startup and on every poll the harness reports pre-existing `<label>:wip` claims in the current milestone for **explicit operator ownership verification**. The operator must establish who owns the attempt and resolve it before recovering the claim. This applies even when the heartbeat exceeds `NONA_STALE_AFTER` or the recorded PID matches the current controller. Outstanding claims continue to block release completion.

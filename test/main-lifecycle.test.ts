@@ -3,11 +3,14 @@ import { ordinaryResponse, type OrdinaryFixture } from "./ordinary-api.fixture.j
 import { after, beforeEach, mock, test } from "node:test";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { join, dirname, basename, resolve } from "node:path";
 import { setImmediate as nextTurn, setTimeout as pause } from "node:timers/promises";
 import { EventEmitter, once } from "node:events";
 
-const directory = mkdtempSync(join(tmpdir(), "nona-main-lifecycle-"));
+// Hosted Windows can expose TEMP through an 8.3 alias. The clean-path case
+// exercises normal removal under the same canonical-path policy as production.
+const tempRoot = realpathSync.native(tmpdir());
+const directory = mkdtempSync(join(tempRoot, "nona-main-lifecycle-"));
 Object.assign(process.env, {
   NONA_REPO: "40oleg/lifecycle-fixture", NONA_PROVIDER: "codex", NONA_WORKDIR: directory, NONA_BASE_BRANCH: "main",
   NONA_WORK_AHEAD: "0", NONA_AUTO_RELEASE: "false", NONA_AUTO_MERGE: "false",
@@ -319,7 +322,7 @@ for (const [index, outcome] of (["failure", "shutdown", "clean", "ignored"] as c
     assert.ok(events.includes("model"), messages.join("\n"));
     assert.equal(liveIssue.state, ["clean", "ignored"].includes(outcome) ? "CLOSED" : "OPEN");
     const remove = requests.filter(r => r[0] === "git" && r.includes("remove"));
-    if (outcome === "clean") assert.deepEqual(remove, [["git", "worktree", "remove", ordinaryDir]]);
+    if (outcome === "clean") assert.deepEqual(remove, [["git", "worktree", "remove", ordinaryDir]], messages.join("\n"));
     else {
       assert.deepEqual(remove, []);
       assert.equal(readFileSync(join(ordinaryDir, "raw.log"), "utf8"), "local evidence");
@@ -331,8 +334,9 @@ for (const [index, outcome] of (["failure", "shutdown", "clean", "ignored"] as c
 }
 
 after(() => {
-  assert.ok(resolve(directory).startsWith(resolve(tmpdir()) + sep + "nona-main-lifecycle-"));
-  assert.equal(realpathSync(directory).toLowerCase(), resolve(directory).toLowerCase());
+  assert.equal(dirname(directory), tempRoot);
+  assert.match(basename(directory), /^nona-main-lifecycle-[a-z0-9]{6}$/i);
+  assert.equal(realpathSync.native(directory).toLowerCase(), resolve(directory).toLowerCase());
   const check = (path: string) => {
     assert.equal(lstatSync(path).isSymbolicLink(), false);
     for (const entry of readdirSync(path, { withFileTypes: true })) {
