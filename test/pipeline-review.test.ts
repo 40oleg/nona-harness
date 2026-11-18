@@ -1,0 +1,97 @@
+import assert from "node:assert/strict";
+import { beforeEach, mock, test } from "node:test";
+
+process.env.NONA_REPO = "40oleg/pipeline-fixture";
+process.env.NONA_REVIEW = "all";
+process.env.NONA_REVIEW_ROUNDS = "0";
+const events: string[] = [];
+const marker = "NONA_RESULT: no-changes-needed";
+const approved = { verdict: "approve", summary: "Verified.", findings: [] };
+let verdict: { ok: boolean; text: string };
+let summary: string;
+let redo: boolean;
+let reviewThrows: boolean;
+let head: string;
+let reviewerMovesHead: boolean;
+let emptyComplexRedo: boolean;
+mock.module("../src/agent.ts", { namedExports: { runAgent: async ({ label }: { label: string }) => {
+  events.push(label);
+  if (label === "triage") return { ok: true, text: JSON.stringify({ prior_work: redo ? "redo" : "continue",
+    complexity: emptyComplexRedo ? "complex" : "simple",
+    subtasks: emptyComplexRedo ? [] : [{ title: "Verify", difficulty: "trivial" }] }) };
+  if (label.startsWith("review")) {
+    if (reviewerMovesHead) head = "b".repeat(40);
+    if (reviewThrows) throw new Error("reviewer disconnected");
+    return verdict;
+  }
+  return { ok: true, text: summary };
+} } });
+mock.module("../src/github.ts", { namedExports: { comment: async () => {},
+  holdPRForReview: async () => { events.push("draft-before-review"); } } });
+mock.module("../src/git.ts", { namedExports: { commitAll: async () => {}, discardChanges: async () => { events.push("discard"); },
+  workspaceHead: async () => head,
+  priorWork: async () => "previous commits", resetToBase: async () => { events.push("reset"); } } });
+mock.module("../src/publication.ts", { namedExports: { publishProgress: async () => { events.push("push"); } } });
+const { runPipeline } = await import("../src/pipeline.js");
+const issue = { number: 2, title: "verify", body: "", url: "fixture" };
+const ws = { branch: "nona/issue-2", base: "main", dir: "fixture", resumed: false };
+const logs = { info() {}, warn() {}, error() {} };
+const run = () => runPipeline(issue, { ...ws, resumed: redo }, "codex", new AbortController().signal, logs);
+beforeEach(() => { events.length = 0; summary = "Already verified.\n" + marker; redo = false;
+  reviewerMovesHead = false; emptyComplexRedo = false; head = "a".repeat(40);
+  verdict = { ok: true, text: JSON.stringify(approved) }; reviewThrows = false; });
+
+for (const [name, response] of [
+  ["failed reviewer", { ok: false, text: JSON.stringify(approved) }],
+  ["unparseable", { ok: true, text: "timeout" }],
+  ["quoted example", { ok: true, text: "Example only: " + JSON.stringify(approved) }],
+  ["unknown verdict", { ok: true, text: JSON.stringify({ ...approved, verdict: "pending" }) }],
+  ["missing findings", { ok: true, text: JSON.stringify({ ...approved, findings: undefined }) }],
+  ["missing summary", { ok: true, text: JSON.stringify({ ...approved, summary: "" }) }],
+  ["bad finding", { ok: true, text: JSON.stringify({ ...approved, findings: [null] }) }],
+  ["approval with blocking findings", { ok: true, text: JSON.stringify({ ...approved, findings: [{ severity: "blocking", comment: "broken" }] }) }],
+  ["request without blocking findings", { ok: true, text: JSON.stringify({ ...approved, verdict: "request_changes" }) }],
+] as const) {
+  test(name + " keeps the outcome draft and prevents verified closure", async () => {
+    verdict = response;
+    const result = await run();
+    assert.equal(result.draft, true);
+    assert.equal(result.noChangesNeeded, false);
+    assert.ok(!events.includes("push"), "unreviewed progress must stay local");
+  });
+}
+test("a complete affirmative review permits verification from the final marker line", async () => {
+  verdict.text = "\x60\x60\x60json\n" + JSON.stringify(approved) + "\n\x60\x60\x60";
+  const out = await run();
+  assert.equal(out.draft, false);
+  assert.equal(out.reviewedHead, head);
+  assert.equal(out.noChangesNeeded, true);
+  assert.ok(!events.includes("push"));
+});
+test("quoted or superseded no-change markers do not authorize closing an issue", async () => {
+  for (summary of [marker + "\nActually blocked.", "An example is " + marker, "> " + marker]) {
+    assert.equal((await run()).noChangesNeeded, false);
+  }
+});
+test("a planner redo holds prior work and its PR for a coordinator", async () => {
+  redo = true;
+  await assert.rejects(run, /redo.*preserv/i);
+  assert.ok(!events.includes("reset") && !events.includes("push"));
+});
+test("an explicit complex redo without subtasks holds before deep planning or fallback", async () => {
+  redo = true; emptyComplexRedo = true;
+  await assert.rejects(run, /redo.*preserv/i);
+  assert.ok(!events.includes("plan") && !events.includes("impl 1/1") && !events.includes("push"));
+});
+test("a reviewer-created commit is retained and cannot approve itself", async () => {
+  reviewerMovesHead = true;
+  await assert.rejects(run, /review.*head.*chang/i);
+  assert.equal(head, "b".repeat(40));
+  assert.equal(events.at(-1), "review 1", "retain all evidence after the unexpected commit");
+});
+test("a resumed ready PR is held before implementation even when the reviewer disconnects", async () => {
+  reviewThrows = true;
+  await assert.rejects(runPipeline(issue, { ...ws, resumed: true }, "codex", new AbortController().signal, logs), /disconnected/);
+  assert.ok(events.indexOf("draft-before-review") >= 0 && events.indexOf("draft-before-review") < events.indexOf("impl 1/1"));
+  assert.ok(!events.includes("push"));
+});

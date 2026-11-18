@@ -11,6 +11,8 @@ mock.module("../src/sh.ts", { namedExports: {
   sh: async (command: string, args: string[]) => {
     assert.equal(command, "gh");
     requests.push(args);
+    if (args[0] === "api" && args.at(-1)?.includes(".allow_squash_merge"))
+      return JSON.stringify({ squash: true });
     if (rejectGraphQLLabelEdit && args[0] === "pr" && args[1] === "edit")
       throw new Error("GraphQL: Resource not accessible; token requires read:org");
     assert.ok(responses.length, `unexpected request ${args.join(" ")}`);
@@ -21,6 +23,61 @@ mock.module("../src/sh.ts", { namedExports: {
 } });
 const github = await import("../src/github.js");
 beforeEach(() => { responses = []; requests = []; rejectGraphQLLabelEdit = false; });
+
+test("milestone selection reads every page, including a release beyond the first 100", async () => {
+  const first = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, title: `v0.${i}.0` }));
+  const last = { number: 101, title: "v0.100.0" };
+  responses = [[first, [last]]];
+  assert.deepEqual(await github.listMilestones("all"), [...first, last]);
+  assert.ok(requests[0].includes("--paginate"));
+});
+
+const candidate = { number: 12, url: "https://github.com/40oleg/github-fixture/pull/12", headRefName: "nona/issue-9",
+  headRefOid: "a".repeat(40), isDraft: false, mergeable: "MERGEABLE" as const, mergeStateStatus: "CLEAN",
+  createdAt: "2026-11-17T00:00:00Z", statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }] };
+const livePR = { ...candidate, state: "OPEN", baseRefName: "main", isCrossRepository: false,
+  headRepository: { nameWithOwner: "40oleg/github-fixture" } };
+test("automatic maintenance selects only issue branches in this repository targeting its configured base", async () => {
+  responses = [[livePR, { ...livePR, number: 13, headRefName: "issue-9-fix" },
+    { ...livePR, number: 14, baseRefName: "nona/issue-2" }, { ...livePR, number: 15, isCrossRepository: true }]];
+  assert.deepEqual((await github.listHarnessPRs("main")).map(pr => pr.number), [12]);
+  const baseOption = requests[0].indexOf("--base");
+  assert.ok(baseOption > 0);
+  assert.equal(requests[0][baseOption + 1], "main");
+});
+for (const [name, change] of Object.entries({
+  stacked: { baseRefName: "nona/issue-8" }, fork: { isCrossRepository: true },
+  wrongRepo: { headRepository: { nameWithOwner: "other/fork" } }, draft: { isDraft: true },
+  moved: { headRefOid: "b".repeat(40) }, failed: { statusCheckRollup: [{ status: "COMPLETED", conclusion: "FAILURE" }] },
+})) {
+  test(`merge refuses a ${name} PR after the initial green poll`, async () => {
+    responses = [[], { ...livePR, ...change }];
+    await assert.rejects(github.mergePR(candidate, "main"));
+    assert.ok(!requests.some(args => args[0] === "pr" && args[1] === "merge"));
+  });
+}
+
+test("merging a parent waits for open dependent PRs including drafts", async () => {
+  responses = [[{ number: 14, draft: true }]];
+  await assert.rejects(github.mergePR(candidate, "main"), /dependent|stack/i);
+  assert.ok(!requests.some(args => args.includes("merge")));
+});
+
+test("fresh green PR merges only at the checked head and preserves its branch", async () => {
+  responses = [[], livePR, ""];
+  await github.mergePR(candidate, "main");
+  const merge = requests.at(-1)!;
+  assert.ok(merge.includes("--match-head-commit") && merge.includes(candidate.headRefOid));
+  assert.ok(!merge.includes("--delete-branch"));
+});
+
+test("an explicit coordinator merge still verifies a named branch against the default base", async () => {
+  const manual = { ...candidate, headRefName: "issue-9-fix" };
+  responses = ["main", [], { ...livePR, ...manual }, ""];
+  await github.mergePR(manual);
+  assert.ok(requests.some(args => args.includes("defaultBranchRef")));
+  assert.ok(requests.at(-1)!.includes(candidate.headRefOid));
+});
 
 test("BEHIND API requires a validated expected head and sends the protected REST PUT once", async () => {
   const head = "a".repeat(40);
@@ -46,7 +103,7 @@ test("BEHIND API expected-head 422 and transport failure never retry", async () 
 test("new release issues are repaired and verified before creation reports success", async () => {
   responses = ["https://github.com/40oleg/github-fixture/issues/8",
     { number: 8, labels: [{ name: "nona-agent" }, { name: "keep-owner-label" }], milestone: null },
-    [], [{ number: 35, title: "v0.35.0", state: "open", open_issues: 1, closed_issues: 0 }], {},
+    [], [[{ number: 35, title: "v0.35.0", state: "open", open_issues: 1, closed_issues: 0 }]], {},
     { number: 8, labels: ["nona-agent", "documentation", "complex", "keep-owner-label"].map(name => ({ name })), milestone: { title: "v0.35.0" } }];
   assert.equal(await github.createIssue("Release v0.35.0", "release", ["nona-agent", "documentation", "complex"], "v0.35.0"), 8);
   assert.deepEqual(requests.map(args => args[0]), ["issue", "api", "api", "api", "api", "api"]);
@@ -73,12 +130,12 @@ test("a correctly created issue needs read-back but no metadata mutation", async
 test("missing milestone after REST repair cannot report successful issue creation", async () => {
   const metadata = { number: 8, labels: [{ name: "documentation" }], milestone: null };
   responses = ["https://github.com/40oleg/github-fixture/issues/8", metadata,
-    [{ number: 35, title: "v0.35.0" }], {}, metadata];
+    [[{ number: 35, title: "v0.35.0" }]], {}, metadata];
   await assert.rejects(github.createIssue("Release", "release", ["documentation"], "v0.35.0"), /missing required milestone/);
 });
 test("unavailable required milestone prevents a successful issue creation report", async () => {
   responses = ["https://github.com/40oleg/github-fixture/issues/8",
-    { number: 8, labels: [{ name: "documentation" }], milestone: null }, []];
+    { number: 8, labels: [{ name: "documentation" }], milestone: null }, [[]]];
   await assert.rejects(github.createIssue("Release", "release", ["documentation"], "v0.35.0"), /milestone.*unavailable/);
   assert.ok(!requests.some(request => request.includes("PATCH")));
 });
@@ -241,16 +298,24 @@ for (const url of [
 
 const publicationIssue = { number: 1, title: "fix", body: "", url: "https://example.test/issue/1",
   labels: [{ name: "bug" }, { name: "complex" }], milestone: { number: 35, title: "v0.35.0" } };
+const publicationURL = "https://github.com/40oleg/github-fixture/pull/1";
+const createdPR = { url: publicationURL, state: "OPEN", headRepository: { name: "github-fixture", nameWithOwner: "40oleg/github-fixture" },
+  headRefName: "nona/issue-1", baseRefName: "main", isCrossRepository: false,
+  isDraft: true, headRefOid: "a".repeat(40), body: "Closes #1\n\nfix",
+  labels: ["bug", "complex", "full-ci"].map(name => ({name})), milestone: publicationIssue.milestone };
 test("new PR publication reads back every inherited label, CI label and planned milestone", async () => {
-  responses = ["https://github.com/40oleg/github-fixture/pull/1",
-    { labels: ["bug", "complex", "full-ci"].map((name) => ({ name })), milestone: { title: "v0.35.0" } }];
-  assert.equal(await github.openPR(publicationIssue, "nona/issue-1", "main", "fix", false, ["full-ci"]), "https://github.com/40oleg/github-fixture/pull/1");
-  assert.equal(requests.length, 2);
+  responses = [publicationURL, { ...createdPR, labels: [] }, {}, createdPR, createdPR, "", { ...createdPR, isDraft: false }];
+  assert.equal(await github.openPR(publicationIssue, "nona/issue-1", "main", "fix", false, ["full-ci"]), publicationURL);
+  assert.ok(requests[0].includes("--draft"));
+  assert.ok(requests[2].includes("POST") && requests[2].includes("labels[]=complex"));
+  assert.equal(requests.at(-2)?.[1], "ready");
 });
 test("a newly created PR with missing milestone evidence fails publication", async () => {
-  responses = ["https://github.com/40oleg/github-fixture/pull/1",
-    { labels: ["bug", "complex", "full-ci"].map((name) => ({ name })), milestone: null }];
-  await assert.rejects(github.openPR(publicationIssue, "nona/issue-1", "main", "fix", false, ["full-ci"]), /milestone v0.35.0/);
+  const missing = { ...createdPR, milestone: null };
+  responses = [publicationURL, missing, {}, missing];
+  await assert.rejects(github.openPR(publicationIssue, "nona/issue-1", "main", "fix", false, ["full-ci"]), /metadata/);
+  assert.ok(requests[2].includes("milestone=35"));
+  assert.ok(!requests.some(args => args[1] === "ready"));
 });
 
 test("annotated release tags are peeled to the exact commit", async () => {
@@ -265,6 +330,36 @@ test("annotated release tags are peeled to the exact commit", async () => {
     `repos/40oleg/github-fixture/git/tags/${"a".repeat(40)}`,
     `repos/40oleg/github-fixture/git/tags/${"b".repeat(40)}`,
   ]);
+});
+
+const releaseMilestone = { number: 35, title: "v0.35.0", state: "open", open_issues: 0, closed_issues: 1 };
+const closedAt = "2026-11-17T12:00:00Z";
+const closedRelease = { number: 8, state: "closed", state_reason: "completed", closed_at: closedAt,
+  milestone: releaseMilestone, labels: [{ name: "nona-agent:done" }] };
+const receipt = { state: "done", phase: "verified — no changes needed", repo: "40oleg/github-fixture",
+  issue: 8, milestone: 35, version: "v0.35.0", base: "main", closedAt, nonce: "owned-attempt", verifiedHead: "c".repeat(40) };
+const statusComment = (data: object, author = "owner") => JSON.stringify({
+  author, body: `Verification report\n\n<!-- nona-status ${JSON.stringify(data)} -->`,
+});
+test("only the authenticated last no-change receipt for this closure authorizes its pinned SHA", async () => {
+  responses = [closedRelease, "owner", statusComment(receipt)];
+  assert.equal(await github.verifiedReleaseHead(8, releaseMilestone, "main"), receipt.verifiedHead);
+  for (const newer of [statusComment(receipt, "someone"), statusComment({ ...receipt, base: "old" }),
+    statusComment({ ...receipt, milestone: 36 }), statusComment({ ...receipt, state: "working" }),
+    statusComment({ ...receipt, closedAt: "2026-11-16T12:00:00Z" }), statusComment({ ...receipt, verifiedHead: "main" })]) {
+    responses = [closedRelease, "owner", statusComment(receipt) + "\n" + newer];
+    assert.equal(await github.verifiedReleaseHead(8, releaseMilestone, "main"), null);
+  }
+  responses = [{ ...closedRelease, labels: [...closedRelease.labels, { name: "blocked" }] }];
+  assert.equal(await github.verifiedReleaseHead(8, releaseMilestone, "main"), null);
+});
+test("only a closing PR from the expected repository merged into the release base supplies its commit", async () => {
+  const ref = { number: 1, repository: { owner: { login: "40oleg" }, name: "github-fixture" } };
+  responses = [[{ ...ref, repository: { owner: { login: "other" }, name: "fork" } }, ref, { ...ref, number: 2 }],
+    { state: "MERGED", baseRefName: "stack-parent", mergeCommit: { oid: "f".repeat(40) } },
+    { state: "MERGED", baseRefName: "main", mergeCommit: { oid: receipt.verifiedHead } }];
+  assert.equal(await github.closingMergeCommit(8, "main"), receipt.verifiedHead);
+  assert.equal(requests.length, 3);
 });
 test("missing release is incomplete while unavailable release metadata propagates", async () => {
   responses = [new Error("gh api failed: Not Found (HTTP 404)")];
@@ -327,20 +422,27 @@ test("malformed tag or workflow metadata cannot become successful release eviden
 });
 
 test("missing requested milestone is unavailable evidence rather than an empty issue list", async () => {
-  responses = [[], []];
+  responses = [[[]]];
   await assert.rejects(github.issuesInMilestone("v0.34.0"), /milestone.*v0\.34\.0/i);
+});
+test("a milestone from the release inventory fetches its members by number without relisting all versions", async () => {
+  const milestone = { number: 28, title: "v0.34.0", state: "closed", open_issues: 0, closed_issues: 0 };
+  responses = [""];
+  assert.deepEqual(await github.issuesInMilestone(milestone), []);
+  assert.equal(requests.length, 1);
+  assert.ok(requests[0].some(arg => arg.includes("/issues?milestone=28&")));
 });
 for (const [name, counts] of [
   ["populated", { open_issues: 1, closed_issues: 0 }],
   ["unknown", { open_issues: undefined, closed_issues: 0 }],
 ] as const) {
   test(`empty issue response cannot prove a milestone with ${name} counters empty`, async () => {
-    responses = [[{ number: 28, title: "v0.34.0", state: "open", ...counts }], ""];
+    responses = [[[{ number: 28, title: "v0.34.0", state: "open", ...counts }]], ""];
     await assert.rejects(github.issuesInMilestone("v0.34.0"), /milestone.*v0\.34\.0/i);
   });
 }
 test("explicit zero milestone counters permit a genuinely empty issue response", async () => {
-  responses = [[{ number: 28, title: "v0.34.0", state: "open", open_issues: 0, closed_issues: 0 }], ""];
+  responses = [[[{ number: 28, title: "v0.34.0", state: "open", open_issues: 0, closed_issues: 0 }]], ""];
   assert.deepEqual(await github.issuesInMilestone("v0.34.0"), []);
 });
 test("completion membership query explicitly proves empty using bounded REST data that includes PRs", async () => {

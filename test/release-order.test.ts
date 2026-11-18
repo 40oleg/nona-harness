@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import type { EventEmitter } from "node:events";
+import { ordinaryResponse, type OrdinaryFixture } from "./ordinary-api.fixture.js";
 
 const directory = mkdtempSync(join(tmpdir(), "nona-release-order-"));
 process.env.NONA_REPO = "40oleg/release-fixture";
@@ -47,6 +48,9 @@ type Fixture = {
   members: Record<string, ReturnType<typeof member>[]>;
   release: ReturnType<typeof published> | null; runs: ReturnType<typeof successfulRun>[];
   tagSha: string | null; error?: string; prs: any[]; queued: ReturnType<typeof issue>[];
+  closingSha?: string | null;
+  noChangeSha?: string | null;
+  taggedCommit?: string;
   issueVersions?: Record<number, string>;
   createdReleaseMilestone?: string;
   createdReleaseLabels?: string[];
@@ -54,11 +58,12 @@ type Fixture = {
   issueMetadata?: Record<number, Record<string, unknown>>;
   recordWorkspace?: boolean;
   claimComments?: any[];
+  ordinary?: OrdinaryFixture;
   claimEvents?: any[];
   beforePrepare?: () => void;
   duringPrepare?: () => Promise<void>;
   onTerminal?: () => void;
-  agentResult?: { ok: boolean; text: string; stop?: string };
+  agentResult?: { ok: boolean; text: string; stop?: string; error?: string };
   pushError?: boolean;
   terminalError?: boolean;
   duringLabels?: () => void;
@@ -110,13 +115,22 @@ const ilog = { info: (s: string) => logMessages.push(s), warn: (s: string) => lo
 // release finalizer run together, without gh, git, a model process or repository mutations.
 mock.module("../src/github.ts", { namedExports: {
   maintenanceAPI: async (...args: string[]) => {
-    if (fixture.ownershipReadError) throw new Error("ownership read unavailable");
     const comments = fixture.claimComments ??= [];
     const events = fixture.claimEvents ??= [];
     const path = args.find(a => a.startsWith("repos/")) ?? args[0];
     fixture.apiRequests?.push(args);
     fixture.apiHook?.(args, path);
     if (path === "user") return { login: "owner" };
+    const ordinary = fixture.ordinary;
+    if (ordinary && (new RegExp("/issues/" + ordinary.issue.number + "(?:/|$)").test(path) ||
+      ordinary.comments.some(c => path.endsWith("/issues/comments/" + c.id)))) {
+      const response = ordinaryResponse(["api", ...args], ordinary);
+      if (response === undefined) throw new Error("Unknown ordinary fixture request: " + path);
+      if (path.includes("/issues/comments/") && args.includes("PATCH") && args.some(a => a.includes('"state":"working"')))
+        fixture.actions.push("status:" + ordinary.issue.number);
+      return JSON.parse(response);
+    }
+    if (fixture.ownershipReadError) throw new Error("ownership read unavailable");
     if (path.includes("/compare/")) return fixture.apiComparison ?? {
       base_commit: { sha: fixture.remoteBase ?? sha }, merge_base_commit: { sha: "d".repeat(40) }, status: "behind", ahead_by: 0, behind_by: 1,
     };
@@ -124,7 +138,7 @@ mock.module("../src/github.ts", { namedExports: {
     const prNumber = Number(path.match(/pulls\/(\d+)/)?.[1]);
     if (prNumber) {
       const p = fixture.prs.find(p => p.number === prNumber);
-      return { number: p.number, state: "open", draft: false,
+      return { number: p.number, state: "open", draft: false, changed_files: 1,
         head: { ref: p.headRefName, sha: p.headRefOid, repo: { full_name: "40oleg/release-fixture" }, ...fixture.pullHead },
         base: { ref: "main", sha, repo: { full_name: "40oleg/release-fixture" }, ...fixture.pullBase } };
     }
@@ -162,7 +176,10 @@ mock.module("../src/github.ts", { namedExports: {
   },
   listTags: async () => { checkError("tags"); return fixture.tags; },
   listMilestones: async (state = "open") => { checkError("milestones"); return fixture.milestones.filter((m) => state === "all" || m.state === state); },
-  issuesInMilestone: async (title: string) => { checkError("issues"); return fixture.members[title] ?? []; },
+  issuesInMilestone: async (ms: string | { title: string }) => {
+    checkError("issues");
+    return fixture.members[typeof ms === "string" ? ms : ms.title] ?? [];
+  },
   milestoneHasNoOpenMembers: async (number: number) => {
     fixture.queries.push(`open-member-number:${number}`);
     checkError("open-members");
@@ -173,13 +190,16 @@ mock.module("../src/github.ts", { namedExports: {
   releaseForTag: async () => { checkError("release"); return fixture.release; },
   releaseWorkflowRuns: async () => { checkError("workflow"); return fixture.runs; },
   getIssue: async (n: number) => {
+    if (n === fixture.ordinary?.issue.number) return structuredClone(fixture.ordinary.issue);
     return { ...issue(n, fixture.issueVersions?.[n] ?? (n === 286 || n === 369 ? "v0.33.0" : n >= 350 ? "v0.35.0" : "v0.34.0"), n === 341 ? "Release v0.34.0" : "Implementation"), ...fixture.issueMetadata?.[n] };
   },
   listHarnessPRs: async () => fixture.prs,
+  checksSucceeded: (cs: any[]) => cs.some(c => c.conclusion === "success") && cs.every(c => ["skipped","neutral","success"].includes(c.conclusion)),
+  pullRequestCILabels: async () => ["full-ci"],
   isFailed, isPending: (c: any) => c.status !== "completed", isCancelled: (c: any) => c.conclusion === "cancelled",
   cancelPending: async () => { fixture.actions.push("cancel"); return 1; },
   countPRComments: async () => fixture.ciAttempts ?? 0,
-  mergePR: async (pr: any) => { fixture.actions.push(`merge:${pr.number}`); },
+  mergePR: async (pr: any, _base: string, guard: () => Promise<void>) => { await guard(); fixture.actions.push(`merge:${pr.number}`); },
   updateStatus: action("status"), setLabels: action("labels"), commentPR: action("comment-pr"),
   closePR: action("close-pr"), closeIssue: action("close-issue"),
   closeMilestone: async (n: number) => { fixture.actions.push(`close-milestone:${n}`); fixture.milestones.find((m) => m.number === n)!.state = "closed"; },
@@ -189,7 +209,8 @@ mock.module("../src/github.ts", { namedExports: {
     fixture.actions.push(`update-branch:${number}:${expectedHead}`);
     await fixture.duringUpdate?.(number, expectedHead);
   },
-  closingMergeCommit: async () => sha, comment: action("comment"),
+  closingMergeCommit: async () => fixture.closingSha === undefined ? sha : fixture.closingSha,
+  verifiedReleaseHead: async () => fixture.noChangeSha ?? null, comment: action("comment"),
   createIssue: async (_title: string, _body: string, _labels: string[], milestone?: string) => {
     fixture.actions.push("create-release"); fixture.createdReleaseMilestone = milestone; fixture.createdReleaseLabels = _labels; return 900;
   },
@@ -207,22 +228,26 @@ mock.module("../src/github.ts", { namedExports: {
   failedChecksLog: async () => "fixture failure", markFailed: action("failed"),
   ciLabels: () => ["full-ci"],
   findOpenPR: async () => "https://example.test/pr/1",
-  addPRLabels: async () => { fixture.actions.push("verify-ci-labels"); fixture.duringLabels?.(); return { added: false }; },
+  addPRLabels: async (url: string) => {
+    fixture.actions.push("verify-ci-labels"); fixture.duringLabels?.();
+    return { added: false, headSha: fixture.prs.find(p => p.url === url)?.headRefOid };
+  },
   release: async (i: any) => { fixture.actions.push(`release-claim:${i.number}`); },
 } });
 mock.module("../src/git.ts", { namedExports: {
   ensureClone: async () => {}, createWorkspace: async (n: number) => { fixture.workspaceEvents?.push("prepare"); fixture.beforePrepare?.(); await fixture.duringPrepare?.(); if (fixture.recordWorkspace) fixture.actions.push("prepare-workspace"); return { dir: directory, branch: `nona/issue-${n}`, base: "main" }; },
-  workspaceHead: async () => fixture.prs[0].headRefOid,
+  workspaceHead: async (ws: any) => ws.branch === `nona/issue-${fixture.ordinary?.issue.number}` ? sha : fixture.prs[0].headRefOid,
+  workspaceClean: async () => true,
   removeWorkspace: async (_ws: any, _head?: string, guard?: () => Promise<void>) => { fixture.beforeCleanup?.(); await guard?.(); fixture.workspaceEvents?.push("remove"); }, commitsAhead: async () => 0, changedFiles: async () => [], diffStat: async () => "",
-  push: async (_ws: any, guard?: () => Promise<void>, fastForwardOnly?: boolean) => {
-    if (guard) { assert.equal(fastForwardOnly, true); await guard(); }
+  push: async (_ws: any, guard?: () => Promise<void>) => {
+    await guard?.();
     if (fixture.pushError) throw new Error("publication failed");
     fixture.actions.push("push");
   }, pushProgress: async () => {}, commitAll: async (_ws: any, _message: string, guard?: () => Promise<void>) => { await guard?.(); fixture.workspaceEvents?.push("commit"); },
   stageResolvedConflicts: async () => { fixture.actions.push("stage-resolved-conflicts"); },
   hasConflicts: async () => fixture.prs.some((pr) => pr.mergeable === "CONFLICTING") && !fixture.actions.includes("stage-resolved-conflicts"),
   mergeBaseInto: async () => { fixture.beforeMergeBase?.(); return !fixture.prs.some((pr) => pr.mergeable === "CONFLICTING"); }, remoteTagExists: async () => fixture.tags.includes("v0.34.0"),
-  tagAndPush: async (tag: string) => { fixture.actions.push(`tag:${tag}`); fixture.tags.push(tag); },
+  tagAndPush: async (tag: string, commit: string) => { fixture.taggedCommit = commit; fixture.actions.push(`tag:${tag}`); fixture.tags.push(tag); },
   baseHead: async (branch: string) => {
     if (branch === "main" && fixture.remoteBaseError) throw new Error("live target read unavailable");
     return branch === "main" ? fixture.remoteBase ?? sha : fixture.remoteHead ?? fixture.prs.find(p => p.headRefName === branch)?.headRefOid ?? sha;
@@ -711,6 +736,19 @@ test("creating the tag waits for publication instead of closing the milestone", 
   assert.ok(fixture.actions.includes("tag:v0.34.0"));
   assert.ok(!fixture.actions.some((s) => s.startsWith("close-milestone")));
 });
+test("done from opening a release PR cannot authorize tagging main", async () => {
+  fixture.tags = ["v0.33.0"]; fixture.closingSha = null;
+  fixture.members["v0.34.0"][0].labels.push({ name: "nona-agent:done" });
+  await releases.manageReleases("main");
+  assert.equal(fixture.taggedCommit, undefined);
+});
+test("a release verified without changes tags the recorded commit after main advances", async () => {
+  fixture.tags = ["v0.33.0"]; fixture.closingSha = null;
+  fixture.members["v0.34.0"][0].labels.push({ name: "nona-agent:done" });
+  fixture.noChangeSha = "f".repeat(40);
+  await releases.manageReleases("main");
+  assert.equal(fixture.taggedCommit, fixture.noChangeSha);
+});
 test("open current blockers stay in their milestone after the release PR merged", async () => {
   fixture.tags = ["v0.33.0"];
   fixture.members["v0.34.0"].push(member(340, "Current release blocker", "OPEN"));
@@ -878,7 +916,7 @@ test("BEHIND actual scheduler reserves one slot through pending reconciliation a
       refresh();
     });
   } finally { resolve(); config.maxParallel = limit; }
-  assert.deepEqual(fixture.actions, ["maintenance-claim", `update-branch:1323:${sha}`]);
+  assert.deepEqual(fixture.actions, ["maintenance-claim", "verify-ci-labels", `update-branch:1323:${sha}`]);
   assert.match(fixture.claimComments![2].body, /verified merge.*waiting for CI/);
   assert.match(fixture.claimComments![2].body, /"state":"done"/);
   assert.ok(!liveActivity.has(323));
@@ -1032,6 +1070,7 @@ for (const loss of ["foreign", "ABA", "unknown", "read-error"] as const) {
     fixture.release = null;
     fixture.prs = [pr(327)];
     fixture.queued = [issue(328, "v0.34.0")];
+    fixture.ordinary = { issue: fixture.queued[0], comments: [], events: [] };
     fixture.workspaceEvents = [];
     config.maxParallel = 2;
     fixture.claimComments = [{ id: 1000, body: '<!-- nona-status {"state":"done","note":"keep history"} -->', user: { login: "old-worker" } }];
@@ -1164,7 +1203,7 @@ for (const kind of ["conflicts", "ci-fix"] as const) {
 }
 
 
-for (const [index, outcome] of (["held", "failed", "cancelled", "push-failed", "terminal-failed", "published"] as const).entries()) {
+for (const [index, outcome] of (["held", "failed", "cancelled", "push-failed", "terminal-failed", "published", "unconfirmed-agent-exit"] as const).entries()) {
   test(`${outcome} maintenance ${outcome === "published" ? "cleans verified published" : "retains unpublished/uncertain"} workspace`, async () => {
     fixture.release = null;
     const n = 310 + index;
@@ -1176,6 +1215,8 @@ for (const [index, outcome] of (["held", "failed", "cancelled", "push-failed", "
       fixture.claimEvents!.push({ id: 5000, event: "labeled", label: { name: "blocked" }, actor: { login: "foreign" }, created_at: new Date().toISOString() });
     };
     if (outcome === "failed") fixture.agentResult = { ok: false, text: "fixture agent failure" };
+    if (outcome === "unconfirmed-agent-exit")
+      fixture.agentResult = { ok: false, stop: "billing", error: "cleanup_failed", text: "tree PID 3151 unverified" };
     if (outcome === "cancelled") fixture.afterAgent = () => abort.abort();
     if (outcome === "push-failed") fixture.pushError = true;
     if (outcome === "terminal-failed") fixture.terminalError = true;
@@ -1185,10 +1226,11 @@ for (const [index, outcome] of (["held", "failed", "cancelled", "push-failed", "
       await jobs[0].run();
       assert.deepEqual(fixture.workspaceEvents, ["prepare", "commit", "remove"]);
     } else {
-      await assert.rejects(jobs[0].run());
+      if (outcome === "unconfirmed-agent-exit") await assert.rejects(jobs[0].run(), /PID 3151/);
+      else await assert.rejects(jobs[0].run());
       assert.ok(!fixture.workspaceEvents.includes("remove"));
       assert.ok(logMessages.some(message => message.includes(`work retained at ${directory}`)));
-      if (outcome === "held" || outcome === "terminal-failed") {
+      if (outcome === "held" || outcome === "terminal-failed" || outcome === "unconfirmed-agent-exit") {
         assert.ok((fixture.issueMetadata![n].labels as { name: string }[]).some(l => l.name === "blocked"));
       }
       if (["held", "failed", "cancelled"].includes(outcome)) assert.ok(!fixture.workspaceEvents.includes("commit"));

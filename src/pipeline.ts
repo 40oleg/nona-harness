@@ -1,6 +1,7 @@
 import { runAgent, type AgentResult, type AuthMode } from "./agent.js";
+import { AgentCleanupError } from "./agent-process.js";
 import { config } from "./config.js";
-import { commitAll, discardChanges, priorWork, resetToBase, type Workspace } from "./git.js";
+import { commitAll, discardChanges, priorWork, workspaceHead, type Workspace } from "./git.js";
 import { publishProgress } from "./publication.js";
 import * as gh from "./github.js";
 import { setPhase, type IssueLog } from "./log.js";
@@ -37,6 +38,8 @@ export interface Plan {
 export interface Outcome {
   body: string;
   draft: boolean;
+  /** Exact implementation commit approved by the required reviewer. */
+  reviewedHead?: string;
   /** Every step reported that nothing had to change (e.g. a verification task that passed). */
   noChangesNeeded: boolean;
 }
@@ -49,6 +52,8 @@ interface Ctx {
   mode: AuthMode;
   signal: AbortSignal;
   log: IssueLog;
+  beforeWrite?: () => Promise<void>;
+  reviewRequired: boolean;
   /** Commits an interrupted earlier run left on the branch (git log + diffstat), if any. */
   prior?: string;
 }
@@ -57,17 +62,23 @@ interface Ctx {
 
 async function step(
   ctx: Ctx, label: string, tiers: Tier[], prompt: string, opts: { readOnly?: boolean; maxTurns?: number } = {},
+  reviewedHead?: string,
 ): Promise<{ r: AgentResult; tier: Tier }> {
   const chain = tiers.filter(isAvailable);
   if (chain.length === 0) chain.push(tiers[tiers.length - 1]);
   for (let i = 0; i < chain.length; i++) {
     const tier = chain[i];
+    await ctx.beforeWrite?.();
     setPhase(ctx.issue.number, label, tier);
     const r = await runAgent({
       issue: ctx.issue.number, log: ctx.log, label, prompt,
       cwd: ctx.ws.dir, model: MODEL[tier], mode: ctx.mode, signal: ctx.signal, ...opts,
     });
+    if (r.error === "cleanup_failed") throw new AgentCleanupError(r.text);
     if (ctx.signal.aborted) throw new Error("harness shutting down");
+    await ctx.beforeWrite?.();
+    if (reviewedHead !== undefined && await workspaceHead(ctx.ws) !== reviewedHead)
+      throw new Error("Review HEAD changed during the reviewer run; workspace retained for coordinator intervention.");
     if (r.stop === "billing") throw new StopError("billing");
     const next = chain[i + 1];
     if (next && r.error && FALLBACK_ERRORS.has(r.error)) {
@@ -131,7 +142,7 @@ ${ctx.prior}
 
 Inspect them (\`git log -p origin/${ctx.ws.base}..HEAD\`) and decide:
 - "continue": they are a sound partial (or complete) solution → plan ONLY the remaining work (an empty subtasks list is fine if nothing is left).
-- "redo": they are wrong or not worth keeping → the harness resets the branch and you plan from scratch.
+- "redo": the prior work needs replacement → the harness preserves the branch and PR for coordinator intervention.
 Put the decision into "prior_work".
 ` : ""}
 1. Explore the repository just enough to understand what the issue needs (structure, relevant files, tests).
@@ -147,8 +158,10 @@ Reply with ONLY a JSON object in a \`\`\`json block:
 }
 
 function normalizePlan(raw: any, by: Tier, resumed = false): Plan | null {
+  if (resumed && raw?.prior_work === "redo")
+    throw new Error("Planner requested a redo. Prior commits and PR preserved for coordinator intervention.");
   if (!raw || !Array.isArray(raw.subtasks)) return null;
-  const priorWork = resumed ? (raw.prior_work === "redo" ? "redo" : "continue") : undefined;
+  const priorWork = resumed ? "continue" : undefined;
   if (raw.subtasks.length === 0 && priorWork !== "continue") return null;
   const diffs: Difficulty[] = ["trivial", "standard", "hard"];
   const subtasks: Subtask[] = raw.subtasks.slice(0, config.maxSubtasks).map((s: any, i: number) => ({
@@ -163,15 +176,15 @@ function normalizePlan(raw: any, by: Tier, resumed = false): Plan | null {
 
 async function plan(ctx: Ctx): Promise<Plan> {
   const triage = await step(ctx, "triage", [TRIAGE], plannerPrompt(ctx, false), { readOnly: true, maxTurns: 30 });
+  let p = normalizePlan(extractJson(triage.r.text), triage.tier, ctx.ws.resumed);
   await discardChanges(ctx.ws);
-  let p = normalizePlan(extractJson(triage.r.text), triage.tier, !!ctx.prior);
   if (!p) ctx.log.warn("triage · could not parse a plan from the answer");
 
   if (!p || p.complexity === "complex") {
     ctx.log.info(`${p ? "triage says complex" : "no usable triage"} → deep planning with ${DEEP_PLANNER}`);
     const deep = await step(ctx, "plan", [DEEP_PLANNER], plannerPrompt(ctx, true), { readOnly: true, maxTurns: 40 });
+    const p2 = normalizePlan(extractJson(deep.r.text), deep.tier, ctx.ws.resumed);
     await discardChanges(ctx.ws);
-    const p2 = normalizePlan(extractJson(deep.r.text), deep.tier, !!ctx.prior);
     if (!p2) ctx.log.warn("plan · could not parse a plan from the answer");
     p = p2 ?? p;
   }
@@ -225,6 +238,13 @@ ${resourceRules()}`;
 
 const ranOut = (r: AgentResult) => !r.ok && (r.timedOut || /error_max_turns/.test(r.text));
 
+async function saveProgress(ctx: Ctx, message: string): Promise<void> {
+  await ctx.beforeWrite?.();
+  await commitAll(ctx.ws, message, ctx.beforeWrite);
+  // A resumed branch can already feed a ready PR. Keep unreviewed commits local.
+  if (!ctx.reviewRequired) await publishProgress(ctx.issue, ctx.ws, ctx.beforeWrite);
+}
+
 /**
  * Run a work step; if the agent runs out of turns or time, keep what it did (commit + push) and let
  * a fresh agent continue from there, up to NONA_STEP_CONTINUATIONS times.
@@ -232,8 +252,7 @@ const ranOut = (r: AgentResult) => !r.ok && (r.timedOut || /error_max_turns/.tes
 async function workStep(ctx: Ctx, label: string, tier: Tier, prompt: string, commitMsg: string): Promise<{ r: AgentResult; tier: Tier }> {
   let res = await step(ctx, label, [tier], prompt);
   for (let k = 1; ranOut(res.r) && k <= config.stepContinuations; k++) {
-    await commitAll(ctx.ws, `${commitMsg} (partial)`);
-    await publishProgress(ctx.issue, ctx.ws).catch((e) => ctx.log.warn(`could not push progress: ${e.message}`));
+    await saveProgress(ctx, `${commitMsg} (partial)`);
     ctx.log.warn(`${label} · ran out of ${res.r.timedOut ? "time" : "turns"} → continuation ${k}/${config.stepContinuations}`);
     res = await step(ctx, `${label} cont ${k}`, [tier], `${prompt}
 
@@ -250,9 +269,8 @@ async function implement(ctx: Ctx, p: Plan): Promise<void> {
     const { r, tier } = await workStep(ctx, label, IMPLEMENTER[s.difficulty], implementPrompt(ctx, p, i), `nona: #${ctx.issue.number} ${s.title}`);
     s.doneBy = tier;
     s.summary = r.text;
-    await commitAll(ctx.ws, `nona: #${ctx.issue.number} ${s.title}`);
-    await publishProgress(ctx.issue, ctx.ws).catch((e) => ctx.log.warn(`could not push progress: ${e.message}`));
     if (!r.ok) throw new Error(`Step ${i + 1} "${s.title}" failed: ${r.text}`);
+    await saveProgress(ctx, `nona: #${ctx.issue.number} ${s.title}`);
   }
 }
 
@@ -260,6 +278,7 @@ async function implement(ctx: Ctx, p: Plan): Promise<void> {
 
 interface Review {
   approved: boolean;
+  reviewedHead?: string;
   summary: string;
   findings: { severity: string; file?: string; comment: string }[];
   by: Tier;
@@ -284,17 +303,25 @@ Use "request_changes" only if there is at least one blocking finding.`;
 
 async function review(ctx: Ctx, p: Plan, round: number): Promise<Review> {
   const label = `review ${round}`;
-  const { r, tier } = await step(ctx, label, REVIEWERS, reviewPrompt(ctx, p), { readOnly: true, maxTurns: 40 });
+  const head = await workspaceHead(ctx.ws);
+  const { r, tier } = await step(ctx, label, REVIEWERS, reviewPrompt(ctx, p), { readOnly: true, maxTurns: 40 }, head);
   await discardChanges(ctx.ws);
-  const j = extractJson(r.text);
-  if (!j) {
-    ctx.log.warn(`${label} · could not parse the verdict; treating as non-blocking`);
-    return { approved: true, summary: r.text.slice(0, 2000), findings: [], by: tier };
+  const text = r.text.trim();
+  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(text);
+  let j;
+  try { j = JSON.parse(fenced?.[1] ?? text); } catch { /* invalid review */ }
+  const findings = j?.findings;
+  const valid = r.ok && !r.error && !r.timedOut && typeof j?.summary === "string" && j.summary.trim() &&
+    Array.isArray(findings) && findings.every((f: any) => f && ["minor", "blocking"].includes(f.severity) &&
+      typeof f.comment === "string" && f.comment.trim() && (f.file === undefined || typeof f.file === "string"));
+  const blocking = valid && findings.some((f: any) => f.severity === "blocking");
+  if (!valid || j.verdict !== (blocking ? "request_changes" : "approve")) {
+    ctx.log.warn(`${label} · missing a valid completed review; keeping the work in draft`);
+    return { approved: false, summary: "Review unavailable or inconsistent. " + text.slice(0, 2000), findings: [], by: tier };
   }
-  const findings = Array.isArray(j.findings) ? j.findings : [];
-  const approved = j.verdict !== "request_changes" || !findings.some((f: any) => f?.severity === "blocking");
+  const approved = j.verdict === "approve";
   ctx.log.info(`${label} · ${tier}: ${approved ? "APPROVED" : `changes requested (${findings.length} findings)`}`);
-  return { approved, summary: String(j.summary ?? ""), findings, by: tier };
+  return { approved, reviewedHead: approved ? head : undefined, summary: j.summary, findings, by: tier };
 }
 
 async function fix(ctx: Ctx, rv: Review, round: number): Promise<void> {
@@ -312,9 +339,8 @@ ${list}
 Fix every blocking finding (and minor ones when cheap). Run the relevant tests. Commit with a clear message. Do NOT push or open a PR. Finish with a short summary.
 ${resourceRules()}`;
   const { r } = await workStep(ctx, `fix ${round}`, FIXER, prompt, `nona: #${ctx.issue.number} address review (round ${round})`);
-  await commitAll(ctx.ws, `nona: #${ctx.issue.number} address review (round ${round})`);
-  await publishProgress(ctx.issue, ctx.ws).catch((e) => ctx.log.warn(`could not push progress: ${e.message}`));
   if (!r.ok) throw new Error(`Fixing review findings failed: ${r.text}`);
+  await saveProgress(ctx, `nona: #${ctx.issue.number} address review (round ${round})`);
 }
 
 function reviewBlock(rv: Review, rounds: number): string {
@@ -329,8 +355,9 @@ function reviewBlock(rv: Review, rounds: number): string {
 
 // ---- whole pipeline -------------------------------------------------------------------------
 
-export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode, signal: AbortSignal, log: IssueLog): Promise<Outcome> {
-  const ctx: Ctx = { issue, ws, mode, signal, log };
+export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode, signal: AbortSignal, log: IssueLog,
+  beforeWrite?: () => Promise<void>): Promise<Outcome> {
+  const ctx: Ctx = { issue, ws, mode, signal, log, beforeWrite, reviewRequired: false };
   if (ws.resumed) {
     ctx.prior = await priorWork(ws);
     log.info(`resume · branch already has work from an interrupted run:\n${ctx.prior}`);
@@ -338,27 +365,25 @@ export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode
 
   const p = await plan(ctx);
   let resumeNote = "";
-  if (p.priorWork === "redo") {
-    log.warn("resume · planner rejected the earlier work → resetting the branch and starting over");
-    await resetToBase(ws);
-    await publishProgress(issue, ws).catch(() => {});
-    resumeNote = "_An interrupted earlier attempt was discarded; starting over._";
-  } else if (p.priorWork === "continue") {
+  if (p.priorWork === "continue") {
     log.info("resume · continuing on top of the earlier commits");
     resumeNote = "_Continuing an interrupted earlier attempt; its commits are kept._";
   }
   log.info(`plan · ${p.complexity}, ${p.subtasks.length} step(s): ${p.subtasks.map((s) => `${s.difficulty}→${IMPLEMENTER[s.difficulty]}`).join(", ") || "nothing left to do"}`);
+  await beforeWrite?.();
   await gh.comment(issue, `🤖 nona plan\n\n${resumeNote ? resumeNote + "\n\n" : ""}${planTable(p)}`).catch(() => {});
 
+  ctx.reviewRequired = config.review === "all" || (config.review === "complex" &&
+    (p.complexity === "complex" || !!issue.labels?.some(label => label.name === "complex")));
+  if (ctx.reviewRequired) await gh.holdPRForReview(ws.branch, ws.base, beforeWrite);
   await implement(ctx, p);
 
   let rv: Review | undefined;
   let rounds = 0;
-  const needsReview = config.review === "all" || (config.review === "complex" && p.complexity === "complex");
-  if (needsReview) {
+  if (ctx.reviewRequired) {
     for (rounds = 1; ; rounds++) {
       rv = await review(ctx, p, rounds);
-      if (rv.approved || rounds > config.reviewRounds) break;
+      if (rv.approved || !rv.findings.length || rounds > config.reviewRounds) break;
       await fix(ctx, rv, rounds);
     }
   } else {
@@ -373,6 +398,7 @@ export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode
     "## Changes", summaries,
     ...(rv ? ["## Review", reviewBlock(rv, rounds)] : []),
   ].join("\n\n");
-  const noChangesNeeded = p.subtasks.length > 0 && p.subtasks.every((s) => (s.summary ?? "").includes(NO_CHANGES));
-  return { body: body.replaceAll(NO_CHANGES, "").trim(), draft: !!rv && !rv.approved, noChangesNeeded };
+  const noChangesNeeded = (!rv || rv.approved) && p.subtasks.length > 0 &&
+    p.subtasks.every((s) => s.summary?.trimEnd().split(/\r?\n/).at(-1) === NO_CHANGES);
+  return { body: body.replaceAll(NO_CHANGES, "").trim(), draft: !!rv && !rv.approved, reviewedHead: rv?.reviewedHead, noChangesNeeded };
 }

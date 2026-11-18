@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
+import { ordinaryResponse, type OrdinaryFixture } from "./ordinary-api.fixture.js";
 import { after, beforeEach, mock, test } from "node:test";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { join, dirname, basename, resolve } from "node:path";
 import { setImmediate as nextTurn, setTimeout as pause } from "node:timers/promises";
 import { EventEmitter, once } from "node:events";
 
-const directory = mkdtempSync(join(tmpdir(), "nona-main-lifecycle-"));
+// Hosted Windows can expose TEMP through an 8.3 alias. The clean-path case
+// exercises normal removal under the same canonical-path policy as production.
+const tempRoot = realpathSync.native(tmpdir());
+const directory = mkdtempSync(join(tempRoot, "nona-main-lifecycle-"));
 Object.assign(process.env, {
-  NONA_REPO: "40oleg/lifecycle-fixture", NONA_PROVIDER: "codex", NONA_WORKDIR: directory,
+  NONA_REPO: "40oleg/lifecycle-fixture", NONA_PROVIDER: "codex", NONA_WORKDIR: directory, NONA_BASE_BRANCH: "main",
   NONA_WORK_AHEAD: "0", NONA_AUTO_RELEASE: "false", NONA_AUTO_MERGE: "false",
   NONA_PREVENT_SLEEP: "false", NONA_PRIORITY: "normal", NONA_MAX_PARALLEL: "1", NONA_CLAIM_LABEL: "blocked",
 });
@@ -24,6 +28,10 @@ const history = [{ id: 10, body: '<!-- nona-status {"state":"done","note":"histo
 let liveIssue: ReturnType<typeof issue>, comments: typeof history;
 let requests: string[][], events: string[], messages: string[];
 let failure: string, handoff: boolean;
+let ordinaryRun: "failure" | "shutdown" | "clean" | "ignored" | undefined;
+let ordinaryDir: string;
+let timeline: OrdinaryFixture["events"];
+let uncertainComments: typeof history | undefined;
 let pollsSeen: number, wipPollsSeen: number;
 let duringFetch: (() => Promise<void>) | undefined;
 let duringWipList: ((poll: number) => Promise<void>) | undefined;
@@ -49,7 +57,7 @@ function stopController() {
   stop();
 }
 
-// Keep main.handle, github.claim/status/terminal helpers AND git.createWorkspace real.
+// Keep the ordinary ownership protocol, main.handle and git.createWorkspace real.
 // Only process/network/model boundaries and unrelated release selection are replaced.
 mock.module("../src/sh.ts", { namedExports: {
   sh: async (command: string, args: string[]) => {
@@ -57,6 +65,17 @@ mock.module("../src/sh.ts", { namedExports: {
     if (command === "git") {
       if (args[0] === "remote") return "https://github.com/40oleg/lifecycle-fixture.git";
       events.push(`git:${args.join(" ")}`);
+      if (args[0] === "ls-remote") return "a".repeat(40) + "\trefs/heads/main";
+      if (args[0] === "rev-parse" && (args.includes("refs/remotes/origin/main") || args[1] === "HEAD")) return "a".repeat(40);
+      if (ordinaryRun) {
+        if (args[0] === "worktree" && args[1] === "add") {
+          ordinaryDir = args[4];
+          mkdirSync(ordinaryDir, { recursive: true });
+        }
+        if (args[0] === "rev-parse" && args.includes("--abbrev-ref")) return "nona/issue-" + liveIssue.number;
+        if (args[0] === "rev-list") return "0";
+        if (args[0] === "status" && args.includes("--ignored") && ordinaryRun === "ignored") return "!! raw.log";
+      }
       if (args[0] === "fetch") await duringFetch?.();
       if (failure === "fetch" && args[0] === "fetch") throw new Error("workspace fetch unavailable");
       if (args[0] === "rev-parse") return "";
@@ -64,7 +83,22 @@ mock.module("../src/sh.ts", { namedExports: {
     }
     assert.equal(command, "gh");
     if (args[0] === "label" || args[0] === "repo" || args[0] === "auth") return "";
-    if (args[0] === "api" && args[1] === "user") return "owner";
+    const rest = ordinaryResponse(args, { issue: liveIssue, comments, events: timeline, labelWrite: () => {
+      events.push("claim-or-terminal-labels");
+      if (failure === "claim") {
+        // The server committed the label write, but the response was lost. The
+        // current attempt's status subsequently grows stale while recovery polls.
+        const c = comments.at(-1)!;
+        c.body = c.body.replace(/"ts":"[^"]+"/, '"ts":"2000-01-01T00:00:00.000Z"');
+        uncertainComments = structuredClone(comments);
+        events.push("partial-claim-labels-installed", "claim-rejected");
+        throw new Error("claim delivery unavailable");
+      }
+    } });
+    if (rest !== undefined) {
+      if (args.includes("PATCH")) events.push("status-patch");
+      return rest;
+    }
     if (args[0] === "issue" && args[1] === "list") {
       if (!args.includes("--search")) {
         ++wipPollsSeen; await duringWipList?.(wipPollsSeen);
@@ -77,25 +111,6 @@ mock.module("../src/sh.ts", { namedExports: {
       if (failure === "metadata") throw new Error("ownership metadata unavailable");
       if (failure === "unknown") return JSON.stringify({ ...liveIssue, assignees: undefined });
       return JSON.stringify(liveIssue);
-    }
-    if (args[0] === "issue" && args[1] === "edit") {
-      events.push("claim-or-terminal-labels");
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === "--add-label") liveIssue.labels.push({ name: args[++i] });
-        else if (args[i] === "--remove-label") { const name = args[++i]; liveIssue.labels = liveIssue.labels.filter(l => l.name !== name); }
-      }
-      if (failure === "claim") {
-        if (args.includes("--add-label")) events.push("partial-claim-labels-installed", "claim-rejected");
-        throw new Error("claim delivery unavailable");
-      }
-      return "";
-    }
-    const path = args.find(a => a.startsWith("repos/")) ?? "";
-    if (args[0] === "api" && path.includes("comments?")) return comments.filter(c => c.body.includes("<!-- nona-status")).map(c => JSON.stringify(c)).join("\n");
-    if (args[0] === "api" && args.includes("PATCH")) {
-      events.push("status-patch");
-      comments.find(c => c.id === Number(path.split("/").pop()))!.body = args.find(a => a.startsWith("body="))!.slice(5);
-      return "";
     }
     throw new Error(`unexpected process boundary: ${command} ${args.join(" ")}`);
   },
@@ -112,9 +127,16 @@ mock.module("../src/log.ts", { namedExports: {
 } });
 mock.module("../src/agent.ts", { namedExports: { NETWORK_TEXT: /network error/ } });
 mock.module("../src/pipeline.ts", { namedExports: {
-  StopError: class extends Error {}, runPipeline: async () => { events.push("model"); return { noChangesNeeded: true, body: "fixture" }; },
+  StopError: class extends Error {}, runPipeline: async () => {
+    events.push("model");
+    if (ordinaryRun && ordinaryRun !== "clean") writeFileSync(join(ordinaryDir, "raw.log"), "local evidence");
+    if (ordinaryRun === "shutdown") stopController();
+    if (ordinaryRun === "failure" || ordinaryRun === "shutdown") throw new Error("fixture stopped");
+    return { noChangesNeeded: true, draft: false, body: "fixture" };
+  },
 } });
-mock.module("../src/publication.ts", { namedExports: { publishPR: async () => { events.push("publish"); return "https://example.test/pr/41"; } } });
+mock.module("../src/publication.ts", { namedExports: { publishPR: async () => { events.push("publish");
+  return { url: "https://example.test/pr/41", head: "a".repeat(40) }; } } });
 
 // The selected issue is an old poll snapshot; handoff happens during actual setup.
 mock.method(activity, "set", function (this: Map<number, any>, n: number, value: any) {
@@ -131,7 +153,8 @@ mock.method(activity, "delete", function (this: Map<number, any>, n: number) {
 });
 beforeEach(() => {
   liveIssue = issue(); snapshot = structuredClone(liveIssue); comments = structuredClone(history);
-  requests = []; events = []; messages = []; failure = ""; handoff = false; activity.clear();
+  ordinaryRun = undefined; ordinaryDir = "";
+  requests = []; events = []; messages = []; timeline = []; uncertainComments = undefined; failure = ""; handoff = false; activity.clear();
   pollsSeen = wipPollsSeen = 0; duringFetch = duringWipList = duringFreeList = afterActivityDelete = undefined;
 });
 
@@ -180,9 +203,10 @@ for (const problem of ["fetch", "metadata", "unknown", "claim"]) {
     failure = problem;
     await onePoll();
     assertHeld();
-    assert.deepEqual(comments, history);
+    assert.deepEqual(comments.slice(0, history.length), history);
+    assert.equal(comments.length, history.length + Number(problem === "claim"));
     assert.ok(!events.includes("status-patch"));
-    assert.ok(!requests.some(r => r.includes("--remove-label")), "unknown ownership must not authorize unclaim");
+    assert.ok(!requests.some(r => r.includes("--remove-label") || r.includes("DELETE")), "unknown ownership must not authorize unclaim");
     assert.deepEqual(liveIssue.labels.map(l => l.name), problem === "claim" ? ["nona-agent", "bug", "keep", "nona-agent:wip", "blocked"] : ["nona-agent", "bug", "keep"]);
     if (problem !== "claim") assert.ok(!events.includes("claim-or-terminal-labels"));
   });
@@ -218,9 +242,6 @@ for (const label of ["blocked", "nona-agent:done"]) {
 for (const delayedPreparation of [false, true]) {
   test(`actual initial dispatch keeps a partial uncertain claim out of subsequent stale recovery${delayedPreparation ? " with deferred preparation" : ""}`, async (t) => {
     liveIssue.number = snapshot.number = 42; failure = "claim";
-    // An expired working status would authorize stale recovery without the local
-    // setup hold. Preserve both these historical bytes and the unrelated comment.
-    comments[0].body = '<!-- nona-status {"state":"working","ts":"2000-01-01T00:00:00.000Z","note":"historical bytes"} -->';
     const priorComments = structuredClone(comments);
     const setupCleared = deferred(), preparationEntered = deferred(), finishPreparation = deferred();
     afterActivityDelete = () => { events.push("setup-activity-cleared"); setupCleared.resolve(); };
@@ -259,9 +280,11 @@ for (const delayedPreparation of [false, true]) {
       assert.match(messages.at(-1)!, /running=0\/1/);
       assert.equal(activity.size, 0);
       assert.ok(messages.some(s => s.startsWith("setup held: claim delivery unavailable")));
-      assert.equal(requests.filter(r => r[0] === "gh" && r[1] === "issue" && r[2] === "edit" && r.includes("--add-label")).length, 1);
+      assert.equal(requests.filter(r => r.includes("labels[]=blocked")).length, 1);
       assert.deepEqual(liveIssue.labels.map(l => l.name), ["nona-agent", "bug", "keep", "nona-agent:wip", "blocked"]);
-      assert.deepEqual(comments, priorComments);
+      assert.deepEqual(comments.slice(0, priorComments.length), priorComments);
+      assert.deepEqual(comments, uncertainComments);
+      assert.match(comments.at(-1)!.body, /2000-01-01/);
       events.push("job-drained", "recovery-wip-returned");
     };
     duringFreeList = poll => {
@@ -283,16 +306,37 @@ for (const delayedPreparation of [false, true]) {
     assert.deepEqual(events.filter(e => expectedOrder.includes(e)), expectedOrder);
     t.diagnostic(`observed order: ${expectedOrder.join(" -> ")}; heartbeat running=0/1 before recovery`);
     assertHeld();
-    assert.ok(!requests.some(r => r.includes("--remove-label")), "uncertain setup is held, not abandoned/released on the next poll");
+    assert.ok(!requests.some(r => r.includes("--remove-label") || r.includes("DELETE")), "uncertain claims must survive the next poll");
     assert.deepEqual(liveIssue.labels.map(l => l.name), ["nona-agent", "bug", "keep", "nona-agent:wip", "blocked"]);
-    assert.deepEqual(comments, priorComments);
+    assert.deepEqual(comments.slice(0, priorComments.length), priorComments);
+    assert.deepEqual(comments, uncertainComments);
     assert.ok(!events.includes("status-patch"));
   });
 }
 
+for (const [index, outcome] of (["failure", "shutdown", "clean", "ignored"] as const).entries()) {
+  test(`ordinary controller ${outcome} preserves local evidence or verifies a clean worktree removal`, async () => {
+    ordinaryRun = outcome;
+    liveIssue.number = snapshot.number = 80 + index;
+    await onePoll();
+    assert.ok(events.includes("model"), messages.join("\n"));
+    assert.equal(liveIssue.state, ["clean", "ignored"].includes(outcome) ? "CLOSED" : "OPEN");
+    const remove = requests.filter(r => r[0] === "git" && r.includes("remove"));
+    if (outcome === "clean") assert.deepEqual(remove, [["git", "worktree", "remove", ordinaryDir]], messages.join("\n"));
+    else {
+      assert.deepEqual(remove, []);
+      assert.equal(readFileSync(join(ordinaryDir, "raw.log"), "utf8"), "local evidence");
+      assert.ok(messages.some(s => s.includes("workspace retained")));
+    }
+    assert.deepEqual(comments.slice(0, history.length), history);
+    assert.ok(!liveIssue.labels.some(l => ["blocked", "nona-agent:wip"].includes(l.name)));
+  });
+}
+
 after(() => {
-  assert.ok(resolve(directory).startsWith(resolve(tmpdir()) + sep + "nona-main-lifecycle-"));
-  assert.equal(realpathSync(directory).toLowerCase(), resolve(directory).toLowerCase());
+  assert.equal(dirname(directory), tempRoot);
+  assert.match(basename(directory), /^nona-main-lifecycle-[a-z0-9]{6}$/i);
+  assert.equal(realpathSync.native(directory).toLowerCase(), resolve(directory).toLowerCase());
   const check = (path: string) => {
     assert.equal(lstatSync(path).isSymbolicLink(), false);
     for (const entry of readdirSync(path, { withFileTypes: true })) {

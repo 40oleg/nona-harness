@@ -1,57 +1,117 @@
-# Run the harness in the background with no console window.
-#   npm run bg              start (hidden)      npm run bg -- -Parallel 2
-#   npm run bg:stop         stop it and every agent it started
-#   npm run bg:status       is it running + last log lines
-# Output goes to .nona/logs/nona.log as usual (follow with: npm run logs).
+# Manage the one recorded background controller belonging to this checkout.
 param(
   [ValidateSet("start", "stop", "status", "restart")] [string]$Action = "start",
-  [int]$Parallel = 0
+  [int]$Parallel
 )
+$ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$log = Join-Path $root ".nona\logs\nona.log"
-# stderr of the hidden process: crashes that never reach nona.log
-$err = Join-Path $root ".nona\logs\bg-stderr.log"
+$main = Join-Path $root "src\main.ts"
+# Also used by the external Codex launcher and owned-claim recovery tooling.
+$recordPath = Join-Path $root ".nona\harness-process.json"
+$node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
 
-# only this checkout's harness: another clone (e.g. a branch checkout elsewhere)
-# may run its own instance and must not count as, or be stopped as, this one
-$rootRx = [regex]::Escape($root)
+function Get-OwnedProcess {
+  if (-not (Test-Path -LiteralPath $recordPath)) { return }
+  $record = Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json
+  if (-not $record.checkout -or [IO.Path]::GetFullPath($record.checkout) -ne $root -or
+      -not $record.executable -or -not $record.startedUtc -or [int]$record.pid -le 0) {
+    throw "Unverified process record in $recordPath"
+  }
+  $live = Get-Process -Id $record.pid -ErrorAction SilentlyContinue
+  if ($record.stoppedUtc -and -not $live) { return }
+  if (-not $live) { throw "Recorded PID $($record.pid) is not visible. Verify PID and exact UTC start on the host before recovery." }
+  # Keep a handle to the verified process object through taskkill to guard against PID reuse.
+  $null = $live.Handle
+  if ($live.StartTime.ToUniversalTime().Ticks -ne ([datetime]$record.startedUtc).ToUniversalTime().Ticks) {
+    if ($record.stoppedUtc) { return }
+    throw "Recorded PID has a different start time. Check $recordPath on the host."
+  }
+  $info = Get-CimInstance Win32_Process -Filter "ProcessId=$($live.Id)"
+  $scriptArg = [regex]::Escape($main)
+  $controllerCommand = '^(?:"[^"]+"|\S+)\s+--import\s+tsx\s+(?:"' + $scriptArg + '"|' + $scriptArg + ')\s*$'
+  if (-not $info.ExecutablePath -or $info.Name -ne 'node.exe' -or
+      [IO.Path]::GetFullPath($info.ExecutablePath) -ne [IO.Path]::GetFullPath($record.executable) -or
+      $info.CommandLine -notmatch $controllerCommand) {
+    throw "Recorded PID is not this checkout's controller. Check $recordPath on the host."
+  }
+  return $live
+}
 
-function Get-Harness {
-  Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-    Where-Object { $_.CommandLine -match 'src[\\/]main\.ts' -and $_.CommandLine -notmatch '--once' -and $_.CommandLine -match $rootRx }
+function Save-Record($record) {
+  $temp = "$recordPath.$PID.tmp"
+  try {
+    [IO.File]::WriteAllText($temp, ($record | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+    if ([IO.File]::Exists($recordPath)) {
+      Move-Item -LiteralPath $temp -Destination $recordPath -Force
+    } else { [IO.File]::Move($temp, $recordPath) }
+  } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp } }
 }
 
 function Stop-Harness {
-  $procs = @(Get-Harness)
-  foreach ($p in $procs) { taskkill /T /F /PID $p.ProcessId 2>&1 | Out-Null }
-  # agents re-parented away from the tree (taskkill /T misses them)
-  $wt = [regex]::Escape((Join-Path $root ".nona\repos"))
-  Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match $wt } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-  # a visible "nona-harness" console from an earlier manual start
-  Get-Process powershell, pwsh -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq "nona-harness" } |
-    Stop-Process -Force -ErrorAction SilentlyContinue
-  if ($procs.Count) { "stopped (pid $($procs.ProcessId -join ', ')); wip issues are resumed on the next start" } else { "not running" }
+  $live = Get-OwnedProcess
+  if (-not $live) { "No recorded running controller"; return }
+  $record = Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json
+  & taskkill.exe /T /F /PID $live.Id | Out-Null
+  if ($LASTEXITCODE -ne 0 -or -not $live.WaitForExit(5000)) { throw "Could not stop the recorded process tree (PID $($live.Id))" }
+  # Retain the identity needed for explicit claim recovery.
+  $record | Add-Member -Name stoppedUtc -MemberType NoteProperty -Value ([datetime]::UtcNow.ToString("o")) -Force
+  Save-Record $record
+  "Stopped recorded controller (PID $($live.Id))"
 }
 
 function Start-Harness {
-  if (@(Get-Harness).Count) { "already running (pid $((Get-Harness).ProcessId -join ', '))"; return }
-  $envSet = if ($Parallel -gt 0) { "`$env:NONA_MAX_PARALLEL='$Parallel'; " } else { "" }
-  $cmd = "${envSet}Set-Location '$root'; npm start 1> `$null 2>> '$err'"
-  Start-Process powershell -WindowStyle Hidden -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $cmd
-  Start-Sleep 8
-  if (@(Get-Harness).Count) { "started in background (pid $((Get-Harness).ProcessId -join ', ')); logs: npm run logs" }
-  else { "failed to start, see $log" }
+  $live = Get-OwnedProcess
+  if ($live) { "Controller already running (PID $($live.Id))"; return }
+  if ($settings.isNona) { & (Join-Path $PSScriptRoot "limit-process.ps1") -ProcessId $PID }
+  $null = [IO.Directory]::CreateDirectory($logDirectory)
+  $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $recordPath))
+  $runner = Start-Process -FilePath $node -WindowStyle Hidden -WorkingDirectory $root -ArgumentList @('--import', 'tsx', ('"' + $main + '"')) -PassThru `
+    -RedirectStandardOutput (Join-Path $logDirectory 'bg-stdout.log') -RedirectStandardError $err
+  try {
+    $null = $runner.Handle
+    if ($settings.isNona) { & (Join-Path $PSScriptRoot "limit-process.ps1") -ProcessId $runner.Id }
+    $record = [ordered]@{ pid = $runner.Id; startedUtc = $runner.StartTime.ToUniversalTime().ToString("o");
+      executable = $node; checkout = $root; parallel = $settings.parallel; provider = $settings.provider }
+    Save-Record $record
+  } catch {
+    if (-not $runner.HasExited) { & taskkill.exe /T /F /PID $runner.Id | Out-Null }
+    throw
+  }
+  Start-Sleep -Milliseconds 750
+  if ($runner.HasExited) { throw "Controller exited during startup ($($runner.ExitCode)); see $err" }
+  "Controller process started (PID $($runner.Id)); logs: $logDirectory"
 }
 
-switch ($Action) {
-  "start"   { Start-Harness }
-  "stop"    { Stop-Harness }
-  "restart" { Stop-Harness; Start-Sleep 2; Start-Harness }
-  "status"  {
-    $p = @(Get-Harness)
-    if ($p.Count) { "running (pid $($p.ProcessId -join ', '))" } else { "not running" }
-    if (Test-Path $log) { Get-Content $log -Tail 5 -Encoding UTF8 }
-    if ((Test-Path $err) -and (Get-Item $err).Length) { "--- $err (last lines)"; Get-Content $err -Tail 5 }
+Push-Location -LiteralPath $root
+$mutex = $null
+$locked = $false
+try {
+  if ($PSBoundParameters.ContainsKey('Parallel')) { $env:NONA_MAX_PARALLEL = [string]$Parallel }
+  $hash = [Security.Cryptography.SHA256]::Create()
+  try { $key = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($root.ToLowerInvariant()))) }
+  finally { $hash.Dispose() }
+  $mutex = [Threading.Mutex]::new($false, "Local\nona-harness-$key")
+  try { $locked = $mutex.WaitOne(10000) } catch [Threading.AbandonedMutexException] { $locked = $true }
+  if (-not $locked) { throw "Another background operation is in progress for $root" }
+  $json = & $node --import tsx (Join-Path $PSScriptRoot "background-config.mjs") $Action
+  if ($LASTEXITCODE -ne 0) { throw "Background configuration check failed" }
+  $settings = $json | ConvertFrom-Json
+  $logDirectory = Join-Path $settings.workDir "logs"
+  $log = Join-Path $logDirectory "nona.log"
+  $err = Join-Path $logDirectory "bg-stderr.log"
+  switch ($Action) {
+    "start"   { Start-Harness }
+    "stop"    { Stop-Harness }
+    "restart" { Stop-Harness; Start-Harness }
+    "status"  {
+      $live = Get-OwnedProcess
+      if ($live) { "Recorded controller running (PID $($live.Id))" } else { "No recorded running controller" }
+      if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 5 -Encoding UTF8 }
+      if ((Test-Path -LiteralPath $err) -and (Get-Item -LiteralPath $err).Length) { Get-Content -LiteralPath $err -Tail 5 }
+    }
   }
+} finally {
+  if ($locked) { $mutex.ReleaseMutex() }
+  if ($mutex) { $mutex.Dispose() }
+  Pop-Location
 }

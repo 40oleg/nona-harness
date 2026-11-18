@@ -1,0 +1,35 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+test("release push retries the matching local tag and rejects a conflicting local tag", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "nona-tag-retry-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  process.env.NONA_REPO = "fixture/tag";
+  process.env.NONA_WORKDIR = directory;
+  const { tagAndPush } = await import("../src/git.js");
+  const clone = join(directory, "repos", "fixture__tag", "clone");
+  const origin = join(directory, "remote.git");
+  mkdirSync(clone, { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", ["-C", clone, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git("init", "--bare", origin);
+  git("init", "-b", "main");
+  git("commit", "--allow-empty", "-m", "prior");
+  const prior = git("rev-parse", "HEAD");
+  git("commit", "--allow-empty", "-m", "verified release");
+  const verified = git("rev-parse", "HEAD");
+  git("remote", "add", "origin", origin);
+  git("push", "origin", "main");
+  git("remote", "set-url", "--push", "origin", join(directory, "unavailable.git"));
+  await assert.rejects(tagAndPush("v1.0.0", verified, "Release", "main"), /push/i);
+  const annotatedTag = git("rev-parse", "refs/tags/v1.0.0");
+  git("remote", "set-url", "--push", "origin", origin);
+  await tagAndPush("v1.0.0", verified, "Release", "main");
+  assert.match(git("ls-remote", "--tags", "origin"), new RegExp(annotatedTag + "\\s+refs/tags/v1\\.0\\.0"));
+  git("tag", "-a", "v2.0.0", prior, "-m", "Unrelated tag");
+  await assert.rejects(tagAndPush("v2.0.0", verified, "Release", "main"));
+  assert.equal(git("ls-remote", "origin", "refs/tags/v2.0.0"), "");
+});

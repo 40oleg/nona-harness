@@ -44,6 +44,10 @@ test("backend and shared runtime paths independently require their CI labels", (
   assert.deepEqual(classify("", ["src/runtime/gc.ts"]), ["full-ci", "gc-stress"]);
   assert.deepEqual(classify("Required PR labels: full-ci.", ["src/runtime/gc.ts"]), ["full-ci", "gc-stress"]);
 });
+test("required CI labels assigned directly to the issue carry over without prose", () => {
+  const labels = [{ name: "bug" }, { name: "full-ci" }, { name: "gc-stress" }];
+  assert.deepEqual(ciLabels({ number: 1, title: "Fix", body: "", url: "", labels }, []), ["full-ci", "gc-stress"]);
+});
 
 for (const body of [
   "",
@@ -94,6 +98,7 @@ for (const path of [
   "src/backend/bsd/operations.ts",
   "src/backend/darwin/operations.ts",
   "src/backend/macho/operations.ts",
+  "src/backend/linux/shims.ts",
   "src/loader.ts",
   "scripts/bootstrap-selfhost.mjs",
   "scripts/verify-selfhost.mjs",
