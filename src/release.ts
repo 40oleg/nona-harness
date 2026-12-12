@@ -370,6 +370,13 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
 
     const checks = pr.statusCheckRollup ?? [];
     if (checks.some(gh.isPending)) continue;
+    // A retargeted child can show cancelled or red checks for its previous
+    // base. Refresh through the existing claimed, compare-before-write path.
+    const integration = config.repo.toLowerCase() === "40oleg/nona" ? gh.integrationState(pr) : "verified";
+    if (integration === "stale") {
+      jobs.push(maintenanceJob(n, "update-branch", pr, ctx));
+      continue;
+    }
     const failed = checks.filter(gh.isFailed);
     if (failed.length && failed.every(gh.isCancelled)) {
       // cancelled is not a code failure (a human freed the runners, or a newer run took over): run CI again,
@@ -413,6 +420,11 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
     }
     if (pr.mergeStateStatus === "BLOCKED") {
       once(`blocked-${pr.number}-${pr.headRefOid}`, () => log("warn", tag, `PR ${pr.url} is blocked by branch protection (required review?) — not merging`, n));
+      continue;
+    }
+    if (integration !== "verified") {
+      once(`integration-${pr.number}-${pr.headRefOid}-${pr.baseRefOid}`, () =>
+        log("warn", tag, `PR ${pr.url} needs integrated validation against the current main SHA`, n));
       continue;
     }
     if (!config.autoMerge) continue; // repair/update permission never implies merge permission
@@ -478,7 +490,8 @@ async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCt
     if (kind === "update-branch") {
       const result = await claim.updateBranch(ctx.signal);
       await guard();
-      if (result.updated) recentPush.set(n, Date.now());
+      // Coalesce repeated polls even when a concurrent refresh already landed.
+      recentPush.set(n, Date.now());
       terminalAttempted = true;
       const note = result.updated ? `verified merge ${result.head}; waiting for CI` : `already up to date at ${result.head}; no API write`;
       await claim.finish(result.updated ? "done" : "released", `update-branch: ${note}. PR: ${pr.url}`, ctx.signal);

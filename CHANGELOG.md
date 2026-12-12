@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+- Coalesce Nona PR updates and verify the current integrated CI result before merging ([#76](https://github.com/40oleg/nona-harness/issues/76)).
+
 ### Added
 
 - Optional Codex CLI provider for the existing issue-to-PR pipeline, with saved CLI login, structured completion/error handling, process-tree cancellation and honest usage reporting (#39).

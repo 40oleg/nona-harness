@@ -242,7 +242,11 @@ async function saveProgress(ctx: Ctx, message: string): Promise<void> {
   await ctx.beforeWrite?.();
   await commitAll(ctx.ws, message, ctx.beforeWrite);
   // A resumed branch can already feed a ready PR. Keep unreviewed commits local.
-  if (!ctx.reviewRequired) await publishProgress(ctx.issue, ctx.ws, ctx.beforeWrite);
+  if (ctx.reviewRequired) return;
+  // Keep intermediate commits local while an existing Nona PR could trigger
+  // another matrix. Final publication still verifies labels and the exact head.
+  if (config.repo.toLowerCase() === "40oleg/nona" && await gh.findOpenPR(ctx.ws.branch, ctx.ws.base)) return;
+  await publishProgress(ctx.issue, ctx.ws, ctx.beforeWrite);
 }
 
 /**

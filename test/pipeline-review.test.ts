@@ -27,11 +27,13 @@ mock.module("../src/agent.ts", { namedExports: { runAgent: async ({ label }: { l
   return { ok: true, text: summary };
 } } });
 mock.module("../src/github.ts", { namedExports: { comment: async () => {},
+  findOpenPR: async () => { events.push("existing"); return "https://github.com/40oleg/nona/pull/1"; },
   holdPRForReview: async () => { events.push("draft-before-review"); } } });
 mock.module("../src/git.ts", { namedExports: { commitAll: async () => {}, discardChanges: async () => { events.push("discard"); },
   workspaceHead: async () => head,
   priorWork: async () => "previous commits", resetToBase: async () => { events.push("reset"); } } });
 mock.module("../src/publication.ts", { namedExports: { publishProgress: async () => { events.push("push"); } } });
+const { config } = await import("../src/config.js");
 const { runPipeline } = await import("../src/pipeline.js");
 const issue = { number: 2, title: "verify", body: "", url: "fixture" };
 const ws = { branch: "nona/issue-2", base: "main", dir: "fixture", resumed: false };
@@ -94,4 +96,17 @@ test("a resumed ready PR is held before implementation even when the reviewer di
   await assert.rejects(runPipeline(issue, { ...ws, resumed: true }, "codex", new AbortController().signal, logs), /disconnected/);
   assert.ok(events.indexOf("draft-before-review") >= 0 && events.indexOf("draft-before-review") < events.indexOf("impl 1/1"));
   assert.ok(!events.includes("push"));
+});
+test("an active Nona PR gets no intermediate pushes even without a review round", async () => {
+  const original = { repo: config.repo, review: config.review };
+  try {
+    config.repo = "40oleg/nona";
+    config.review = "none";
+    summary = "Implemented";
+    await run();
+    assert.ok(events.includes("existing"));
+    assert.ok(!events.includes("push"));
+  } finally {
+    Object.assign(config, original);
+  }
 });

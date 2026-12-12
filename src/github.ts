@@ -577,6 +577,7 @@ export interface PrInfo {
   url: string;
   state?: string;
   baseRefName?: string;
+  baseRefOid?: string;
   isCrossRepository?: boolean;
   headRepository?: { nameWithOwner?: string };
   headRefName: string;
@@ -591,7 +592,7 @@ export interface PrInfo {
 /** Open PRs the harness opened (branch nona/issue-N). */
 export async function listHarnessPRs(base: string): Promise<PrInfo[]> {
   const prs: PrInfo[] = JSON.parse(await gh("pr", "list", "-R", config.repo, "--state", "open", "--limit", "100",
-    "--base", base, "--json", prIdentityFields + ",number,headRefOid,isDraft,mergeable,mergeStateStatus,createdAt,statusCheckRollup"));
+    "--base", base, "--json", prIdentityFields + ",number,baseRefOid,headRefOid,isDraft,mergeable,mergeStateStatus,createdAt,statusCheckRollup"));
   return prs
     .filter(p => harnessBranch.test(p.headRefName) && sameRepoPR(p, base, p.headRefName))
     .map((p) => ({ ...p, statusCheckRollup: latestChecks(p.statusCheckRollup ?? []) }));
@@ -629,6 +630,19 @@ export function checksSucceeded(checks: any[]): boolean {
     outcomes.every(outcome => ["SUCCESS", "SKIPPED", "NEUTRAL"].includes(outcome));
 }
 
+/** A successful quick job alone cannot authorize a Nona merge. The rollup
+ * belongs to the pinned head, while the final check names the tested base. */
+export function integrationState(pr: Pick<PrInfo, "baseRefName" | "baseRefOid" | "statusCheckRollup">):
+  "verified" | "stale" | "unverified" {
+  if (pr.baseRefName !== "main" || !pr.baseRefOid || !/^[a-f0-9]{40}$/.test(pr.baseRefOid))
+    return "unverified";
+  const gates = latestChecks(pr.statusCheckRollup ?? []).filter(c =>
+    c.workflowName === "PR validation" && /^Integrated [a-f0-9]{40}$/.test(c.name));
+  const current = gates.find(c => c.name === "Integrated " + pr.baseRefOid);
+  if (!current) return gates.length ? "stale" : "unverified";
+  return !isPending(current) && current.conclusion === "SUCCESS" ? "verified" : "unverified";
+}
+
 export async function mergePR(pr: PrInfo, base?: string, beforeMerge?: () => Promise<void>): Promise<void> {
   const expectedBase = base ?? (config.baseBranch || await defaultBranch());
   await beforeMerge?.();
@@ -637,12 +651,15 @@ export async function mergePR(pr: PrInfo, base?: string, beforeMerge?: () => Pro
   const children = await maintenanceAPI(`repos/${config.repo}/pulls?state=open&base=${encodeURIComponent(pr.headRefName)}&per_page=1`);
   if (!Array.isArray(children) || children.length) throw new Error("Dependent PRs or unknown stack state; preserving the parent branch");
   const live = JSON.parse(await gh("pr", "view", String(pr.number), "-R", config.repo, "--json",
-    prIdentityFields + ",number,headRefOid,isDraft,mergeable,mergeStateStatus,statusCheckRollup"));
+    prIdentityFields + ",number,baseRefOid,headRefOid,isDraft,mergeable,mergeStateStatus,statusCheckRollup"));
   if (!sameRepoPR(live, expectedBase, pr.headRefName) || live.number !== pr.number || live.isDraft !== false ||
     !/^[a-f\d]{40}$/i.test(pr.headRefOid) || live.headRefOid !== pr.headRefOid ||
     live.mergeable !== "MERGEABLE" || !["CLEAN", "HAS_HOOKS"].includes(live.mergeStateStatus) ||
     !Array.isArray(live.statusCheckRollup) || !checksSucceeded(latestChecks(live.statusCheckRollup)))
     throw new Error("PR identity, base, mergeability or current checks no longer authorize this merge");
+  if (config.repo.toLowerCase() === "40oleg/nona" && (live.baseRefOid !== pr.baseRefOid ||
+    integrationState(live) !== "verified"))
+    throw new Error("Current head lacks integrated Nona validation against the pinned main commit");
   const method = await pickMergeMethod();
   await gh("pr", "merge", String(pr.number), "-R", config.repo, `--${method}`, "--match-head-commit", pr.headRefOid);
 }
