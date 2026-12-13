@@ -464,3 +464,21 @@ test("unavailable open membership response propagates to the completion caller",
   responses = [new Error("gh api unavailable (HTTP 503)")];
   await assert.rejects(github.milestoneHasNoOpenMembers(28), /503/);
 });
+test("Nona rechecks the pinned base and integrated gate immediately before merge", async () => {
+  const { config } = await import("../src/config.js");
+  const repo = config.repo;
+  try {
+    config.repo = "40oleg/nona";
+    const base = "b".repeat(40);
+    const gate = { name: "Integrated " + base, workflowName: "PR validation", status: "COMPLETED", conclusion: "SUCCESS" };
+    const pr = { ...livePR, headRepository: { nameWithOwner: config.repo }, baseRefOid: base, statusCheckRollup: [gate] };
+    for (const change of [{baseRefOid: "c".repeat(40)}, {statusCheckRollup: [{...gate, name: "quick"}]}]) {
+      responses = [[], { ...pr, ...change }];
+      await assert.rejects(github.mergePR(pr, "main"), /integrated/);
+      assert.ok(!requests.some(args => args[1] === "merge"));
+    }
+    responses = [[], pr, ""];
+    await github.mergePR(pr, "main");
+    assert.ok(requests.at(-1)?.includes(pr.headRefOid));
+  } finally { config.repo = repo; }
+});

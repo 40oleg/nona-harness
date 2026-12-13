@@ -60,6 +60,12 @@ Rules live in `src/models.ts` — change the tables there to re-route.
   npm run logs -- 289     # issue-289.log
   ```
 
+## Nona PR admission
+
+Roll out [Nona PR validation](https://github.com/40oleg/nona/pull/711) before enabling this controller version for Nona. Refresh existing heads on the integrated base. An old run without the final check cannot authorize automatic integration.
+
+For `40oleg/nona` the controller retains intermediate commits locally when a PR already exists. Final publication still verifies the required labels and pushes the reviewed head. A child targeting a parent branch stays outside automatic maintenance. Retarget children before the parent merges and refresh them afterwards. The controller routes stale integration evidence through its guarded branch updater. It requires the final successful `Integrated <base SHA>` check in the current head rollup and rechecks the live base immediately before merge. Missing evidence holds the merge. The repository's PR workflow owns heavy admission and superseded-run cancellation.
+
 ## Versions, auto-merge and releases
 
 - **Versions are GitHub milestones** (`v0.13.0`). Every queued issue without one gets the nearest open version whose release has not started yet and that has fewer than `NONA_VERSION_SIZE` (6) issues; if there is none, a new next-minor version is created after the latest tag/version. A "Release X" issue goes to version vX.

@@ -87,3 +87,16 @@ test("GitHub CRLF body read-back preserves the same PR report", async () => {
   pr.body = pr.body.replace(/\r?\n/g, "\r\n");
   await github.finishPR(url, issue, branch, "main", "report\r\nLine two", [], true, head);
 });
+test("Nona accepts only the completed integration check for the current main revision", () => {
+  const base = "b".repeat(40);
+  const gate = { name: "Integrated " + base, workflowName: "PR validation", status: "COMPLETED", conclusion: "SUCCESS" };
+  const state = (...checks: unknown[]) => github.integrationState({baseRefName: "main", baseRefOid: base, statusCheckRollup: checks});
+  assert.equal(state(gate), "verified");
+  assert.equal(state({...gate, name: "quick"}), "unverified");
+  assert.equal(state({...gate, name: "Integrated " + head}), "stale");
+  assert.equal(state({...gate, workflowName: "other"}), "unverified");
+  assert.equal(state({...gate, status: "QUEUED"}), "unverified");
+  assert.equal(state(gate, {...gate, conclusion: "SKIPPED"}), "unverified");
+  assert.equal(state(gate, {...gate, conclusion: "FAILURE"}), "unverified");
+  assert.equal(github.integrationState({baseRefName: "nona/issue-2", baseRefOid: base, statusCheckRollup: [gate]}), "unverified");
+});
