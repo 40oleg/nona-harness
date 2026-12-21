@@ -12,6 +12,7 @@ function checkout() {
   cpSync(resolve("scripts"), join(root, "scripts"), { recursive: true });
   mkdirSync(join(root, "src"));
   cpSync(resolve("src/config.ts"), join(root, "src/config.ts"));
+  cpSync(resolve("src/nona-target.ts"), join(root, "src/nona-target.ts"));
   writeFileSync(join(root, ".env"), "NONA_REPO=40oleg/nona\nNONA_WORKDIR=operator-data\n");
   writeFileSync(join(root, "src/main.ts"), `
     import { spawn } from "node:child_process";
@@ -103,7 +104,7 @@ test("background start, held restart and verified tree stop operate only on the 
       assert.ok(process.kill(record.pid, 0));
       rmSync(hold);
     }
-    assert.notEqual(bg(root, "restart", "-Parallel", "4").status, 0);
+    assert.notEqual(bg(root, "restart", "-Parallel", "8").status, 0);
     for (const change of [{ startedUtc: "2000-01-01T00:00:00Z" }, { executable: process.execPath + "-wrong" },
       { checkout: root + "-other" }]) {
       writeFileSync(recordPath, JSON.stringify({ ...record, ...change }));
