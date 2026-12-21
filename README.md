@@ -66,6 +66,15 @@ Roll out [Nona PR validation](https://github.com/40oleg/nona/pull/711) before en
 
 For `40oleg/nona` the controller retains intermediate commits locally when a PR already exists. Final publication still verifies the required labels and pushes the reviewed head. A child targeting a parent branch stays outside automatic maintenance. Retarget children before the parent merges and refresh them afterwards. The controller routes stale integration evidence through its guarded branch updater. It requires the final successful `Integrated <base SHA>` check in the current head rollup and rechecks the live base immediately before merge. Missing evidence holds the merge. The repository's PR workflow owns heavy admission and superseded-run cancellation.
 
+For Nona on `main`, only one automatic stale or behind branch refresh is selected
+per poll. Untried PRs go first, ordered by PR number. A failed attempt rotates
+behind other candidates. After a confirmed update, another refresh waits while
+that exact head is validating on the same base, for up to three hours. A failed
+check, a changed head or base, or lost eligibility frees the slot. A merge during
+the poll discards update plans until the next inventory. This is an in-memory
+scheduling preference. A restart clears it. It never grants a claim or merge
+permission. New PRs, code fixes, existing CI and other repositories are independent.
+
 ## Versions, auto-merge and releases
 
 - **Versions are GitHub milestones** (`v0.13.0`). Every queued issue without one gets the nearest open version whose release has not started yet and that has fewer than `NONA_VERSION_SIZE` (6) issues; if there is none, a new next-minor version is created after the latest tag/version. A "Release X" issue goes to version vX.
@@ -167,7 +176,7 @@ Logs use `NONA_WORKDIR/logs`, including when `NONA_WORKDIR` comes from `.env`.
 
 An `operator-hold.json` in the checkout's `.nona` directory or configured work directory
 holds controller startup. Resolve the recorded conditions before starting again.
-The Nona profile requires one to three workers and serial targeted tests. On Windows,
+The Nona profile accepts one to seven workers and requires serial targeted tests. On Windows,
 all workers share logical processors 0 and 1 with BelowNormal priority.
 
 Then put the `nona-agent` label on an issue. Labels are created automatically on start. Variables already set in the environment override `.env`, e.g. in PowerShell: `$env:NONA_LABEL="test"; npm start`.

@@ -1,3 +1,4 @@
+import { isNonaTarget } from "./nona-target.js";
 import "../scripts/environment.mjs";
 import { existsSync, lstatSync } from "node:fs";
 import { resolve } from "node:path";
@@ -49,7 +50,7 @@ if (!Array.isArray(releaseIssueLabels) || releaseIssueLabels.length === 0 || !re
   typeof name === "string" && name.length > 0 && name.trim() === name))
   throw new Error("NONA_RELEASE_ISSUE_LABELS must be a nonempty JSON array of label names");
 const releaseTypes = [...new Set((releaseIssueLabels as string[]).filter((name) => ["bug", "enhancement", "documentation"].includes(name)))];
-if (releaseTypes.length > 1 || (env("NONA_REPO").toLowerCase() === "40oleg/nona" && releaseTypes.length !== 1))
+if (releaseTypes.length > 1 || (isNonaTarget(env("NONA_REPO")) && releaseTypes.length !== 1))
   throw new Error("NONA_RELEASE_ISSUE_LABELS must select exactly one issue type for Nona and never contradictory types");
 
 export const config = {
@@ -95,7 +96,7 @@ export const config = {
    */
   testPolicy: env("NONA_TEST_POLICY", "targeted") as "targeted" | "full",
   /** Max parallel test processes agents may use (e.g. node --test --test-concurrency). */
-  testConcurrency: Number(env("NONA_TEST_CONCURRENCY", env("NONA_REPO").toLowerCase() === "40oleg/nona" ? "1" : "2")),
+  testConcurrency: Number(env("NONA_TEST_CONCURRENCY", isNonaTarget(env("NONA_REPO")) ? "1" : "2")),
   /** OS priority of the harness and everything it spawns: low | below_normal | normal. */
   priority: env("NONA_PRIORITY", "below_normal") as "low" | "below_normal" | "normal",
   /** Every N minutes the status comment on each in-progress issue is refreshed on GitHub. */
@@ -165,10 +166,10 @@ export const config = {
   repoEnvFile: repoEnv && existsSync(repoEnv) ? repoEnv : "",
 };
 
-export const isNona = config.repo.toLowerCase() === "40oleg/nona";
+export const isNona = isNonaTarget(config.repo);
 if (isNona) {
-  if (!Number.isInteger(config.maxParallel) || config.maxParallel < 1 || config.maxParallel > 3)
-    throw new Error("NONA_MAX_PARALLEL must be an integer from 1 to 3 for Nona");
+  if (!Number.isInteger(config.maxParallel) || config.maxParallel < 1 || config.maxParallel > 7)
+    throw new Error("NONA_MAX_PARALLEL must be an integer from 1 to 7 for Nona");
   if (config.testPolicy !== "targeted") throw new Error("NONA_TEST_POLICY must be targeted for Nona");
   if (config.testConcurrency !== 1) throw new Error("NONA_TEST_CONCURRENCY must be 1 for Nona");
   if (config.priority !== "below_normal") throw new Error("NONA_PRIORITY must be below_normal for Nona");

@@ -56,7 +56,8 @@ test("Nona startup defaults to targeted concurrency one and rejects invalid loca
   const expression = `const {config} = await import(${JSON.stringify(config)}); console.log(config.testConcurrency)`;
   try {
     assert.equal(execute(cwd, expression).stdout.trim(), "1");
-    for (const [key, value] of Object.entries({ NONA_MAX_PARALLEL: "4", NONA_TEST_POLICY: "full",
+    assert.equal(execute(cwd, expression, { NONA_REPO: "nona-friends/nona", NONA_MAX_PARALLEL: "7" }).stdout.trim(), "1");
+    for (const [key, value] of Object.entries({ NONA_MAX_PARALLEL: "8", NONA_TEST_POLICY: "full",
       NONA_TEST_CONCURRENCY: "2", NONA_PRIORITY: "normal" })) {
       const result = execute(cwd, expression, { [key]: value });
       assert.notEqual(result.status, 0, key);

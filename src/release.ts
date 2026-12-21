@@ -1,3 +1,5 @@
+import { isNonaTarget } from "./nona-target.js";
+import { RefreshQueue, type RefreshCandidate } from "./refresh-queue.js";
 import { runAgent, type AuthMode } from "./agent.js";
 import { AgentCleanupError } from "./agent-process.js";
 import { config, labels } from "./config.js";
@@ -270,6 +272,7 @@ const CI_MARK = "🤖 nona: CI failed";
 const notified = new Set<string>();
 /** When this process last pushed to an issue's PR branch: its checks are stale until CI picks up the new head. */
 const recentPush = new Map<number, number>();
+const refreshQueue = new RefreshQueue();
 const pushGraceMs = () => Math.max(config.noCiWaitMin, 5) * 60_000;
 function once(key: string, fn: () => void): void {
   if (notified.has(key)) return;
@@ -343,6 +346,8 @@ function maintenanceJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCtx
  */
 export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Promise<Job[]> {
   const jobs: Job[] = [];
+  const eligible = new Map<number, RefreshCandidate>();
+  let merged = false;
   const current = await currentVersion();
   for (const pr of await gh.listHarnessPRs(ctx.base)) {
     const n = Number(pr.headRefName.split("-").pop());
@@ -360,6 +365,12 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
     const liveMilestone = currentIssue.milestone?.title ?? null;
     msCache.set(n, { title: liveMilestone, at: Date.now() });
     if (!maintenanceAllowed(currentIssue, current)) continue;
+    const rollup = pr.statusCheckRollup ?? [];
+    eligible.set(n, {
+      number: pr.number, headRefOid: pr.headRefOid, baseRefOid: pr.baseRefOid,
+      pending: (!rollup.some(gh.isFailed) && rollup.some(gh.isPending)) ||
+        (!rollup.length && Date.now() - (recentPush.get(n) ?? 0) < pushGraceMs()),
+    });
     if (Date.now() - (recentPush.get(n) ?? 0) < pushGraceMs()) continue; // just pushed: checks still describe the old head
 
     if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
@@ -372,7 +383,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
     if (checks.some(gh.isPending)) continue;
     // A retargeted child can show cancelled or red checks for its previous
     // base. Refresh through the existing claimed, compare-before-write path.
-    const integration = config.repo.toLowerCase() === "40oleg/nona" ? gh.integrationState(pr) : "verified";
+    const integration = isNonaTarget(config.repo) ? gh.integrationState(pr) : "verified";
     if (integration === "stale") {
       jobs.push(maintenanceJob(n, "update-branch", pr, ctx));
       continue;
@@ -439,13 +450,17 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx): Pr
         if (ctx.signal.aborted || !maintenanceAllowed(await gh.getIssue(n), latestVersion))
           throw new Error("Issue eligibility changed before merge");
       });
+      merged = true;
       log("info", tag, `✔ merged ${pr.url} (CI: ${checks.length ? `${checks.length} check(s) green` : "none"})`, n);
       // Merge activity is recorded by GitHub; no worker comment is owned by this poll.
     } catch (e: any) {
       once(`merge-${pr.number}-${pr.headRefOid}`, () => log("warn", tag, `merge failed: ${e.message}`, n));
     }
   }
-  return jobs;
+  if (!isNonaTarget(config.repo) || ctx.base !== "main") return jobs;
+  return refreshQueue.select(jobs, eligible, merged).map(job => job.kind === "update-branch"
+    ? { ...job, run: () => refreshQueue.run(job.issue, job.run) }
+    : job);
 }
 
 /** Fix a harness PR in place: resolve merge conflicts with base, or make failing CI pass. */
@@ -490,6 +505,8 @@ async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCt
     if (kind === "update-branch") {
       const result = await claim.updateBranch(ctx.signal);
       await guard();
+      if (result.updated && isNonaTarget(config.repo) && ctx.base === "main")
+        refreshQueue.published(n, claim.baseAtAcquisition, result.head);
       // Coalesce repeated polls even when a concurrent refresh already landed.
       recentPush.set(n, Date.now());
       terminalAttempted = true;

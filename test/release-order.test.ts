@@ -194,6 +194,7 @@ mock.module("../src/github.ts", { namedExports: {
     return { ...issue(n, fixture.issueVersions?.[n] ?? (n === 286 || n === 369 ? "v0.33.0" : n >= 350 ? "v0.35.0" : "v0.34.0"), n === 341 ? "Release v0.34.0" : "Implementation"), ...fixture.issueMetadata?.[n] };
   },
   listHarnessPRs: async () => fixture.prs,
+  integrationState: (p: any) => p.integration ?? "verified",
   checksSucceeded: (cs: any[]) => cs.some(c => c.conclusion === "success") && cs.every(c => ["skipped","neutral","success"].includes(c.conclusion)),
   pullRequestCILabels: async () => ["full-ci"],
   isFailed, isPending: (c: any) => c.status !== "completed", isCancelled: (c: any) => c.conclusion === "cancelled",
@@ -848,6 +849,33 @@ test("BEHIND selection queues an API maintenance job without any poll mutations"
   assert.deepEqual(fixture.actions, [], "poll must never update a branch outside a worker/claim");
   assert.deepEqual(jobs.map(j => [j.issue, j.kind]), [[321, "update-branch"]]);
   assert.deepEqual(fixture.claimComments ?? [], []);
+});
+
+test("Nona coalesces sibling updates but keeps CI repair and existing holds", async () => {
+  const repo = config.repo;
+  try {
+    config.repo = "nona-friends/nona";
+    fixture.release = null;
+    fixture.prs = [
+      { ...pr(317, "success"), integration: "stale" }, pr(318),
+      { ...pr(315, "success"), mergeStateStatus: "BEHIND" },
+      { ...pr(313, "success"), isDraft: true, integration: "stale" },
+      { ...pr(312, "success"), integration: "stale" },
+    ];
+    const jobs = await releases.maintainPRs(n => n === 312, ctx);
+    assert.deepEqual(jobs.map(j => [j.issue, j.kind]), [[318, "ci-fix"], [315, "update-branch"]]);
+    assert.deepEqual(fixture.actions, []);
+    config.autoMerge = true;
+    fixture.prs.push(pr(314, "success"));
+    assert.deepEqual((await releases.maintainPRs(n => n === 312, ctx)).map(j => j.kind), ["ci-fix"]);
+    assert.deepEqual(fixture.actions, ["merge:1314"]);
+    config.repo = repo;
+    config.autoMerge = false;
+    fixture.prs = [315,317].map(n => ({ ...pr(n, "success"), mergeStateStatus: "BEHIND" }));
+    assert.equal((await releases.maintainPRs(() => false, ctx)).length, 2);
+  } finally {
+    config.repo = repo;
+  }
 });
 
 test("BEHIND actual controller with a full pool performs no API write or claim", async () => {
