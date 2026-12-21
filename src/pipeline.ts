@@ -1,3 +1,4 @@
+import { isNonaTarget } from "./nona-target.js";
 import { runAgent, type AgentResult, type AuthMode } from "./agent.js";
 import { AgentCleanupError } from "./agent-process.js";
 import { config } from "./config.js";
@@ -245,7 +246,7 @@ async function saveProgress(ctx: Ctx, message: string): Promise<void> {
   if (ctx.reviewRequired) return;
   // Keep intermediate commits local while an existing Nona PR could trigger
   // another matrix. Final publication still verifies labels and the exact head.
-  if (config.repo.toLowerCase() === "40oleg/nona" && await gh.findOpenPR(ctx.ws.branch, ctx.ws.base)) return;
+  if (isNonaTarget(config.repo) && await gh.findOpenPR(ctx.ws.branch, ctx.ws.base)) return;
   await publishProgress(ctx.issue, ctx.ws, ctx.beforeWrite);
 }
 

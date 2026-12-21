@@ -26,6 +26,8 @@ export class MaintenanceClaim {
   private events: Event[] = [];
   private head = "";
   private liveBaseSha = "";
+  /** The checked remote base can be newer than the poll's PR snapshot. */
+  get baseAtAcquisition(): string { return this.liveBaseSha; }
   private version = "";
   private milestone = 0;
   private closed = false;

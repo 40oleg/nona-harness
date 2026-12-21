@@ -1,3 +1,4 @@
+import { isNonaTarget } from "./nona-target.js";
 import { config, labels } from "./config.js";
 import { sh } from "./sh.js";
 
@@ -228,7 +229,7 @@ function publicationLabels(issue: Issue, extraLabels: string[]): string[] {
   const inherited = (issue.labels ?? []).map(l => l.name).filter(name => prTypes.has(name) || name === "complex");
   const required = [...new Set([...inherited, ...extraLabels])];
   requiredIssueTypes(required);
-  if (config.repo.toLowerCase() === "40oleg/nona" && !issue.milestone?.title)
+  if (isNonaTarget(config.repo) && !issue.milestone?.title)
     throw new Error(`Missing planned release milestone for issue #${issue.number}`);
   if (issue.milestone && (!Number.isSafeInteger(issue.milestone.number) || issue.milestone.number <= 0))
     throw new Error(`Invalid planned milestone for issue #${issue.number}`);
@@ -450,7 +451,7 @@ export async function milestoneHasNoOpenMembers(number: number): Promise<boolean
 function requiredIssueTypes(issueLabels: string[]): string[] {
   const types = new Set(["bug", "enhancement", "documentation"]);
   const requiredTypes = [...new Set(issueLabels.filter((name) => types.has(name)))];
-  if (requiredTypes.length > 1 || (config.repo.toLowerCase() === "40oleg/nona" && requiredTypes.length !== 1))
+  if (requiredTypes.length > 1 || (isNonaTarget(config.repo) && requiredTypes.length !== 1))
     throw new Error("Created issue requires exactly one type for Nona and no contradictory required types");
   return requiredTypes;
 }
@@ -657,7 +658,7 @@ export async function mergePR(pr: PrInfo, base?: string, beforeMerge?: () => Pro
     live.mergeable !== "MERGEABLE" || !["CLEAN", "HAS_HOOKS"].includes(live.mergeStateStatus) ||
     !Array.isArray(live.statusCheckRollup) || !checksSucceeded(latestChecks(live.statusCheckRollup)))
     throw new Error("PR identity, base, mergeability or current checks no longer authorize this merge");
-  if (config.repo.toLowerCase() === "40oleg/nona" && (live.baseRefOid !== pr.baseRefOid ||
+  if (isNonaTarget(config.repo) && (live.baseRefOid !== pr.baseRefOid ||
     integrationState(live) !== "verified"))
     throw new Error("Current head lacks integrated Nona validation against the pinned main commit");
   const method = await pickMergeMethod();
