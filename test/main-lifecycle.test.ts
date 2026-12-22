@@ -236,6 +236,44 @@ test("actual initial dispatch suppresses ordinary status heartbeats until setup 
   assert.ok(!events.includes("status-patch"));
 });
 
+test("paused ticks retain the last failed poll until GitHub can be queried again", async t => {
+  const { config } = await import("../src/config.js");
+  const { Dashboard } = await import("../src/dashboard.js");
+  const previous = { dashboard: config.dashboard, dashboardPort: config.dashboardPort, pollIntervalSec: config.pollIntervalSec };
+  Object.assign(config, { dashboard: true, dashboardPort: 0, pollIntervalSec: 0 });
+  let dashboard: InstanceType<typeof Dashboard> | undefined;
+  const finish = Dashboard.prototype.pollFinished;
+  const polls = t.mock.method(Dashboard.prototype, "pollFinished", function (this: InstanceType<typeof Dashboard>, ok: boolean) {
+    dashboard = this;
+    finish.call(this, ok);
+  });
+  // HTTP 500 triggers the transport pause without retrying the individual read.
+  duringFreeList = () => { throw new Error("HTTP 500"); };
+  const controller = onePoll(true);
+  try {
+    while (!dashboard) await Promise.race([pause(1), controller.then(() => assert.fail("missing failed poll"))]);
+    const failed = dashboard.snapshot();
+    assert.equal(failed.phase, "paused");
+    assert.equal(failed.pollError, true);
+    assert.equal(failed.lastPoll, "failed");
+    // Observe an actual subsequent scheduling cycle, independent of timer granularity.
+    while (dashboard.snapshot().nextPollAt <= failed.nextPollAt) {
+      await Promise.race([pause(1), controller.then(() => assert.fail("missing paused tick"))]);
+    }
+    const paused = dashboard.snapshot();
+    assert.equal(polls.mock.callCount(), 1);
+    assert.equal(pollsSeen, 1);
+    assert.equal(paused.pollError, true);
+    assert.equal(paused.pollAt, failed.pollAt);
+    assert.equal(paused.lastPoll, failed.lastPoll);
+    assert.equal(paused.throughput?.lastPollMs, failed.throughput?.lastPollMs);
+  } finally {
+    Object.assign(config, previous);
+    stopController();
+    await controller;
+  }
+});
+
 test("normal controller startup serves the dashboard during real dispatch and closes it on shutdown", async () => {
   const { config } = await import("../src/config.js");
   const previous = { dashboard: config.dashboard, port: config.dashboardPort };

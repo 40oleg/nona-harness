@@ -48,7 +48,54 @@ test("fresh inventory cannot renew an expired decision or its CI credit", async 
   assert.equal(snapshot.inventoryStale, false);
   assert.deepEqual(snapshot.tasks.map(row => row.state), ["unknown", "unknown"]);
   assert.equal(snapshot.tasks[1].checks, null);
+  assert.equal(snapshot.tasks[1].staleChecks?.observedAt, now);
+  assert.equal(snapshot.tasks[1].staleChecks?.passed, 2);
+  assert.match(snapshot.tasks[1].reason, /stale/);
   assert.equal(snapshot.readiness?.issues[0].validation, 0);
+});
+
+test("a pause preserves historical CI without reviving a queued PR or linking an old worker", async t => {
+  let time = now;
+  t.mock.method(Date, "now", () => time);
+  const settings = options();
+  const runtime = settings.runtime();
+  const dashboard = new Dashboard({ ...settings, runtime: () => runtime,
+    inventory: async () => [task(1), task(2, [], "pr"), task(3, [], "pr")],
+  });
+  const counts = { total: 5, passed: 2, pending: 2, failed: 1, failedNames: ["Windows"] };
+  dashboard.observe("pr", 2, "queued", "Retry scheduled", { ...counts, issue: 1, draft: true });
+  await dashboard.refresh();
+  assert.equal(dashboard.snapshot().tasks[1].state, "queued");
+
+  runtime.phase = "paused";
+  runtime.pausedUntil = now + 300_000;
+  runtime.running = [1];
+  time += 181_000;
+  await dashboard.refresh();
+  const [issue, expired, unseen] = dashboard.snapshot().tasks;
+  assert.equal(issue.state, "running");
+  assert.equal(expired.state, "unknown");
+  assert.match(expired.reason, /paused/);
+  assert.equal(expired.observedAt, now);
+  assert.equal(expired.checks, null);
+  assert.deepEqual(expired.staleChecks, { observedAt: now, ...counts });
+  assert.equal(unseen.staleChecks, null);
+  assert.doesNotMatch(unseen.reason, /stale/);
+
+  runtime.phase = "running";
+  runtime.running = [];
+  time = runtime.pausedUntil;
+  await dashboard.refresh();
+  const resumed = dashboard.snapshot().tasks[1];
+  assert.equal(resumed.state, "unknown");
+  assert.doesNotMatch(resumed.reason, /paused/);
+  assert.equal(resumed.staleChecks?.observedAt, now);
+  dashboard.observe("pr", 2, "waiting", "New checks", { ...counts, failed: 0, pending: 3, failedNames: [] });
+  const fresh = dashboard.snapshot().tasks[1];
+  assert.equal(fresh.state, "waiting");
+  assert.equal(fresh.observedAt, time);
+  assert.equal(fresh.checks?.failed, 0);
+  assert.equal(fresh.staleChecks, null);
 });
 
 test("foreign browsers are denied and a snapshot exception cannot terminate the controller", async () => {
@@ -124,6 +171,7 @@ test("dashboard reports actual worker slots, decisions and CI; failed reads reta
     assert.match(html, /Local workers/);
     assert.ok(html.indexOf('id="workers"') < html.indexOf('id="readinessPercent"'));
     assert.match(html, /Available models in the ChatGPT app/);
+    assert.match(html, /Stale CI/);
     assert.equal((await fetch(url + "/api/status", { method: "POST" })).status, 405);
     const forbidden = await new Promise<number | undefined>((resolve, reject) => {
       const req = request(url + "/api/status", { headers: { Host: "foreign.example" } }, res => {

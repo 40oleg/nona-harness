@@ -253,7 +253,21 @@ export class Dashboard {
     const tasks = this.tasks.map(task => {
       const decision = this.decisions.get(key(task.kind, task.number));
       const recent = decision && !scopeStale(decision.observedAt) ? decision : undefined;
-      return { ...task, ...this.infer(task, runtime, recent), checks: recent?.checks ?? null };
+      const inferred = this.infer(task, runtime, recent);
+      const expired = task.kind === "pr" && !recent ? decision : undefined;
+      if (expired && inferred.state === "unknown") {
+        inferred.observedAt = expired.observedAt;
+        inferred.reason = runtime.phase === "paused"
+          ? "PR maintenance is paused. The last scan is stale."
+          : "The last PR scan is stale. Waiting for a fresh scan.";
+      }
+      // The head, draft flag and ownership may have changed. Keep historical
+      // counts separate from the live checks used to calculate release progress.
+      const staleChecks = expired?.checks ? {
+        observedAt: expired.observedAt, total: expired.checks.total, passed: expired.checks.passed,
+        failed: expired.checks.failed, pending: expired.checks.pending, failedNames: expired.checks.failedNames,
+      } : null;
+      return { ...task, ...inferred, checks: recent?.checks ?? null, staleChecks };
     });
     const evidence = this.evidence?.version === this.currentVersion ? this.evidence : undefined;
     const checks = tasks.flatMap(task => task.checks ? [task.checks] : []);
