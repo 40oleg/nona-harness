@@ -21,7 +21,8 @@ run(repo, "clone", "-q", origin, clone);
 run(clone, "switch", "-qc", "private-fixture"); run(clone, "commit", "-q", "--allow-empty", "-m", "unpublished fixture");
 run(clone, "switch", "-q", "main");
 const base = run(clone, "rev-parse", "main"), unpublished = run(clone, "rev-parse", "private-fixture");
-process.env.NONA_RESUME_LOCAL = JSON.stringify({ "47": unpublished, "48": base, "49": unpublished });
+process.env.NONA_RESUME_LOCAL = JSON.stringify({ "47": unpublished, "48": base, "49": unpublished,
+  "51": unpublished, "52": unpublished });
 const calls: string[][] = [];
 mock.module("../src/sh.ts", { namedExports: { sh: async (command: string, args: string[], cwd: string) => {
   assert.equal(command, "git"); calls.push(args);
@@ -112,6 +113,35 @@ test("explicit recovery resumes the verified clean local branch without resettin
   assert.equal(run(dir, "rev-parse", "HEAD"), unpublished);
   assert.ok(calls.every(args => !["push", "reset", "checkout"].includes(args[0])));
 });
+
+for (const archive of [false, true]) {
+  test(`a local recovery approval expires only after verified ${archive ? "archival" : "removal"} of the published worktree`, async () => {
+    const n = archive ? 52 : 51, branch = "nona/issue-" + n;
+    const dir = join(repo, "worktrees", "issue-" + n);
+    await assert.rejects(createWorkspace(n, "main"), /approved retained workspace is missing/i);
+    run(clone, "worktree", "add", "-b", branch, dir, unpublished);
+    const ws = await createWorkspace(n, "main");
+    await assert.rejects(removeWorkspace(ws, unpublished, async () => { throw new Error("ownership changed"); }), /ownership changed/);
+    assert.equal((await createWorkspace(n, "main")).dir, dir);
+    run(dir, "commit", "-q", "--allow-empty", "-m", "verified implementation");
+    const published = run(dir, "rev-parse", "HEAD");
+    run(dir, "push", "-q", "origin", branch);
+    let saved: string | undefined;
+    if (archive) {
+      run(dir, "config", "core.excludesFile", join(directory, "published-ignore"));
+      writeFileSync(join(directory, "published-ignore"), "receipt.log\n");
+      writeFileSync(join(dir, "receipt.log"), "evidence");
+    }
+    await removeWorkspace(ws, published, async () => {
+      assert.equal(await baseHead(branch), published);
+    }, path => { saved = path; });
+    if (archive) assert.equal(readFileSync(join(saved!, "receipt.log"), "utf8"), "evidence");
+    else assert.equal(saved, undefined);
+    const repair = await createWorkspace(n, "main");
+    assert.equal(run(repair.dir, "rev-parse", "HEAD"), published);
+    await assert.rejects(createWorkspace(n, "main"), /retained or unknown/i);
+  });
+}
 
 test("recovery rejects a wrong head or dirty workspace and preserves all local work", async () => {
   const wrong = join(repo, "worktrees", "issue-48");
