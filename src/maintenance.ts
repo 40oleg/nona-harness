@@ -6,8 +6,16 @@ import { claimHistory, positiveId as id, type ClaimComment as Comment, type Clai
 import { addPRLabels, getIssue, maintenanceAPI as api, pullRequestCILabels, updateBranch, type Approval, type Issue, type PrInfo } from "./github.js";
 
 const MARK = "<!-- nona-maintenance ";
+const EVIDENCE = "<!-- nona-hosted-evidence -->";
 const sha = (s: unknown): s is string => typeof s === "string" && /^[a-f\d]{40}$/i.test(s);
 const fail = (why: string): never => { throw new Error(`PR maintenance held: ${why}`); };
+
+export function linkedEvidence(pr: PrInfo, issue: number): boolean {
+  const header = `Related to #${issue}\n\n${EVIDENCE}`;
+  const body = pr.body?.replaceAll("\r\n", "\n");
+  return pr.headRefName === `nona/issue-${issue}` && typeof pr.isDraft === "boolean" &&
+    !!body && (body === header || body.startsWith(header + "\n"));
+}
 
 /** Ordinary eligibility never recognizes an owned claim. Unknown metadata is a hold. */
 export function unclaimedMaintenanceIssue(issue: Issue, current: string | undefined): boolean {
@@ -62,7 +70,7 @@ export class MaintenanceClaim {
       typeof issue.state !== "string" || issue.state.toUpperCase() !== "OPEN" || !Array.isArray(issue.assignees) || issue.assignees.length ||
       !Array.isArray(issue.labels) || !issue.labels.every(l => typeof l?.name === "string") ||
       issue.labels.some(l => l.name === labels.wip)) fail("version, open state, assignee or labels changed/unknown");
-    if (pr.number !== this.pr.number || pr.state !== "open" || pr.draft !== false ||
+    if (!id(this.pr.number) || pr.number !== this.pr.number || pr.state !== "open" ||
       pr.head?.ref !== this.pr.headRefName || pr.base?.ref !== this.base ||
       pr.head?.repo?.full_name?.toLowerCase() !== config.repo.toLowerCase() ||
       pr.base?.repo?.full_name?.toLowerCase() !== config.repo.toLowerCase() ||
@@ -70,6 +78,19 @@ export class MaintenanceClaim {
       pr.head.sha !== expectedHead || !sha(refs[1]) ||
       refs[0] !== pr.head.sha || (this.liveBaseSha && refs[1] !== this.liveBaseSha))
       fail("PR head/base changed or unavailable");
+    // A repair may change the branch tip, never the operator's review handoff.
+    // GitHub normalizes line endings differently in the list and REST responses.
+    if (this.pr.evidencePending === true) {
+      const body = this.pr.body?.replaceAll("\r\n", "\n");
+      if (!linkedEvidence(this.pr, this.issue) || pr.draft !== this.pr.isDraft ||
+          typeof pr.body !== "string" || pr.body.replaceAll("\r\n", "\n") !== body ||
+          pr.milestone?.number !== issue.milestone!.number || pr.milestone?.title !== version)
+        fail("hosted evidence handoff, draft state or milestone changed");
+    } else if (this.pr.isDraft !== false || pr.draft !== false ||
+        (pr.body !== null && typeof pr.body !== "string") ||
+        this.pr.body?.includes(EVIDENCE) || pr.body?.includes(EVIDENCE)) {
+      fail("ordinary PR draft or evidence state changed or unavailable");
+    }
     for (const label of [labels.wip, config.claimLabel]) {
       const last = events.filter(e => e.label.name === label).at(-1);
       const present = issue.labels!.some(l => l.name === label);

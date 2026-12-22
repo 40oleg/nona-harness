@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { beforeEach, mock, test } from "node:test";
+import { beforeEach, mock, test, type TestContext } from "node:test";
 import { lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
@@ -150,9 +150,10 @@ mock.module("../src/github.ts", { namedExports: {
     const prNumber = Number(path.match(/pulls\/(\d+)/)?.[1]);
     if (prNumber) {
       const p = fixture.prs.find(p => p.number === prNumber);
-      return { number: p.number, state: "open", draft: false, changed_files: 1,
-        head: { ref: p.headRefName, sha: p.headRefOid, repo: { full_name: "40oleg/release-fixture" }, ...fixture.pullHead },
-        base: { ref: "main", sha, repo: { full_name: "40oleg/release-fixture" }, ...fixture.pullBase } };
+      return { number: p.number, state: "open", draft: p.isDraft ?? false, body: p.body ?? null,
+        milestone: p.milestone ?? null, changed_files: 1,
+        head: { ref: p.headRefName, sha: p.headRefOid, repo: { full_name: config.repo }, ...fixture.pullHead },
+        base: { ref: "main", sha, repo: { full_name: config.repo }, ...fixture.pullBase } };
     }
     if (path.endsWith("comments?per_page=100")) return [structuredClone(comments)];
     if (path.endsWith("events?per_page=100")) return [structuredClone(events)];
@@ -219,7 +220,7 @@ mock.module("../src/github.ts", { namedExports: {
     fixture.queries.push("merge-version:" + version);
     fixture.actions.push(`merge:${pr.number}`);
   },
-  updateStatus: action("status"), setLabels: action("labels"), commentPR: action("comment-pr"),
+  updateStatus: action("status"), setLabels: action("labels"), commentPR: action("comment-pr"), finishPR: action("finish-pr"),
   closePR: action("close-pr"), closeIssue: action("close-issue"),
   closeMilestone: async (n: number) => { fixture.actions.push(`close-milestone:${n}`); fixture.milestones.find((m) => m.number === n)!.state = "closed"; },
   releaseBuildRunning: async () => false, rerunCancelled: async (head: string, guard: () => Promise<void>) => {
@@ -631,6 +632,101 @@ test("current CI repair works with auto-merge off and future PRs are preserved",
   assert.ok(observed.some(([issue, state, reason]) => issue === 351 && state === "waiting" && /current release/.test(reason)));
   assert.deepEqual(fixture.actions, []);
 });
+
+function hostedRepair(t: TestContext, isDraft = true) {
+  const repo = config.repo;
+  t.after(() => { config.repo = repo; });
+  config.repo = "nona-friends/nona";
+  config.autoMerge = true;
+  config.workAhead = 1;
+  clock += 3_600_000; // expire any push grace period from another case
+  fixture.release = null;
+  fixture.recordWorkspace = true;
+  const target = { number: 34, title: "v0.34.0" };
+  const metadata = { milestone: target, labels: [{ name: "nona-agent" }, { name: "nona-agent:done" }] };
+  const pull = { ...pr(271), isDraft, milestone: target, evidencePending: true,
+    body: "Related to #271\n\n<!-- nona-hosted-evidence -->\nAwaiting hosted validation" };
+  fixture.issueMetadata = { 271: metadata };
+  fixture.prs = [pull];
+  fixture.releasePR = pull.url;
+  return { pull, metadata };
+}
+
+for (const draft of [true, false]) {
+  const state = draft ? "draft" : "ready";
+  for (const kind of ["conflicts", "ci-fix"] as const) {
+    test(`current ${state} hosted evidence PR permits owned ${kind} repair without promotion or merge`, async t => {
+      const { pull, metadata } = hostedRepair(t, draft);
+      if (kind === "conflicts") {
+        pull.mergeable = "CONFLICTING";
+        pull.statusCheckRollup = [];
+      }
+      const jobs = await releases.maintainPRs(() => false, ctx);
+      assert.deepEqual(jobs.map(j => [j.issue, j.kind, j.ahead]), [[271, kind, false]]);
+      assert.deepEqual(fixture.actions, []);
+      // The list and REST snapshots can differ in line endings only.
+      fixture.prs = [{ ...pull, body: pull.body.replaceAll("\n", "\r\n") }];
+      await jobs[0].run();
+      assert.deepEqual(fixture.actions, ["maintenance-claim", "prepare-workspace",
+        ...(kind === "conflicts" ? ["agent:271", "stage-resolved-conflicts"] : ["comment-pr:1271", "agent:271"]),
+        "verify-ci-labels", "push"]);
+      assert.deepEqual(metadata.labels.map(l => l.name), ["nona-agent", "nona-agent:done"]);
+      assert.equal(fixture.prs[0].isDraft, draft);
+      assert.equal(fixture.prs[0].body.replaceAll("\r\n", "\n"), pull.body);
+    });
+  }
+  test(`green ${state} hosted evidence PR waits for review even with auto-merge enabled`, async t => {
+    const { pull } = hostedRepair(t, draft);
+    pull.statusCheckRollup[0].conclusion = "success";
+    const states: string[] = [];
+    assert.deepEqual(await releases.maintainPRs(() => false, { ...ctx,
+      observePR: (_pr, _issue, state) => states.push(state),
+    }), []);
+    assert.ok(!states.includes("ready"));
+    assert.deepEqual(fixture.actions, []);
+  });
+}
+
+for (const hold of ["ordinary draft", "wrong issue", "missing marker", "other repo", "other base", "later version",
+  "missing queue", "missing done", "failed", "claimed", "release", "unauthorized"]) {
+  test(`${hold} is ineligible for hosted evidence repair`, async t => {
+    const { pull, metadata } = hostedRepair(t);
+    if (hold === "ordinary draft") Object.assign(pull, { evidencePending: false, body: "Draft for review" });
+    if (hold === "wrong issue") pull.body = pull.body.replace("#271", "#272");
+    if (hold === "missing marker") pull.body = "Related to #271";
+    if (hold === "other repo") config.repo = "40oleg/release-fixture";
+    if (hold === "later version") metadata.milestone = pull.milestone = { number: 35, title: "v0.35.0" };
+    if (hold === "missing queue") metadata.labels.shift();
+    if (hold === "missing done") metadata.labels.pop();
+    if (hold === "failed") metadata.labels.push({ name: "nona-agent:failed" });
+    if (hold === "claimed") metadata.labels.push({ name: "blocked" });
+    if (hold === "release") metadata.labels.push({ name: "nona-agent:release" });
+    if (hold === "unauthorized") fixture.unauthorized = true;
+    const base = hold === "other base" ? "nona/issue-620" : "main";
+    assert.deepEqual(await releases.maintainPRs(() => false, { ...ctx, base }), []);
+    assert.deepEqual(fixture.actions, []);
+  });
+}
+
+for (const changed of ["body", "draft", "milestone number", "milestone title", "done label"]) {
+  test(`hosted evidence repair stops before push if the ${changed} changes during work`, async t => {
+    const { pull, metadata } = hostedRepair(t);
+    const [job] = await releases.maintainPRs(() => false, ctx);
+    fixture.duringLabels = () => {
+      const live = { ...pull };
+      if (changed === "body") live.body += "\nUpdated instructions";
+      if (changed === "draft") live.isDraft = false;
+      if (changed === "milestone number") live.milestone = { ...pull.milestone, number: 99 };
+      if (changed === "milestone title") live.milestone = { ...pull.milestone, title: "v0.35.0" };
+      if (changed === "done label") metadata.labels = metadata.labels.filter(l => l.name !== "nona-agent:done");
+      fixture.prs = [live];
+    };
+    await assert.rejects(job.run(), /maintenance held/);
+    assert.ok(fixture.actions.includes("verify-ci-labels"));
+    assert.ok(!fixture.actions.includes("push"));
+    assert.ok(metadata.labels.some(l => l.name === "blocked"));
+  });
+}
 
 const maintenanceHolds = [
   ["blocked claim", { labels: [{ name: "blocked" }] }],

@@ -14,7 +14,7 @@ import { forIssue, log, setPhase, type IssueLog } from "./log.js";
 import { MODEL, type Tier } from "./models.js";
 import { StopError } from "./pipeline.js";
 import { readReleaseStatus, type ReleaseStatus } from "./release-status.js";
-import { MaintenanceClaim, unclaimedMaintenanceIssue } from "./maintenance.js";
+import { linkedEvidence, MaintenanceClaim, unclaimedMaintenanceIssue } from "./maintenance.js";
 import type { TaskState } from "./dashboard.js";
 import type { ReleaseScope } from "./dashboard-progress.js";
 
@@ -467,6 +467,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
     await workAheadVersions(current).catch(() => []) : [];
   const future: Job[] = [];
   const observed = new Map<number, gh.PrInfo>();
+  const urgent = new Set<number>();
   let pressure = false;
   for (const pr of await gh.listHarnessPRs(ctx.base, pr => ctx.observePR?.(
     pr, undefined, pr.isDraft ? "blocked" : "waiting", pr.isDraft ? "Draft PR requires review" : "PR is outside automatic harness maintenance",
@@ -494,12 +495,13 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
       pressure = true;
       continue;
     }
-    if (pr.evidencePending) {
-      observe("blocked", pr.statusCheckRollup.some(gh.isPending) ? "Collecting hosted evidence" :
-        "Inspect hosted results and complete final evidence review");
+    // Hosted evidence prohibits promotion and merging. A conflict or broken CI
+    // can prevent the evidence from being collected in the first place.
+    if (pr.evidencePending && (!isNonaTarget(config.repo) || ctx.base !== "main" || !linkedEvidence(pr, n))) {
+      observe("blocked", "Hosted evidence PR requires verified issue linkage");
       continue;
     }
-    if (pr.isDraft) { observe("blocked", "Draft PR requires review"); continue; }
+    if (pr.isDraft && !pr.evidencePending) { observe("blocked", "Draft PR requires review"); continue; }
     // Only a hold may come from cache. One fresh read supplies all selection facts.
     const cached = msCache.get(n);
     if (cached && cached.title !== current && !ahead.includes(cached.title ?? "") && Date.now() - cached.at < 5 * 60_000) {
@@ -509,6 +511,10 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
     const currentIssue = await gh.getIssue(n);
     const ms = currentIssue.milestone?.title ?? null;
     msCache.set(n, { title: ms, at: Date.now() });
+    if (pr.evidencePending && (ms !== current || !advanceIssue(currentIssue))) {
+      observe("blocked", "Evidence repair requires a completed implementation in the current queue");
+      continue;
+    }
     // Separate branch-only path. No speculative work can reach merge or release handling.
     if (ms && ms !== current && ahead.includes(ms)) {
       const checks = pr.statusCheckRollup ?? [];
@@ -559,6 +565,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
       observe("blocked", "Issue author or maintainer approval could not be verified");
       continue;
     }
+    if (/^P0\b/i.test(currentIssue.title)) urgent.add(n);
     const rollup = pr.statusCheckRollup ?? [];
     eligible.set(n, {
       number: pr.number, headRefOid: pr.headRefOid, baseRefOid: pr.baseRefOid,
@@ -578,6 +585,12 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
     if (pr.mergeable === "UNKNOWN") { observe("waiting", "GitHub is computing mergeability"); continue; }
 
     const checks = pr.statusCheckRollup ?? [];
+    if (pr.evidencePending && !checks.some(gh.isFailed)) {
+      if (!checks.length) observe("waiting", "Waiting for hosted evidence on this head");
+      else if (checks.some(gh.isPending)) observe("waiting", "Collecting hosted evidence");
+      else observe("blocked", "Inspect hosted results and complete final evidence review");
+      continue;
+    }
     // A retargeted child can show cancelled or red checks for its previous
     // base. Refresh an explicitly behind branch or stale integration result
     // before waiting for obsolete checks, using the existing owned update path.
@@ -626,6 +639,8 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
       continue;
     }
 
+    // Evidence repairs never reach automatic readiness or merging.
+    if (pr.evidencePending) { observe("blocked", "Final evidence review required"); continue; }
     if (checks.length === 0) {
       observe("waiting", "No CI results for the current head");
       once(`no-ci-${pr.number}-${pr.headRefOid}`, () => log("warn", tag, `PR ${pr.url} has no CI checks → waiting for validation`, n));
@@ -694,6 +709,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
   const selected = refreshQueue.select(ready.filter(job => !job.ahead), eligible, merged).map(job => job.kind === "update-branch"
     ? { ...job, run: () => refreshQueue.run(job.issue, job.run) }
     : job);
+  selected.sort((a, b) => Number(urgent.has(b.issue)) - Number(urgent.has(a.issue)));
   return selected.concat(ready.filter(job => job.ahead));
 }
 
@@ -718,9 +734,10 @@ async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCt
   const issue = await gh.getIssue(n);
   if (!maintenanceAllowed(issue, version)) return;
   const auth = await gh.isAuthorized(issue, false);
-  if (!auth.ok || (ctx.advanceVersion && (!advanceIssue(issue) || await gh.priorityBuildRunning()))) return;
+  if (!auth.ok || ((ctx.advanceVersion || pr.evidencePending) && !advanceIssue(issue)) ||
+      (ctx.advanceVersion && await gh.priorityBuildRunning())) return;
   const claim = new MaintenanceClaim(n, pr, ctx.base, eligibleVersion, baseHead,
-    ctx.advanceVersion ? advanceIssue : undefined, auth.approval);
+    ctx.advanceVersion || pr.evidencePending ? advanceIssue : undefined, auth.approval);
   // Acquire at execution time, never when a job is only selected for a worker slot.
   if (ctx.signal.aborted) throw new Error("PR maintenance cancelled before acquisition");
   await claim.acquire();

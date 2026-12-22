@@ -83,13 +83,88 @@ beforeEach(() => {
   issue = { number: 1, title: "fix", body: "", url: "https://example.test/issues/1", state: "OPEN", assignees: [],
     milestone: { number: 5, title: "v0.1.0" }, labels: ["nona-agent", "bug", "nona-agent:done", "nona-agent:failed", "keep"].map(name => ({ name })) };
   files = [{ filename: "README.md" }]; prLabels = [];
-  pull = { number: 1001, state: "open", draft: false, changed_files: files.length,
+  pull = { number: 1001, state: "open", draft: false, body: null, changed_files: files.length,
     head: { ref: "nona/issue-1", sha: head, repo: { full_name: "40oleg/maintenance-fixture" } },
     base: { ref: "main", sha: base, repo: { full_name: "40oleg/maintenance-fixture" } } };
   compare = { base_commit: { sha: base }, merge_base_commit: { sha: "d".repeat(40) }, status: "behind", ahead_by: 0, behind_by: 1 };
   commit = { sha: "c".repeat(40), parents: [{ sha: head }, { sha: base }] };
   update = async (_number, expected) => { assert.equal(expected, head); pull.head.sha = commit.sha; };
   onWait = undefined;
+});
+
+const handoff = "Related to #1\n\n<!-- nona-hosted-evidence -->\nAwaiting hosted validation";
+function evidenceClaim(isDraft: boolean, body = handoff) {
+  pull.draft = isDraft;
+  pull.body = body.replaceAll("\n", "\r\n");
+  pull.milestone = { ...issue.milestone };
+  return new MaintenanceClaim(1, { ...pr, body, isDraft, evidencePending: true }, "main",
+    async () => current, async branch => branch === "main" ? pull.base.sha : pull.head.sha);
+}
+
+for (const draft of [true, false]) {
+  test(`hosted evidence repair preserves draft=${draft} and its exact handoff through publication`, async () => {
+    const c = evidenceClaim(draft);
+    await c.acquire();
+    await c.publish(new AbortController().signal, async (_, guard) => {
+      await guard();
+      pull.head.sha = commit.sha;
+      return commit.sha;
+    });
+    await c.finish("done", "repair sent for verification");
+    await c.assertReleased();
+    assert.equal(pull.draft, draft);
+    assert.equal(pull.body.replaceAll("\r\n", "\n"), handoff);
+    assert.ok(!mutating().some(args => args.some(a => a.includes("/pulls/"))));
+  });
+}
+
+for (const [name, change] of [
+  ["draft promotion", () => pull.draft = false],
+  ["removed marker", () => pull.body = "Related to #1"],
+  ["changed report", () => pull.body += "!"],
+  ["milestone number", () => pull.milestone.number++],
+  ["milestone title", () => pull.milestone.title = "v0.2.0"],
+  ["closed PR", () => pull.state = "closed"],
+] as [string, () => void][]) {
+  test(`hosted evidence ${name} stops publication and latches ownership uncertainty`, async () => {
+    const c = evidenceClaim(true);
+    await c.acquire();
+    requests = [];
+    change();
+    await assert.rejects(c.publish(new AbortController().signal, async () => assert.fail("unexpected push")), /maintenance held/);
+    await assert.rejects(c.finish("failed", "cannot release"), /maintenance held/);
+    assert.ok(labelsOf().includes("blocked"));
+    assert.deepEqual(mutating(), []);
+  });
+}
+
+test("an evidence marker for another issue cannot authorize a draft repair", async () => {
+  await assert.rejects(evidenceClaim(true, handoff.replace("#1", "#2")).acquire(), /handoff/);
+  assert.deepEqual(mutating(), []);
+});
+
+test("a ready evidence PR converted to draft during publication retains the claim", async () => {
+  const c = evidenceClaim(false);
+  await c.acquire();
+  requests = [];
+  await assert.rejects(c.publish(new AbortController().signal, async () => {
+    pull.head.sha = commit.sha;
+    pull.draft = true;
+    return commit.sha;
+  }), /draft state/);
+  await assert.rejects(c.finish("failed", "held"), /draft state/);
+  assert.ok(labelsOf().includes("blocked"));
+  assert.deepEqual(mutating(), []);
+});
+
+test("an ordinary maintenance selection cannot become an evidence repair", async () => {
+  const c = claim();
+  await c.acquire();
+  requests = [];
+  pull.body = handoff;
+  await assert.rejects(c.heartbeat("stop"), /evidence/);
+  await assert.rejects(c.finish("failed", "held"), /evidence/);
+  assert.deepEqual(mutating(), []);
 });
 
 test("BEHIND repairs validation labels for the pinned diff before triggering CI", async () => {
@@ -347,6 +422,7 @@ for (const [name, change] of [
   ["future version", () => issue.milestone.title = "v0.2.0"],
   ["unknown release", () => current = undefined],
   ["unknown head", () => delete pull.head.sha],
+  ["unknown PR description", () => delete pull.body],
   ["foreign repo", () => pull.head.repo.full_name = "foreign/repo"],
   ["unknown events", () => events.push({ event: "labeled" })],
   ["foreign working comment", () => comments.push({ id: 50, body: '<!-- nona-status {"state":"working"} -->', user: { login: "foreign" } })],
