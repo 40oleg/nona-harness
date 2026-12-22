@@ -14,12 +14,13 @@ let reviewThrows: boolean;
 let head: string;
 let reviewerMovesHead: boolean;
 let emptyComplexRedo: boolean;
+let emptyResume: boolean;
 let files = ["src/program.ts"];
 mock.module("../src/agent.ts", { namedExports: { runAgent: async ({ label }: { label: string }) => {
   events.push(label);
   if (label === "triage") return { ok: true, text: JSON.stringify({ prior_work: redo ? "redo" : "continue",
     complexity: emptyComplexRedo ? "complex" : "simple",
-    subtasks: emptyComplexRedo ? [] : [{ title: "Verify", difficulty: "trivial" }] }) };
+    subtasks: emptyComplexRedo || emptyResume ? [] : [{ title: "Verify", difficulty: "trivial" }] }) };
   if (label.startsWith("review")) {
     if (reviewerMovesHead) head = "b".repeat(40);
     if (reviewThrows) throw new Error("reviewer disconnected");
@@ -44,7 +45,7 @@ const ws = { branch: "nona/issue-2", base: "main", dir: "fixture", resumed: fals
 const logs = { info() {}, warn() {}, error() {} };
 const run = () => runPipeline(issue, { ...ws, resumed: redo }, "codex", new AbortController().signal, logs);
 beforeEach(() => { events.length = 0; summary = "Already verified.\n" + marker; redo = false;
-  reviewerMovesHead = false; emptyComplexRedo = false; head = "a".repeat(40);
+  reviewerMovesHead = false; emptyComplexRedo = false; emptyResume = false; head = "a".repeat(40);
   verdict = { ok: true, text: JSON.stringify(approved) }; reviewThrows = false; });
 
 for (const [name, response] of [
@@ -143,7 +144,56 @@ test("hosted approval cannot promote a step with neither a commit nor verified n
     assert.equal(out.hostedEvidence, undefined);
     assert.doesNotMatch(out.body, /<!-- nona-hosted-evidence -->/);
     assert.match(out.body, /Incomplete steps/);
+    assert.match(out.reviewFailure!, /Step 1 produced no change/);
+    assert.doesNotMatch(out.reviewFailure!, /requests changes|opened as draft/);
   } finally { config.repo = repo; }
+});
+test("an explicit post-publication measurement requires a separate exact hosted review", async () => {
+  const original = { repo: config.repo, review: config.review };
+  const pending = "NONA_RESULT: hosted-evidence-required";
+  const resumed = () => runPipeline(issue, { ...ws, resumed: true }, "codex", new AbortController().signal, logs);
+  try {
+    config.repo = "nona-friends/nona";
+    summary = "Collect the benchmark after opening the PR.\n" + pending;
+    const ordinary = await resumed();
+    assert.equal(ordinary.noChangesNeeded, false);
+    assert.equal(ordinary.draft, true);
+    assert.equal(ordinary.hostedEvidence, undefined);
+    verdict.text = JSON.stringify({ ...approved, verdict: "approve_for_ci", hostedEvidence: "Run json-benchmark" });
+    const out = await resumed();
+    assert.equal(out.draft, true);
+    assert.equal(out.reviewedHead, head);
+    assert.equal(out.hostedEvidence, "Run json-benchmark");
+    assert.match(out.body, /^<!-- nona-hosted-evidence -->/);
+    assert.doesNotMatch(out.body, /NONA_RESULT|Incomplete steps/);
+    assert.equal(out.noChangesNeeded, false);
+    files = [];
+    await assert.rejects(resumed, /No implementation diff/);
+    files = ["src/program.ts"];
+    for (summary of ["> " + pending, pending + "\nNot ready."]) {
+      assert.equal((await resumed()).hostedEvidence, undefined);
+    }
+    summary = pending;
+    config.review = "none";
+    const unreviewed = await resumed();
+    assert.equal(unreviewed.draft, true);
+    assert.equal(unreviewed.hostedEvidence, undefined);
+  } finally { Object.assign(config, original); files = ["src/program.ts"]; }
+});
+test("a resumed Nona plan without local steps still reviews the retained commits", async () => {
+  const original = { repo: config.repo, review: config.review };
+  try {
+    config.repo = "nona-friends/nona";
+    config.review = "complex";
+    emptyResume = true;
+    verdict.text = JSON.stringify({ ...approved, verdict: "approve_for_ci", hostedEvidence: "Measure baseline" });
+    const out = await runPipeline(issue, { ...ws, resumed: true }, "codex", new AbortController().signal, logs);
+    assert.ok(events.includes("review 1") && !events.includes("impl 1/1"));
+    assert.equal(out.reviewedHead, head);
+    assert.equal(out.hostedEvidence, "Measure baseline");
+    assert.equal(out.noChangesNeeded, false);
+    assert.equal(out.draft, true);
+  } finally { Object.assign(config, original); }
 });
 test("unchanged fixes stop after one review", async () => {
   const limit = config.reviewRounds;

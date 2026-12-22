@@ -478,6 +478,15 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
     observed.set(n, pr);
     const tag = `#${n}`;
     const observe = (state: TaskState, reason: string) => ctx.observePR?.(pr, n, state, reason);
+    const observePendingCI = (waiting: string) => {
+      const checks = pr.statusCheckRollup ?? [];
+      const pending = checks.filter(gh.isPending).length;
+      if (!pending) return false;
+      const failed = checks.filter(check => gh.isFailed(check) && !gh.isCancelled(check)).length;
+      if (failed) observe("blocked", `CI has ${failed} failed and ${pending} pending checks. Waiting for results before retry or repair`);
+      else observe("waiting", waiting);
+      return true;
+    };
     const queueFailedJobRetry = async (queue: Job[], jobCtx: JobCtx): Promise<boolean> => {
       if (!(pr.statusCheckRollup ?? []).some(check => gh.isFailed(check) && !gh.isCancelled(check))) return false;
       try {
@@ -530,10 +539,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
       const next = { ...ctx, advanceVersion: ms };
       if (pr.mergeable === "MERGEABLE" && !["DIRTY", "BEHIND"].includes(pr.mergeStateStatus) &&
         gh.integrationState(pr) !== "stale" && await queueFailedJobRetry(future, next)) continue;
-      if (checks.some(gh.isPending)) {
-        observe("waiting", "Waiting for advance CI");
-        continue;
-      }
+      if (observePendingCI("Waiting for advance CI")) continue;
       const failed = checks.filter(gh.isFailed);
       if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY")
         future.push(maintenanceJob(n, "conflicts", pr, next));
@@ -605,7 +611,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
     // Once a failed workflow has finished, retry its individual failed jobs
     // even when independent workflows on this PR are still running.
     if (await queueFailedJobRetry(jobs, ctx)) continue;
-    if (checks.some(gh.isPending)) { observe("waiting", "Hosted CI is queued or running"); continue; }
+    if (observePendingCI("Hosted CI is queued or running")) continue;
     const failed = checks.filter(gh.isFailed);
     if (failed.length && failed.every(gh.isCancelled)) {
       // cancelled is not a code failure (a human freed the runners, or a newer run took over): run CI again,

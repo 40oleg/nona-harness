@@ -13,10 +13,23 @@ let rows: unknown[];
 let pr: any;
 let writes: string[];
 let ignorePatch: boolean;
+const liveRef = (sha: string) => ({ ref: `refs/heads/${branch}`, object: { type: "commit", sha } });
+let ref: ReturnType<typeof liveRef>;
+let refReads: number;
+let waits: number[];
+let afterWait: (() => void) | undefined;
+mock.module("node:timers/promises", { namedExports: {
+  setTimeout: async (ms: number) => { waits.push(ms); afterWait?.(); },
+} });
 mock.module("../src/sh.ts", { namedExports: { sh: async (command: string, args: string[]) => {
   assert.equal(command, "gh");
   if (args[0] === "pr" && args[1] === "list") return JSON.stringify(rows);
   if (args[0] === "pr" && args[1] === "view") return JSON.stringify(pr);
+  if (args[0] === "api" && args[1] === `repos/40oleg/nona/git/ref/heads/${branch}`) {
+    assert.equal(args.length, 2);
+    refReads++;
+    return JSON.stringify(ref);
+  }
   writes.push(args.join(" "));
   if (args[0] === "pr" && args[1] === "ready") pr.isDraft = args.includes("--undo");
   else if (args.includes("PATCH")) {
@@ -32,6 +45,7 @@ mock.module("../src/sh.ts", { namedExports: { sh: async (command: string, args: 
 } } });
 const github = await import("../src/github.js");
 beforeEach(() => { rows = [identity]; writes = []; ignorePatch = false;
+  ref = liveRef(head); refReads = 0; waits = []; afterWait = undefined;
   pr = { ...identity, headRefOid: head, body: "stale", isDraft: false,
     labels: [{ name: "documentation" }, { name: "owner-topic" }], milestone: null }; });
 test("lookup cannot reuse a foreign head or a different base", async () => {
@@ -70,6 +84,84 @@ test("missing metadata read-back or a changed remote head prevents readiness", a
   await github.stagePR(url, issue, branch, "main", "new report", []);
   await assert.rejects(github.finishPR(url, issue, branch, "main", "new report", [], false, "b".repeat(40)));
   assert.ok(pr.isDraft);
+});
+
+const previous = "b".repeat(40);
+async function stagedDraft() {
+  await github.stagePR(url, issue, branch, "main", "report", ["full-ci"]);
+  writes = [];
+}
+const promote = (guard?: () => Promise<void>) =>
+  github.finishPR(url, issue, branch, "main", "report", ["full-ci"], false, head, guard);
+
+test("a lagging PR catches up with the live branch without replaying publication writes", async () => {
+  await stagedDraft();
+  pr.headRefOid = previous;
+  afterWait = () => {
+    assert.equal(refReads, waits.length);
+    assert.deepEqual(writes, []);
+    if (waits.length === 2) pr.headRefOid = head;
+  };
+  let guards = 0;
+  await promote(async () => { guards++; });
+  assert.equal(waits.length, 2);
+  assert.equal(guards, 1);
+  assert.deepEqual(writes, [`pr ready ${url} -R 40oleg/nona`]);
+  assert.equal(pr.isDraft, false);
+});
+test("permanent PR head lag has a bounded wait and never promotes the draft", async () => {
+  await stagedDraft();
+  pr.headRefOid = previous;
+  await assert.rejects(promote(), /metadata changed \(head\)/);
+  assert.ok(waits.length > 0 && waits.length <= 4);
+  assert.ok(waits.reduce((sum, ms) => sum + ms, 0) <= 6000);
+  assert.deepEqual(writes, []);
+});
+test("a live branch change while the PR is stale stops the next wait", async () => {
+  await stagedDraft();
+  pr.headRefOid = previous;
+  afterWait = () => { ref = liveRef("c".repeat(40)); };
+  await assert.rejects(promote(), /branch head/);
+  assert.equal(waits.length, 1);
+  assert.deepEqual(writes, []);
+});
+test("a matching PR SHA cannot authorize another ref or a non-commit object", async () => {
+  await stagedDraft();
+  ref.ref = "refs/heads/nona/issue-2";
+  await assert.rejects(promote(), /branch head/);
+  ref = liveRef(head);
+  ref.object.type = "tag";
+  await assert.rejects(promote(), /branch head/);
+  assert.deepEqual(waits, []);
+  assert.deepEqual(writes, []);
+});
+for (const [field, change] of [
+  ["body", () => { pr.body = "private replacement"; }],
+  ["draft", () => { pr.isDraft = false; }],
+  ["labels", () => { pr.labels = pr.labels.filter((l: { name: string }) => l.name !== "full-ci"); }],
+  ["milestone", () => { pr.milestone = { ...issue.milestone, number: 36 }; }],
+] as const) {
+  test(`a ${field} change during PR head lag stops publication immediately`, async () => {
+    await stagedDraft();
+    pr.headRefOid = previous;
+    afterWait = change;
+    await assert.rejects(promote(), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.ok(error.message.includes(field));
+      assert.doesNotMatch(error.message, /private replacement|report/);
+      return true;
+    });
+    assert.equal(waits.length, 1);
+    assert.deepEqual(writes, []);
+  });
+}
+test("the draft metadata and live branch are rechecked after the ownership guard", async () => {
+  await stagedDraft();
+  await assert.rejects(promote(async () => { ref = liveRef(previous); }), /branch head/);
+  ref = liveRef(head);
+  await assert.rejects(promote(async () => { pr.body = "edited during guard"; }), /metadata changed \(body\)/);
+  assert.deepEqual(waits, []);
+  assert.deepEqual(writes, []);
 });
 test("ambiguous source issue types stop writes before a reused PR can change", async () => {
   const bad = { ...issue, labels: [...issue.labels, {name: "enhancement"}] };

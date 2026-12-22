@@ -610,6 +610,40 @@ for (const [name, counts] of [
   });
 }
 
+test("current and advance PRs show CI failures while the workflow is still pending, without starting repair", async (t) => {
+  const repo = config.repo;
+  t.after(() => { config.repo = repo; });
+  config.repo = "nona-friends/nona";
+  config.workAhead = 1;
+  fixture.release = null;
+  fixture.issueMetadata = { 386: { labels: [{ name: "nona-agent" }, { name: "nona-agent:done" }] } };
+  const pending = [
+    { name: "linux", status: "in_progress", conclusion: "" },
+    { name: "macOS", status: "queued", conclusion: "" },
+  ];
+  const mixed = [
+    { name: "windows (1/4)", status: "completed", conclusion: "failure" },
+    { name: "windows (4/4)", status: "completed", conclusion: "failure" },
+    ...pending,
+  ];
+  const cancelled = pr(343, "cancelled");
+  cancelled.statusCheckRollup.push(...pending);
+  fixture.prs = [{ ...pr(342), statusCheckRollup: mixed }, { ...pr(386), statusCheckRollup: mixed }, cancelled];
+  const observed = new Map<number | undefined, [string, string]>();
+  const jobs = await releases.maintainPRs(() => false, { ...ctx,
+    observePR: (_pr, issue, state, reason) => observed.set(issue, [state, reason]),
+  });
+  for (const issue of [342, 386]) {
+    const result = observed.get(issue);
+    assert.ok(result);
+    assert.equal(result[0], "blocked");
+    assert.match(result[1], /2 failed and 2 pending/);
+  }
+  assert.equal(observed.get(343)?.[0], "waiting");
+  assert.deepEqual(jobs, []);
+  assert.deepEqual(fixture.actions, []);
+});
+
 test("a completed failed workflow is retried while an independent workflow is still pending", async () => {
   fixture.release = null;
   fixture.retryPlan = true;

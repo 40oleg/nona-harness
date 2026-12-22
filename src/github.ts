@@ -303,10 +303,14 @@ async function publicationState(url: string, branch: string, base: string) {
   prNumber(url);
   const pr = JSON.parse(await gh("pr", "view", url, "-R", config.repo, "--json",
     prIdentityFields + ",headRefOid,body,isDraft,labels,milestone"));
-  if (!harnessBranch.test(branch) || !sameRepoPR(pr, base, branch) || pr.url !== url || typeof pr.body !== "string" || typeof pr.isDraft !== "boolean" ||
-    !Array.isArray(pr.labels) || !pr.labels.every((l: any) => typeof l?.name === "string" && l.name) ||
-    !/^[a-f\d]{40}$/i.test(pr.headRefOid ?? ""))
-    throw new Error(`Invalid publication metadata for ${url}`);
+  if (!harnessBranch.test(branch) || !sameRepoPR(pr, base, branch) || pr.url !== url)
+    throw new Error(`Invalid publication metadata (PR identity, base or head branch) for ${url}`);
+  if (typeof pr.body !== "string") throw new Error(`Invalid publication metadata (body) for ${url}`);
+  if (typeof pr.isDraft !== "boolean") throw new Error(`Invalid publication metadata (draft) for ${url}`);
+  if (!Array.isArray(pr.labels) || !pr.labels.every((l: any) => typeof l?.name === "string" && l.name))
+    throw new Error(`Invalid publication metadata (labels) for ${url}`);
+  if (typeof pr.headRefOid !== "string" || !/^[a-f\d]{40}$/i.test(pr.headRefOid))
+    throw new Error(`Invalid publication metadata (head) for ${url}`);
   return { url, headRefOid: pr.headRefOid as string, body: (pr.body as string).replaceAll("\r\n", "\n"), isDraft: pr.isDraft as boolean,
     milestone: pr.milestone as Issue["milestone"], names: pr.labels.map((l: { name: string }) => l.name) as string[] };
 }
@@ -319,12 +323,20 @@ const wrongType = (name: string, required: string[]) => prTypes.has(name) && req
 
 function verifyPublication(pr: Awaited<ReturnType<typeof publicationState>>, issue: Issue, body: string,
   required: string[], draft: boolean, head?: string): void {
-  if (pr.isDraft !== draft || pr.body !== publicationBody(issue, body) ||
-    (head !== undefined && pr.headRefOid !== head) ||
-    !plannedMilestoneMatches(issue, pr.milestone) ||
-    required.some(label => !pr.names.includes(label)) ||
-    pr.names.some(label => wrongType(label, required)))
-    throw new Error(`PR publication metadata or head changed for ${pr.url}`);
+  const changed: string[] = [];
+  if (pr.isDraft !== draft) changed.push("draft");
+  if (pr.body !== publicationBody(issue, body)) changed.push("body");
+  if (!plannedMilestoneMatches(issue, pr.milestone)) changed.push("milestone");
+  if (required.some(label => !pr.names.includes(label)) || pr.names.some(label => wrongType(label, required)))
+    changed.push("labels");
+  if (head !== undefined && pr.headRefOid !== head) changed.push("head");
+  if (changed.length) throw new Error(`PR publication metadata changed (${changed.join(", ")}) for ${pr.url}`);
+}
+
+async function verifyPublicationRef(branch: string, head: string): Promise<void> {
+  const ref = await maintenanceAPI(`repos/${config.repo}/git/ref/heads/${branch}`);
+  if (ref?.ref !== `refs/heads/${branch}` || ref.object?.type !== "commit" || ref.object.sha !== head)
+    throw new Error(`Live publication branch head does not match the expected commit for ${branch}`);
 }
 
 async function ensureDraft(url: string, branch: string, base: string, beforeWrite?: () => Promise<void>) {
@@ -377,10 +389,27 @@ export async function stagePR(url: string, issue: Issue, branch: string, base: s
 export async function finishPR(url: string, issue: Issue, branch: string, base: string, body: string,
   ci: string[], draft: boolean, head: string, beforeWrite?: () => Promise<void>): Promise<void> {
   const required = publicationLabels(issue, ci);
-  const pr = await publicationState(url, branch, base);
+  if (typeof head !== "string" || !/^[a-f\d]{40}$/i.test(head)) throw new Error("Invalid expected publication head");
+  let pr = await publicationState(url, branch, base);
+  const verifyRef = isNonaTarget(config.repo) || pr.headRefOid !== head;
+  // The PR projection can lag a push. Only a stale head may wait, and
+  // only while the branch itself points to the exact published commit.
+  for (const delay of [250, 750, 1500, 3000]) {
+    if (pr.headRefOid === head) break;
+    verifyPublication(pr, issue, body, required, true);
+    await verifyPublicationRef(branch, head);
+    await pause(delay);
+    pr = await publicationState(url, branch, base);
+  }
   verifyPublication(pr, issue, body, required, true, head);
+  if (verifyRef) await verifyPublicationRef(branch, head);
   if (!draft) {
     await beforeWrite?.();
+    if (verifyRef) {
+      // Ownership checks can take time. Never wait out a second change.
+      verifyPublication(await publicationState(url, branch, base), issue, body, required, true, head);
+      await verifyPublicationRef(branch, head);
+    }
     await gh("pr", "ready", url, "-R", config.repo);
     verifyPublication(await publicationState(url, branch, base), issue, body, required, false, head);
   }
