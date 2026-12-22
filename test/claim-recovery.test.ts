@@ -1,3 +1,4 @@
+import { advanceCapacity, metrics, releaseMemo } from "../src/throughput.js";
 import assert from "node:assert/strict";
 import { AgentCleanupError } from "../src/agent-process.js";
 import { readFileSync } from "node:fs";
@@ -28,11 +29,11 @@ function fixture(body?: string, owned = false, outcome = "success") {
     ...(body === undefined ? [] : [{ id: 2, body, user: { login: "old-worker" } }])];
   const events: OrdinaryFixture["events"] = [];
   const writes: string[][] = [], messages: string[] = [], probes: number[] = [];
-  let pipelineRuns = 0, removed = 0, queueScans = 0, wipScans = 0;
+  let pipelineRuns = 0, removed = 0, queueScans = 0, wipScans = 0, preparations = 0;
   let head = "a".repeat(40);
   let api: any;
   const config = { repo: "fixture/private", label: "nona-agent", claimLabel: "blocked",
-    provider: "codex", auth: "auto", maxParallel: 1, staleMin: 75,
+    provider: "codex", auth: "auto", maxParallel: 1, staleMin: 75, networkPauseMin: 5, rateLimitPauseMin: 30,
     autoRelease: false, ghHeartbeatMin: 30, priority: "normal", preventSleep: false };
   const labels = { wip: "nona-agent:wip", done: "nona-agent:done", failed: "nona-agent:failed" };
   const sh = async (command: string, args: string[]) => {
@@ -70,7 +71,7 @@ function fixture(body?: string, owned = false, outcome = "success") {
     static now() { return now; }
   }
   const context = {
-    Date: FixedDate, AbortController, config, labels, sh, hostname: () => "this-host",
+    Date: FixedDate, AbortController, isNona: false, advanceCapacity, metrics, releaseMemo, config, labels, sh, hostname: () => "this-host",
     process: { pid: 7300, argv: ["--once"], env: {}, platform: "fixture",
       kill: (pid: number) => { probes.push(pid); throw Object.assign(new Error("dead"), { code: "ESRCH" }); },
       once: () => { throw new Error("real signal handlers forbidden in this fixture"); } },
@@ -79,9 +80,13 @@ function fixture(body?: string, owned = false, outcome = "success") {
     forIssue: () => ({ info: (s: string) => messages.push(s), warn: (s: string) => messages.push(s), error: (s: string) => messages.push(s) }),
     setPhase: (n: number, phase: string) => activity.set(n, { issue: n, phase, startedAt: now, lastEventAt: now, costUsd: 0 }),
     currentVersion: async () => "v0.1.0", maintainPRs: async () => [],
+    workAheadVersions: async () => [], isReleaseIssue: () => false,
     tendCurrentVersion: async () => {}, ensureMilestone: async () => {}, releaseGate: async () => true,
     unclaimedMaintenanceIssue: (i: typeof issue) => !i.labels.some(l => [labels.wip, "blocked"].includes(l.name)),
-    createWorkspace: async () => ({ dir: "fixture", branch: "fixture" }),
+    createWorkspace: async () => {
+      if (++preparations === 1 && outcome === "network-before-claim") throw Error("network error");
+      return { dir: "fixture", branch: "fixture" };
+    },
     removeWorkspace: async (_ws: unknown, _head: string, guard: () => Promise<void>) => { if (guard) await guard(); removed++; },
     commitsAhead: async () => ["ci-refresh", "post-publication-drift"].includes(outcome) ? 1 : 0, workspaceHead: async () => head,
     workspaceClean: async () => outcome !== "dirty", diffStat: async () => "fixture diff",
@@ -114,7 +119,8 @@ function fixture(body?: string, owned = false, outcome = "success") {
     ...context, getIssue: gh.getIssue, api: gh.maintenanceAPI, randomUUID: () => "796ff73e-c2c4-4639-baf6-c271438f243b",
   });
   api = runInNewContext(`(() => { ${mainSource}; return {
-    recoverStale, tick, handle, githubHeartbeat, main, running, setupHolds, shutdown
+    recoverStale, tick, handle, githubHeartbeat, main, running, setupHolds, shutdown, onNetwork,
+    resume: () => { pausedUntil = 0; }
   }; })()`, { ...context, gh, OrdinaryClaim, assertNoOperatorHold: () => {} });
   return { api, issue, comments, writes, messages, probes, gh,
     counts: () => ({ pipelineRuns, removed, queueScans, wipScans }) };
@@ -168,7 +174,8 @@ test("startup reports observation and completes its first recovery scan without 
     config: { ghHeartbeatMin: 30, maxParallel: 1 }, process: { env: {}, once: () => {} },
     assertNoOperatorHold: () => {}, lowerPriority: () => {}, preventSleep: () => {}, mode: "codex", MODEL: {}, logDir: "fixture",
     log: (_l: string, _s: string, text: string) => f.messages.push(text),
-    gh: { trustedUsers: async () => new Set(), ensureLabels: async () => {}, defaultBranch: async () => "main" },
+    dashboard: undefined, pauseForTransport: () => false,
+    gh: { verifyTargetRepository: async () => {}, trustedUsers: async () => new Set(), ensureLabels: async () => {}, defaultBranch: async () => "main" },
     ensureClone: async () => {}, setInterval: () => 1, clearInterval: () => {},
     heartbeat: () => {}, githubHeartbeat: () => {}, shutdown: new AbortController(),
     tick: f.api.tick, once: true, running: new Map(), doneCount: 0, failedCount: 0,
@@ -243,3 +250,67 @@ for (const outcome of ["draft", "base-changed", "handoff", "dirty", "post-review
     }
   });
 }
+
+test("a transport error preparing a workspace before claim backs off and permits a fresh poll", async () => {
+  const f = fixture(undefined, true, "network-before-claim");
+  await f.api.tick("main"); await Promise.all(f.api.running.values());
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.api.setupHolds.size, 0);
+  await f.api.tick("main");
+  assert.equal(f.counts().queueScans, 1, "network pause prevents a retry storm");
+  f.api.resume();
+  await f.api.tick("main"); await Promise.all(f.api.running.values());
+  assert.equal(f.counts().pipelineRuns, 1);
+  assert.equal(f.issue.state, "CLOSED");
+});
+
+test("a pause arriving during inventory prevents dispatch from that poll", async () => {
+  const f = fixture(undefined, true);
+  f.gh.isAuthorized = async () => { f.api.onNetwork(); return { ok: true }; };
+  await f.api.tick("main"); await Promise.all(f.api.running.values());
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.counts().pipelineRuns, 0);
+});
+
+test("an eligible worker starts before processing the remaining inventory, with no duplicate dispatch", async () => {
+  const f = fixture(undefined, true);
+  const later = { ...f.issue, number: 74 };
+  f.gh.listFreeIssues = async () => [later, f.issue, f.issue];
+  let startedBeforeNext = false;
+  f.gh.isAuthorized = async (issue: { number: number }) => {
+    if (issue.number === 74) startedBeforeNext = f.api.running.has(73);
+    return { ok: true };
+  };
+  await f.api.tick("main"); await Promise.all(f.api.running.values());
+  assert.ok(startedBeforeNext, "issue 73 should start before any slow check for 74");
+  assert.equal(f.counts().pipelineRuns, 1);
+  assert.equal(f.issue.state, "CLOSED");
+});
+
+for (const reason of ["network error", "gh: HTTP 503", "gh: API rate limit exceeded (HTTP 403)", "HTTP 429"]) {
+  test("stop the remaining queue scan on a transport failure: " + reason, async () => {
+    const f = fixture(undefined, true);
+    let requests = 0, checks = 0;
+    f.gh.listFreeIssues = async () => {
+      requests++;
+      return [f.issue, { ...f.issue, number: 74 }];
+    };
+    f.gh.isAuthorized = async () => { checks++; throw new Error(reason); };
+    await f.api.tick("main"); await f.api.tick("main");
+    assert.equal(checks, 1);
+    assert.equal(requests, 1);
+    assert.ok(!f.messages.some(m => m.includes("a trusted user can comment")));
+    assert.deepEqual(f.writes, []);
+  });
+}
+test("isolated authorization errors still let the controller consider other work", async () => {
+  const f = fixture(undefined, true);
+  f.gh.listFreeIssues = async () => [{...f.issue, number: 72}, f.issue];
+  f.gh.isAuthorized = async (i: { number: number }) => {
+    if (i.number === 72) throw new Error("invalid comment metadata");
+    return {ok:true};
+  };
+  await f.api.tick("main"); await Promise.all(f.api.running.values());
+  assert.ok(f.messages.some(s => /authorization.*invalid comment metadata/i.test(s)));
+  assert.equal(f.issue.state, "CLOSED");
+});

@@ -4,6 +4,7 @@ import { beforeEach, mock, test } from "node:test";
 process.env.NONA_REPO = "40oleg/github-fixture";
 process.env.NONA_WORK_AHEAD = "0";
 process.env.NONA_CLAIM_LABEL = "blocked";
+process.env.NONA_BASE_BRANCH = "";
 let responses: (unknown | Error)[];
 let requests: string[][];
 let rejectGraphQLLabelEdit: boolean;
@@ -35,6 +36,39 @@ test("milestone selection reads every page, including a release beyond the first
 const candidate = { number: 12, url: "https://github.com/40oleg/github-fixture/pull/12", headRefName: "nona/issue-9",
   headRefOid: "a".repeat(40), isDraft: false, mergeable: "MERGEABLE" as const, mergeStateStatus: "CLEAN",
   createdAt: "2026-11-17T00:00:00Z", statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }] };
+const failingPR = { ...candidate, statusCheckRollup: [
+  { status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://github.com/40oleg/github-fixture/actions/runs/99/job/101" },
+  { status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://github.com/40oleg/github-fixture/actions/runs/99/job/102" },
+] };
+const firstRun = { id: 99, head_sha: candidate.headRefOid, run_attempt: 1, status: "completed" };
+const firstJobs = [{ total_count: 2, jobs: [
+  { id: 101, run_id: 99, status: "completed", conclusion: "failure" },
+  { id: 102, run_id: 99, status: "completed", conclusion: "success" },
+] }];
+test("a single failed job is retried by exact id without restarting successful jobs", async () => {
+  responses = [firstRun, firstJobs, firstRun, ""];
+  let guards = 0;
+  assert.equal(await github.rerunFailedJobs(failingPR, async () => { guards++; }), 1);
+  assert.equal(guards, 1);
+  assert.deepEqual(requests.at(-1), ["api", "-X", "POST", "repos/40oleg/github-fixture/actions/jobs/101/rerun"]);
+});
+test("a second attempt or live run is not restarted", async () => {
+  for (const run of [{ ...firstRun, run_attempt: 2 }, { ...firstRun, status: "in_progress" },
+    { ...firstRun, head_sha: "b".repeat(40) }]) {
+    responses = [run];
+    assert.deepEqual(await github.failedJobRetryPlan(failingPR), []);
+  }
+});
+test("an incomplete job inventory cannot dispatch a retry", async () => {
+  responses = [firstRun, [{ ...firstJobs[0], total_count: 3 }]];
+  await assert.rejects(github.rerunFailedJobs(failingPR, async () => {}), /Incomplete/);
+  assert.ok(!requests.some(args => args.includes("POST")));
+});
+test("an independently restarted run cannot be dispatched again", async () => {
+  responses = [firstRun, firstJobs, { ...firstRun, run_attempt: 2 }];
+  assert.equal(await github.rerunFailedJobs(failingPR, async () => {}), 0);
+  assert.ok(!requests.some(args => args.includes("POST")));
+});
 const livePR = { ...candidate, state: "OPEN", baseRefName: "main", isCrossRepository: false,
   headRepository: { nameWithOwner: "40oleg/github-fixture" } };
 test("automatic maintenance selects only issue branches in this repository targeting its configured base", async () => {
@@ -63,6 +97,13 @@ test("merging a parent waits for open dependent PRs including drafts", async () 
   assert.ok(!requests.some(args => args.includes("merge")));
 });
 
+test("a PR moved out of the current milestone is held even if the issue remains current", async () => {
+  for (const milestone of [null, { title: "v0.41.0" }]) {
+    responses = [[], { ...livePR, milestone }];
+    await assert.rejects(github.mergePR(candidate, "main", undefined, "v0.40.0"), /milestone/);
+    assert.ok(!requests.some(args => args[1] === "merge"));
+  }
+});
 test("fresh green PR merges only at the checked head and preserves its branch", async () => {
   responses = [[], livePR, ""];
   await github.mergePR(candidate, "main");
@@ -468,7 +509,7 @@ test("Nona rechecks the pinned base and integrated gate immediately before merge
   const { config } = await import("../src/config.js");
   const repo = config.repo;
   try {
-    config.repo = "40oleg/nona";
+    config.repo = "nona-friends/nona";
     const base = "b".repeat(40);
     const gate = { name: "Integrated " + base, workflowName: "PR validation", status: "COMPLETED", conclusion: "SUCCESS" };
     const pr = { ...livePR, headRepository: { nameWithOwner: config.repo }, baseRefOid: base, statusCheckRollup: [gate] };
@@ -477,8 +518,69 @@ test("Nona rechecks the pinned base and integrated gate immediately before merge
       await assert.rejects(github.mergePR(pr, "main"), /integrated/);
       assert.ok(!requests.some(args => args[1] === "merge"));
     }
-    responses = [[], pr, ""];
+    for (const ref of [
+      { ref: "refs/heads/main", object: { type: "commit", sha: "c".repeat(40) } },
+      { ref: "refs/heads/other", object: { type: "commit", sha: base } },
+      { ref: "refs/heads/main", object: { type: "tag", sha: base } }, {},
+    ]) {
+      responses = [[], pr, ref];
+      await assert.rejects(github.mergePR(pr, "main"), /live base/i);
+      assert.ok(!requests.some(args => args[1] === "merge"));
+    }
+    responses = [[], pr, { ref: "refs/heads/main", object: { type: "commit", sha: base } }, ""];
     await github.mergePR(pr, "main");
+    assert.equal(requests.at(-2)?.[1], "repos/nona-friends/nona/git/ref/heads/main");
     assert.ok(requests.at(-1)?.includes(pr.headRefOid));
   } finally { config.repo = repo; }
+});
+
+const success = { workflowName: "PR validation", name: "test", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-10-20T01:00:00Z" };
+for (const conflict of [
+  { status: "QUEUED", conclusion: null, startedAt: null },
+  { conclusion: "FAILURE", startedAt: "invalid" },
+  { conclusion: "FAILURE", startedAt: success.startedAt },
+]) {
+  test("ambiguous rerun cannot be hidden by array order: " + JSON.stringify(conflict), async () => {
+    const red = { ...success, ...conflict };
+    for (const statusCheckRollup of [[success, red], [red, success]]) {
+      responses = [[], { ...livePR, statusCheckRollup }, ""];
+      await assert.rejects(github.mergePR(candidate, "main"), /checks/i);
+      assert.ok(!requests.some(args => args[1] === "merge"));
+    }
+  });
+}
+test("a clearly later successful rerun still supersedes an old failure", () => {
+  const red = { ...success, conclusion: "FAILURE", startedAt: "2026-10-20T00:59:00Z" };
+  for (const checks of [[success, red], [red, success]]) assert.deepEqual(github.latestChecks(checks), [success]);
+});
+
+test("a saturated search cannot hide an older release behind a thousand future tasks", async () => {
+  const backlog = Array.from({length: 1000}, (_, index) => ({number: index + 1, milestone: {title: "v0.35.0"}}));
+  const current = {number: 1500, milestone: {title: "v0.34.0"}};
+  responses = [backlog, [current, { ...backlog[1], milestone: current.milestone }]];
+  const queue = await github.listFreeIssues("v0.34.0");
+  assert.equal(queue.at(-1)?.number, 1500);
+  assert.equal(queue.filter(i => i.number === 2).length, 1);
+  assert.equal(queue[1].milestone?.title, "v0.34.0");
+  assert.equal(requests.length, 2);
+  const search = requests[1][requests[1].indexOf("--search") + 1];
+  assert.match(search, /milestone:"v0\.34\.0"/);
+  assert.ok(search.includes('-label:"blocked"') && search.includes("no:assignee"));
+});
+
+test("the ordinary short queue still uses one issue search", async () => {
+  responses = [[{number: 3}, {number: 1}]];
+  assert.deepEqual((await github.listFreeIssues("v0.34.0")).map(i => i.number), [1, 3]);
+  assert.equal(requests.length, 1);
+});
+
+test("automatic queueing uses current issue metadata and rejects unavailable assignment facts", async () => {
+  const live = { number: 81, state: "open", title: "Task", user: { login: "Owner" }, assignees: [],
+    labels: [{ name: "nona-agent" }], milestone: { title: "v0.34.0" }, updated_at: "2026-10-01T00:00:00Z" };
+  responses = [live, { ...live, assignees: undefined }, { ...live, number: 82 }, { ...live, labels: [null] }];
+  const metadata = await github.issueMeta(81);
+  assert.equal(metadata.state, "OPEN");
+  assert.equal(metadata.milestone, "v0.34.0");
+  assert.deepEqual(metadata.labels, ["nona-agent"]);
+  for (let i = 0; i < 3; i++) await assert.rejects(github.issueMeta(81), /assignment metadata/);
 });

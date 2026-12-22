@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { claimHistory, positiveId, type ClaimEvent } from "./claim-history.js";
 import { config, labels } from "./config.js";
-import { getIssue, maintenanceAPI as api, type Issue } from "./github.js";
+import { getIssue, maintenanceAPI as api, type Approval, type Issue } from "./github.js";
 
 const fail = (why: string): never => { throw new Error(`ordinary issue held: ${why}`); };
 type Guard = () => Promise<void>;
@@ -10,7 +10,7 @@ type Result = "done" | "failed" | "released";
 function workRevision(issue: Issue): string {
   const relevant = ["bug", "enhancement", "documentation", "complex", "full-ci", "gc-stress", labels.release];
   const names = issue.labels?.map(l => l.name).filter(name => relevant.includes(name)).sort();
-  return JSON.stringify([issue.title, issue.body, names]);
+  return JSON.stringify([issue.title, issue.body, issue.author?.login?.toLowerCase(), names]);
 }
 export interface VerifiedHead { verifiedHead: string; base: string }
 
@@ -36,7 +36,9 @@ export class OrdinaryClaim {
 
   private readonly selected: Issue;
   private readonly current: () => Promise<string | undefined>;
-  constructor(selected: Issue, current: () => Promise<string | undefined>) {
+  private readonly approval?: Approval;
+  constructor(selected: Issue, current: () => Promise<string | undefined>, approval?: Approval) {
+    this.approval = approval;
     this.selected = selected;
     this.revision = workRevision(selected);
     this.milestone = selected.milestone?.number ?? 0;
@@ -73,6 +75,9 @@ export class OrdinaryClaim {
           closed.closed_at !== this.closedAt) fail("verified issue closure changed or unavailable");
     }
     const { comments, events } = await claimHistory(issue.number, this.watched, this.id, fail);
+    const approval = this.approval;
+    if (approval && !comments.some(c => c.id === approval.id && c.user.login === approval.login && c.body === approval.body))
+      fail("maintainer approval changed or disappeared");
     if (this.id !== undefined) {
       const own = comments.find(c => c.id === this.id);
       if (!own || own.body !== this.body || own.user.login !== this.actor) fail("owned comment identity or content changed");
@@ -176,7 +181,7 @@ export class OrdinaryClaim {
         await this.check(); // a failed close readback cannot issue a verified receipt
       }
       if (state !== "released") await this.transition("labeled", [state === "done" ? labels.done : labels.failed], guard);
-      const phase = verified ? "verified — no changes needed" : state === "released" ? "back in queue" : "finished";
+      const phase = verified ? "verified — no changes needed" : state === "released" ? "claim released, check retained workspace before retry" : "finished";
       await this.write(this.render(state, phase, note, verified), guard);
       for (const label of this.taken) await this.transition("unlabeled", [label], guard);
       this.released = true;

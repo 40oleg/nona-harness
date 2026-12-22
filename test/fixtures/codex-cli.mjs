@@ -10,7 +10,7 @@ if (request.capture) writeFileSync(request.capture, JSON.stringify({ args, cwd: 
 const outputAt = args.indexOf("--output-last-message");
 const output = outputAt < 0 ? null : args[outputAt + 1];
 emit({ type: "thread.started", thread_id: "fixture-thread" });
-emit({ type: "turn.started" });
+if (request.scenario !== "missing-start") emit({ type: "turn.started" });
 if (request.scenario === "wait") {
   if (request.descendant) {
     const descendant = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore", windowsHide: true });
@@ -31,11 +31,15 @@ if (request.scenario === "wait") {
 } else if (request.scenario === "incomplete") {
   emit({ type: "item.completed", item: { id: "partial", type: "agent_message", text: "Partial response" } });
 } else {
+  if (request.scenario === "invalid-message") emit({ type: "item.completed", item: { type: "agent_message", text: null } });
   if (request.scenario === "empty-error") emit({ type: "error", message: "" });
   if (request.scenario === "empty-turn-failure") emit({ type: "turn.failed", error: { message: "" } });
   emit({ type: "item.completed", item: { id: "progress", type: "agent_message", text: "Progress is not the final answer" } });
   emit({ type: "item.completed", item: { id: "final", type: "agent_message", text: request.text ?? "Final answer" } });
   if (output) writeFileSync(output, request.text ?? "Final answer");
   emit({ type: "turn.completed", usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 7 } });
+  if (request.scenario === "unfinished-second-turn") emit({ type: "turn.started" });
+  if (request.scenario === "late-message") emit({ type: "item.completed", item: { type: "agent_message", text: "late" } });
+  if (request.scenario === "duplicate-completion") emit({ type: "turn.completed" });
   if (request.scenario === "nonzero") process.exitCode = 9;
 }

@@ -15,6 +15,7 @@ Object.assign(process.env, {
   NONA_REPO: "40oleg/lifecycle-fixture", NONA_PROVIDER: "codex", NONA_WORKDIR: directory, NONA_BASE_BRANCH: "main",
   NONA_WORK_AHEAD: "0", NONA_AUTO_RELEASE: "false", NONA_AUTO_MERGE: "false",
   NONA_PREVENT_SLEEP: "false", NONA_PRIORITY: "normal", NONA_MAX_PARALLEL: "1", NONA_CLAIM_LABEL: "blocked",
+  NONA_DASHBOARD: "false",
 });
 const retained = join(directory, "repos", "40oleg__lifecycle-fixture", "worktrees", "issue-41");
 mkdirSync(retained, { recursive: true });
@@ -83,6 +84,10 @@ mock.module("../src/sh.ts", { namedExports: {
     }
     assert.equal(command, "gh");
     if (args[0] === "label" || args[0] === "repo" || args[0] === "auth") return "";
+    if (args[0] === "api" && args.includes("repos/40oleg/lifecycle-fixture/issues?state=open&per_page=100")) {
+      return JSON.stringify({ number: liveIssue.number, kind: "issue", title: liveIssue.title,
+        milestone: liveIssue.milestone.title, labels: liveIssue.labels.map(l => l.name), assignees: [] });
+    }
     const rest = ordinaryResponse(args, { issue: liveIssue, comments, events: timeline, labelWrite: () => {
       events.push("claim-or-terminal-labels");
       if (failure === "claim") {
@@ -99,6 +104,9 @@ mock.module("../src/sh.ts", { namedExports: {
       if (args.includes("PATCH")) events.push("status-patch");
       return rest;
     }
+    if (args[0] === "api" && args.includes("--jq") && args.some(a => a.includes("/comments?")))
+      return comments.map(c => JSON.stringify(c)).join("\n");
+    if (args[0] === "issue" && args[1] === "comment") return "";
     if (args[0] === "issue" && args[1] === "list") {
       if (!args.includes("--search")) {
         ++wipPollsSeen; await duringWipList?.(wipPollsSeen);
@@ -117,6 +125,7 @@ mock.module("../src/sh.ts", { namedExports: {
 } });
 mock.module("../src/release.ts", { namedExports: {
   currentVersion: async () => "v0.1.0", ensureMilestone: async () => "v0.1.0",
+  workAheadVersions: async () => [], dashboardReleaseScopes: async () => [], isReleaseIssue: () => false,
   tendCurrentVersion: async () => {}, maintainPRs: async () => [], manageReleases: async () => {}, releaseGate: async () => true,
 } });
 mock.module("../src/log.ts", { namedExports: {
@@ -225,6 +234,42 @@ test("actual initial dispatch suppresses ordinary status heartbeats until setup 
   try { await onePoll(); } finally { timer.mock.restore(); }
   assertHeld(); assert.deepEqual(comments, history);
   assert.ok(!events.includes("status-patch"));
+});
+
+test("normal controller startup serves the dashboard during real dispatch and closes it on shutdown", async () => {
+  const { config } = await import("../src/config.js");
+  const previous = { dashboard: config.dashboard, port: config.dashboardPort };
+  config.dashboard = true;
+  config.dashboardPort = 0;
+  liveIssue.number = snapshot.number = 42;
+  failure = "fetch";
+  let url: string | undefined;
+  let status: any;
+  duringFetch = async () => {
+    url = messages.find(message => message.startsWith("dashboard: "))?.split(" ")[1];
+    try {
+      if (url) status = await (await fetch(url + "/api/status")).json();
+    } finally { stopController(); }
+  };
+  try {
+    await onePoll(true);
+    assert.ok(url, "controller must announce its actual dashboard URL");
+    assert.equal(status?.running, 1);
+    assert.equal(status?.workers[0].issue, 42);
+    assert.equal(status?.workers[0].phase, "setup");
+    assert.equal(status?.currentVersion, null, "mocked version selection has no dashboard observation");
+    assert.ok(status.tasks.some((task: any) => task.number === 42));
+    // The controller closes after draining jobs and logging bye.
+    let closed = false;
+    for (let i = 0; i < 20; i++) {
+      try { await fetch(url + "/api/status"); await pause(10); }
+      catch { closed = true; break; }
+    }
+    assert.ok(closed, "dashboard must stop with the controller");
+  } finally {
+    config.dashboard = previous.dashboard;
+    config.dashboardPort = previous.port;
+  }
 });
 
 for (const label of ["blocked", "nona-agent:done"]) {
@@ -346,3 +391,27 @@ after(() => {
   };
   check(directory); rmSync(directory, { recursive: true });
 });
+
+for (const [index, scenario] of ["approved", "prefix", "revoked", "deleted", "changed-author"].entries()) {
+  test("ordinary approval checked through real dispatch: " + scenario, async () => {
+    ordinaryRun = "clean";
+    liveIssue.number = snapshot.number = 150 + index;
+    liveIssue.author.login = snapshot.author.login = "contributor";
+    comments.push({ id: 51, user: { login: "owner" }, body: scenario === "prefix" ? "/nona approved?" : "/NONA approve\nProceed" });
+    duringFetch = async () => {
+      if (scenario === "revoked") comments.at(-1)!.body = "Please hold";
+      if (scenario === "deleted") comments.pop();
+      if (scenario === "changed-author") liveIssue.author.login = "other";
+    };
+    await onePoll();
+    if (scenario === "approved") {
+      assert.ok(events.includes("model"), messages.join("\n"));
+      assert.equal(liveIssue.state, "CLOSED");
+    } else {
+      assert.ok(!events.includes("model"));
+      assert.ok(!events.includes("claim-or-terminal-labels"));
+      assert.ok(!requests.some(r => r.includes("POST")), "no claim may be created");
+      assert.equal(liveIssue.state, "OPEN");
+    }
+  });
+}

@@ -1,9 +1,13 @@
 # Manage the one recorded background controller belonging to this checkout.
 param(
   [ValidateSet("start", "stop", "status", "restart")] [string]$Action = "start",
-  [int]$Parallel
+  [int]$Parallel,
+  [int]$IdlePid,
+  [string]$IdleStartedUtc
 )
 $ErrorActionPreference = "Stop"
+if (($PSBoundParameters.ContainsKey("IdlePid") -or $PSBoundParameters.ContainsKey("IdleStartedUtc")) -and
+    ($Action -ne "restart" -or $IdlePid -le 0 -or !$IdleStartedUtc)) { throw "Invalid idle switch identity" }
 $root = Split-Path -Parent $PSScriptRoot
 $main = Join-Path $root "src\main.ts"
 # Also used by the external Codex launcher and owned-claim recovery tooling.
@@ -49,10 +53,31 @@ function Save-Record($record) {
 
 function Stop-Harness {
   $live = Get-OwnedProcess
+  if ($IdlePid -and !$live) { throw "Idle switch requires the original live controller" }
   if (-not $live) { "No recorded running controller"; return }
   $record = Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json
-  & taskkill.exe /T /F /PID $live.Id | Out-Null
-  if ($LASTEXITCODE -ne 0 -or -not $live.WaitForExit(5000)) { throw "Could not stop the recorded process tree (PID $($live.Id))" }
+  if ($IdlePid) {
+    if ($Action -ne "restart" -or $live.Id -ne $IdlePid -or
+        $live.StartTime.ToUniversalTime().ToString("o") -cne $IdleStartedUtc -or
+        $settings.workDir -ne (Join-Path $root ".nona") -or !$settings.isNona) { throw "Idle switch identity changed" }
+    $listener = @(Get-NetTCPConnection -State Listen -LocalPort 8765 -LocalAddress 127.0.0.1)
+    if ($listener.Count -ne 1 -or $listener[0].OwningProcess -ne $IdlePid) { throw "Controller listener changed" }
+    $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$IdlePid" | Where-Object Name -ne 'conhost.exe')
+    if ($children.Count) { throw "Controller has active children" }
+    $s = Invoke-RestMethod http://127.0.0.1:8765/api/status -TimeoutSec 4
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    if ($s.repo -ne "nona-friends/nona" -or $s.phase -ne 'running' -or $s.running -ne 0 -or
+        $null -eq $s.workers -or $s.workers.Count -or $s.pollError -or $s.maintenanceError -or
+        $s.inventoryStale -or $s.inventoryError -or !$s.pollAt -or [Math]::Abs($now-$s.now) -gt 3000 -or
+        $s.nextPollAt - $now -lt 15000 -or $s.nextPollAt - $s.pollAt -gt 65000 -or
+        (Test-Path -LiteralPath "$root/.nona/operator-hold.json")) { throw "Controller is not safely idle" }
+    # Only the pinned, sleeping controller. Never kill a worker tree for an idle upgrade.
+    $live.Kill()
+    if (!$live.WaitForExit(5000)) { throw "Idle controller has not exited" }
+  } else {
+    & taskkill.exe /T /F /PID $live.Id | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not $live.WaitForExit(5000)) { throw "Could not stop the recorded process tree (PID $($live.Id))" }
+  }
   # Retain the identity needed for explicit claim recovery.
   $record | Add-Member -Name stoppedUtc -MemberType NoteProperty -Value ([datetime]::UtcNow.ToString("o")) -Force
   Save-Record $record

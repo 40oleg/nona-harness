@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
 const config = new URL("../src/config.ts", import.meta.url).href;
 const main = new URL("../src/main.ts", import.meta.url).href;
+const tempRoot = realpathSync.native(tmpdir());
 const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("NONA_")));
 function execute(cwd: string, expression: string, env: Record<string, string> = {}) {
   return spawnSync(process.execPath, ["--experimental-test-module-mocks", "--import", import.meta.resolve("tsx"), "--input-type=module", "-e", expression, "--", "--once"], {
@@ -15,7 +16,7 @@ function execute(cwd: string, expression: string, env: Record<string, string> = 
 }
 for (const fail of [false, true]) {
   test(`Windows releases its keep-awake helper on ${fail ? "startup failure" : "--once completion"}`, { skip: process.platform !== "win32" }, () => {
-    const cwd = mkdtempSync(join(tmpdir(), "nona-keep-awake-"));
+    const cwd = mkdtempSync(join(tempRoot, "nona-keep-awake-"));
     const sh = new URL("../src/sh.ts", import.meta.url).href;
     const release = new URL("../src/release.ts", import.meta.url).href;
     // Only external boundaries are substituted. A real bounded child exposes the helper's lifetime.
@@ -38,6 +39,7 @@ for (const fail of [false, true]) {
       } } });
       mock.module(${JSON.stringify(release)}, { namedExports: {
         currentVersion: async () => undefined, maintainPRs: async () => [], tendCurrentVersion() {},
+        workAheadVersions: async () => [], dashboardReleaseScopes: async () => [], isReleaseIssue: () => false,
         ensureMilestone() {}, manageReleases() {}, releaseGate() {}
       } });
       await import(${JSON.stringify(main)});
@@ -51,12 +53,43 @@ for (const fail of [false, true]) {
     } finally { rmSync(cwd, { recursive: true, force: true }); }
   });
 }
+test("Nona startup verifies the canonical repository and its stable ID", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "nona-repository-"));
+  const github = new URL("../src/github.ts", import.meta.url).href;
+  const sh = new URL("../src/sh.ts", import.meta.url).href;
+  const repository = { id: 1386264067, full_name: "nona-friends/nona" };
+  try {
+    for (const response of [repository, { ...repository, id: 1 }, { ...repository, full_name: "another-owner/nona" }]) {
+      const expression = `
+        import assert from "node:assert/strict";
+        import { mock } from "node:test";
+        mock.module(${JSON.stringify(sh)}, { namedExports: { sh: async (cmd, args) => {
+          assert.equal(cmd, "gh");
+          assert.deepEqual(args.slice(0, 2), ["api", "repos/nona-friends/nona"]);
+          return JSON.stringify(${JSON.stringify(response)});
+        } } });
+        const { verifyTargetRepository } = await import(${JSON.stringify(github)});
+        await verifyTargetRepository();
+      `;
+      const result = execute(cwd, expression, { NONA_REPO: repository.full_name });
+      assert.equal(result.status, response === repository ? 0 : 1, result.stderr);
+      if (response !== repository) assert.match(result.stderr, /repository identity does not match/);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
 test("Nona startup defaults to targeted concurrency one and rejects invalid local resource settings", () => {
-  const cwd = mkdtempSync(join(tmpdir(), "nona-startup-"));
+  const cwd = mkdtempSync(join(tempRoot, "nona-startup-"));
   const expression = `const {config} = await import(${JSON.stringify(config)}); console.log(config.testConcurrency)`;
   try {
     assert.equal(execute(cwd, expression).stdout.trim(), "1");
     assert.equal(execute(cwd, expression, { NONA_REPO: "nona-friends/nona", NONA_MAX_PARALLEL: "7" }).stdout.trim(), "1");
+    for (const repo of ["40oleg/nona", "nona-friends/nona"]) {
+      const seven = execute(cwd, expression.replace("config.testConcurrency", "config.maxParallel"),
+        { NONA_REPO: repo, NONA_MAX_PARALLEL: "7" });
+      assert.equal(seven.status, 0, seven.stderr);
+      assert.equal(seven.stdout.trim(), "7");
+      assert.notEqual(execute(cwd, expression, { NONA_REPO: repo, NONA_MAX_PARALLEL: "8" }).status, 0);
+    }
     for (const [key, value] of Object.entries({ NONA_MAX_PARALLEL: "8", NONA_TEST_POLICY: "full",
       NONA_TEST_CONCURRENCY: "2", NONA_PRIORITY: "normal" })) {
       const result = execute(cwd, expression, { [key]: value });
@@ -71,7 +104,7 @@ test("Nona startup defaults to targeted concurrency one and rejects invalid loca
 });
 for (const location of [".nona", "active"]) {
   test(`the real controller honors a hold in ${location} before creating logs or contacting GitHub`, () => {
-    const cwd = mkdtempSync(join(tmpdir(), "nona-controller-hold-"));
+    const cwd = mkdtempSync(join(tempRoot, "nona-controller-hold-"));
     mkdirSync(join(cwd, location));
     writeFileSync(join(cwd, location, "operator-hold.json"), "{}");
     try {
@@ -80,6 +113,25 @@ for (const location of [".nona", "active"]) {
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, /operator-hold\.json/);
       assert.equal(existsSync(resolve(cwd, "active/logs")), false);
+    } finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+}
+
+for (const kind of ["missing workspace", "logs"] as const) {
+  test("startup refuses a redirected path before creating " + kind, () => {
+    const cwd = mkdtempSync(join(tempRoot, "nona-startup-path-"));
+    const target = join(cwd, "untouched");
+    mkdirSync(target);
+    mkdirSync(join(cwd, "active"));
+    try {
+      const link = kind === "logs" ? join(cwd, "active", "logs") : join(cwd, "link");
+      symlinkSync(target, link, "junction");
+      const workDir = kind === "logs" ? "active" : join(link, "missing", "work");
+      const result = execute(cwd, `await import(${JSON.stringify(main)})`,
+        { PATH: cwd, NONA_WORKDIR: workDir, NONA_PREVENT_SLEEP: "false" });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /redirected/);
+      assert.deepEqual(readdirSync(target), []);
     } finally { rmSync(cwd, { recursive: true, force: true }); }
   });
 }

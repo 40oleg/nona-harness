@@ -14,6 +14,7 @@ let reviewThrows: boolean;
 let head: string;
 let reviewerMovesHead: boolean;
 let emptyComplexRedo: boolean;
+let files = ["src/program.ts"];
 mock.module("../src/agent.ts", { namedExports: { runAgent: async ({ label }: { label: string }) => {
   events.push(label);
   if (label === "triage") return { ok: true, text: JSON.stringify({ prior_work: redo ? "redo" : "continue",
@@ -29,7 +30,10 @@ mock.module("../src/agent.ts", { namedExports: { runAgent: async ({ label }: { l
 mock.module("../src/github.ts", { namedExports: { comment: async () => {},
   findOpenPR: async () => { events.push("existing"); return "https://github.com/40oleg/nona/pull/1"; },
   holdPRForReview: async () => { events.push("draft-before-review"); } } });
-mock.module("../src/git.ts", { namedExports: { commitAll: async () => {}, discardChanges: async () => { events.push("discard"); },
+mock.module("../src/git.ts", { namedExports: { commitAll: async () => {
+  if (summary === "Implemented") head = "c".repeat(40);
+}, workspaceClean: async () => true,
+  changedFiles: async () => files,
   workspaceHead: async () => head,
   priorWork: async () => "previous commits", resetToBase: async () => { events.push("reset"); } } });
 mock.module("../src/publication.ts", { namedExports: { publishProgress: async () => { events.push("push"); } } });
@@ -97,10 +101,63 @@ test("a resumed ready PR is held before implementation even when the reviewer di
   assert.ok(events.indexOf("draft-before-review") >= 0 && events.indexOf("draft-before-review") < events.indexOf("impl 1/1"));
   assert.ok(!events.includes("push"));
 });
+test("empty implementation cannot enter a review loop", async () => {
+  const repo = config.repo;
+  try {
+    config.repo = "nona-friends/nona";
+    files = [];
+    summary = "Done";
+    await assert.rejects(run, /No implementation diff/);
+    assert.ok(!events.includes("review 1"));
+    summary = marker;
+    assert.equal((await run()).noChangesNeeded, true);
+  } finally { config.repo = repo; files = ["src/program.ts"]; }
+});
+test("only explicit hosted approval with an exact head can publish evidence drafts", async () => {
+  const repo = config.repo;
+  try {
+    config.repo = "nona-friends/nona";
+    summary = "Implemented";
+    const response = { ...approved, verdict: "approve_for_ci", hostedEvidence: "Collect the Linux benchmark receipt" };
+    verdict = { ok: true, text: JSON.stringify(response) };
+    const out = await run();
+    assert.equal(out.reviewedHead, head);
+    assert.equal(out.draft, true);
+    assert.equal(out.hostedEvidence, response.hostedEvidence);
+    assert.equal(out.noChangesNeeded, false);
+    assert.match(out.body, /^<!-- nona-hosted-evidence -->/);
+    verdict.text = JSON.stringify({...response, findings:[{severity:"blocking",comment:"missing implementation"}]});
+    assert.equal((await run()).hostedEvidence, undefined);
+    verdict.text = JSON.stringify({...response, hostedEvidence:" "});
+    assert.equal((await run()).reviewedHead, undefined);
+  } finally { config.repo = repo; }
+});
+test("hosted approval cannot promote a step with neither a commit nor verified no-change evidence", async () => {
+  const repo = config.repo;
+  try {
+    config.repo = "nona-friends/nona";
+    summary = "Unverified";
+    verdict.text = JSON.stringify({ ...approved, verdict: "approve_for_ci", hostedEvidence: "Run Linux CI" });
+    const out = await run();
+    assert.equal(out.draft, true);
+    assert.equal(out.hostedEvidence, undefined);
+    assert.doesNotMatch(out.body, /<!-- nona-hosted-evidence -->/);
+    assert.match(out.body, /Incomplete steps/);
+  } finally { config.repo = repo; }
+});
+test("unchanged fixes stop after one review", async () => {
+  const limit = config.reviewRounds;
+  try {
+    config.reviewRounds = 5;
+    verdict.text = JSON.stringify({...approved, verdict:"request_changes", findings:[{severity:"blocking",comment:"broken"}]});
+    assert.equal((await run()).draft, true);
+    assert.ok(events.includes("fix 1") && !events.includes("review 2"));
+  } finally { config.reviewRounds = limit; }
+});
 test("an active Nona PR gets no intermediate pushes even without a review round", async () => {
   const original = { repo: config.repo, review: config.review };
   try {
-    config.repo = "40oleg/nona";
+    config.repo = "nona-friends/nona";
     config.review = "none";
     summary = "Implemented";
     await run();

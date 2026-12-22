@@ -89,7 +89,7 @@ for (const scenario of ["empty-error", "empty-turn-failure"]) {
     assert.match(result.text, /failed/i);
   });
 }
-for (const scenario of ["incomplete", "malformed", "invalid-shape"]) {
+for (const scenario of ["incomplete", "malformed", "invalid-shape", "missing-start", "unfinished-second-turn", "duplicate-completion", "late-message", "invalid-message"]) {
   test("Codex " + scenario + " stream is not reported as a successful turn", async () => {
     const result = await run(scenario);
     assert.equal(result.ok, false);
@@ -159,4 +159,10 @@ test("Codex timeout returns failure and the timeout marker", async () => {
   } finally {
     config.agentTimeoutMin = previous;
   }
+});
+
+test("Codex must deliver a nonempty final answer before publication", async () => {
+  const result = await run("success", { text: "  " });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "protocol_error");
 });

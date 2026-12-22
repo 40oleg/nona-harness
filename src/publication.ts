@@ -45,17 +45,20 @@ export async function publishProgress(issue: gh.Issue, ws: Workspace, beforeWrit
 }
 
 /** Maintenance updates also synchronize an existing PR and need verified CI labels first. */
-export async function pushWithVerifiedLabels(issue: gh.Issue, ws: Workspace, beforePush?: () => Promise<void>): Promise<void> {
+export async function pushWithVerifiedLabels(issue: gh.Issue, ws: Workspace,
+  beforePush?: () => Promise<void>, previousHead?: string): Promise<void> {
   if (await needsCIRefresh(issue, ws, beforePush)) await triggerCI(issue, ws, beforePush);
   else {
+    const head = previousHead && await workspaceHead(ws);
+    if (head && head === previousHead) throw new Error("PR repair produced no new commit to trigger CI");
     await beforePush?.();
-    await push(ws, beforePush);
+    await push(ws, beforePush, head);
   }
 }
 
 /** Publish only after CI labels are known and verified before the relevant PR synchronize event. */
 export async function publishPR(issue: gh.Issue, ws: Workspace, base: string,
-  out: { body: string; draft?: boolean; reviewedHead?: string }, ilog: Pick<IssueLog, "info">,
+  out: { body: string; draft?: boolean; reviewedHead?: string; hostedEvidence?: string }, ilog: Pick<IssueLog, "info">,
   beforeWrite?: () => Promise<void>): Promise<{ url: string; head: string }> {
   let approved = out.reviewedHead;
   const guard = async () => {
@@ -79,6 +82,9 @@ export async function publishPR(issue: gh.Issue, ws: Workspace, base: string,
   }
   const head = await workspaceHead(ws);
   if (approved !== undefined && head !== approved) throw new Error("Published workspace HEAD changed after review.");
-  await gh.finishPR(url, issue, ws.branch, base, out.body, ci, !!out.draft, head, guard);
+  // An exact, explicitly approved hosted-evidence handoff is reviewable
+  // immediately. Its evidence marker independently prevents automatic merge.
+  const evidenceReview = !!out.reviewedHead && !!out.hostedEvidence && out.body.startsWith("<!-- nona-hosted-evidence -->");
+  await gh.finishPR(url, issue, ws.branch, base, out.body, ci, !!out.draft && !evidenceReview, head, guard);
   return { url, head };
 }

@@ -84,7 +84,14 @@ function describeTool(block: any): string {
 /** Folds the stream of SDK / stream-json messages (same shape in both modes) into a result. */
 class Tracker {
   r: AgentResult = { ok: false, text: "", costUsd: 0, turns: 0 };
+  private receivedResult = false;
+  private protocolError = "";
+  private streamError = "";
   constructor(private o: RunOptions) {}
+
+  invalid(reason: string): void {
+    this.protocolError ||= "Invalid Claude protocol: " + reason;
+  }
 
   private event(desc: string, toConsole = true): void {
     touch(this.o.issue, `${this.o.label}: ${desc}`);
@@ -92,13 +99,20 @@ class Tracker {
   }
 
   feed(msg: any): void {
-    if (msg.type === "assistant") {
-      if (msg.error) {
-        this.r.error = msg.error;
-        if (msg.error === "billing_error") this.r.stop = "billing";
-        if (msg.error === "rate_limit") this.r.stop ??= "rate_limit";
-        this.event(`agent error: ${msg.error}`);
+    if (typeof msg?.type !== "string") return this.invalid("missing event type");
+    if (msg.type === "error" || (msg.type === "assistant" && msg.error)) {
+      const kind = typeof msg.error === "string" ? msg.error : msg.error?.type;
+      const detail = msg.error?.message ?? msg.message;
+      this.r.error ??= typeof kind === "string" && kind ? kind : "agent_error";
+      this.streamError ||= typeof detail === "string" && detail.trim() ? detail : this.r.error;
+      if (kind === "billing_error") this.r.stop = "billing";
+      if (kind === "rate_limit" || kind === "rate_limit_error") {
+        this.r.stop ??= "rate_limit";
+        this.r.error = "rate_limit";
       }
+      this.event(`agent error: ${this.r.error}`);
+    }
+    if (msg.type === "assistant") {
       for (const block of msg.message?.content ?? []) {
         if (block.type === "tool_use") this.event(describeTool(block));
         else if (block.type === "text" && block.text?.trim()) this.event(`💬 ${oneLine(block.text, 140)}`);
@@ -110,24 +124,38 @@ class Tracker {
       if (info.status === "rejected") {
         this.r.stop ??= "rate_limit";
         this.r.error ??= "rate_limit";
-        if (info.resetsAt) this.r.resetsAt = info.resetsAt * 1000;
+        if (Number.isFinite(info.resetsAt) && info.resetsAt * 1000 > Date.now())
+          this.r.resetsAt = info.resetsAt * 1000;
         this.event(`rate limit rejected (${info.rateLimitType ?? "?"})`);
       } else if (info.status === "allowed_warning") {
         this.event(`rate limit warning (${info.rateLimitType ?? "?"})`);
       }
     } else if (msg.type === "result") {
-      this.r.costUsd = msg.total_cost_usd ?? 0;
-      this.r.turns = msg.num_turns ?? 0;
-      if (msg.subtype === "success" && !msg.is_error) {
-        this.r.ok = true;
-        this.r.text = msg.result ?? "";
+      if (this.receivedResult) return this.invalid("multiple result events");
+      this.receivedResult = true;
+      if (Number.isFinite(msg.total_cost_usd) && msg.total_cost_usd >= 0) this.r.costUsd = msg.total_cost_usd;
+      else this.r.costKnown = false;
+      if (Number.isSafeInteger(msg.num_turns) && msg.num_turns >= 0) this.r.turns = msg.num_turns;
+      if (msg.is_error !== undefined && typeof msg.is_error !== "boolean") return this.invalid("invalid error flag");
+      if (msg.subtype === "success") {
+        if (typeof msg.result !== "string" || !msg.result.trim()) return this.invalid("empty or invalid final answer");
+        this.r.ok = !msg.is_error;
+        this.r.text = msg.result;
       } else {
-        this.r.text = msg.subtype === "success" ? msg.result ?? "" : `Agent stopped: ${msg.subtype}`;
+        const details = Array.isArray(msg.errors) ? msg.errors.filter((s: unknown) => typeof s === "string").join("\n") : "";
+        this.r.text = `Agent stopped: ${msg.subtype}` + (details ? "\n" + details : "");
       }
     }
   }
 
   finish(err?: unknown): AgentResult {
+    if (!this.receivedResult && !err && !this.r.error) this.invalid("missing result event");
+    if (this.streamError) this.r.text = this.r.ok || !this.r.text ? this.streamError : `${this.streamError}\n${this.r.text}`;
+    if (this.protocolError) {
+      this.r.error ??= "protocol_error";
+      this.r.text = this.protocolError;
+    }
+    if (this.r.error || this.r.stop) this.r.ok = false;
     if (err) {
       this.r.ok = false;
       const cause = String((err as any)?.message ?? err);
@@ -135,13 +163,13 @@ class Tracker {
     }
     if (!this.r.ok && BILLING_TEXT.test(this.r.text)) this.r.stop = "billing";
     if (!this.r.ok && !this.r.stop && NETWORK_TEXT.test(this.r.text)) this.r.stop = "network";
-    if (this.r.stop) this.r.ok = false;
     return this.r;
   }
 }
 
 async function runSdk(o: RunOptions, abortController: AbortController, t: Tracker): Promise<void> {
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
+  if (abortController.signal.aborted) throw new Error("Claude run aborted before launch");
   const run = query({
     prompt: o.prompt,
     options: {
@@ -153,13 +181,15 @@ async function runSdk(o: RunOptions, abortController: AbortController, t: Tracke
       // Pick up the target repo's CLAUDE.md / .claude settings.
       settingSources: ["project"],
       settings: agentSettings() as any,
-      ...(o.readOnly ? { disallowedTools: READ_ONLY_DENY } : {}),
+      env: { ...process.env, ...AGENT_ENV },
+      disallowedTools: deniedTools(o),
       // Unattended: the agent runs in an isolated worktree with no human to approve tools.
       permissionMode: "bypassPermissions",
       allowDangerouslySkipPermissions: true,
     },
   });
   for await (const msg of run) t.feed(msg);
+  if (abortController.signal.aborted) throw new Error("Claude run aborted");
 }
 
 async function runCli(o: RunOptions, signal: AbortSignal, t: Tracker): Promise<void> {
@@ -186,11 +216,11 @@ async function runCli(o: RunOptions, signal: AbortSignal, t: Tracker): Promise<v
     stderr = (stderr + d).slice(-8000);
   });
   createInterface({ input: child.stdout }).on("line", (line) => {
-    if (!line.startsWith("{")) return;
+    if (!line.trim()) return;
     try {
       t.feed(JSON.parse(line));
     } catch {
-      /* ignore non-JSON noise */
+      t.invalid("malformed stream event");
     }
   });
   child.once("error", (e) => { spawnError = e; });

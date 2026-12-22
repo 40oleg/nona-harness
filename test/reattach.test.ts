@@ -11,7 +11,8 @@ const { reattach } = await import("../src/git.js");
 
 for (const diverged of [false, true]) {
   test(`reattach ${diverged ? "retains divergent tips" : "fast-forwards safely"} and preserves index, working and ignored files`, async () => {
-    const dir = mkdtempSync(join(tmpdir(), "nona-reattach-"));
+    const tempRoot = realpathSync.native(tmpdir());
+    const dir = mkdtempSync(join(tempRoot, "nona-reattach-"));
     const run = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
     const branch = "nona/issue-42";
     try {
@@ -39,7 +40,7 @@ for (const diverged of [false, true]) {
       assert.equal(readFileSync(join(dir, "pending.txt"), "utf8"), "unstaged work");
       assert.equal(readFileSync(join(dir, "local.log"), "utf8"), "ignored evidence");
     } finally {
-      assert.ok(resolve(dir).startsWith(resolve(tmpdir()) + sep + "nona-reattach-"));
+      assert.ok(resolve(dir).startsWith(tempRoot + sep + "nona-reattach-"));
       assert.equal(realpathSync(dir).toLowerCase(), resolve(dir).toLowerCase());
       assert.equal(lstatSync(dir).isSymbolicLink(), false);
       rmSync(dir, { recursive: true });
