@@ -51,7 +51,10 @@ export interface Outcome {
 }
 
 const NO_CHANGES = "NONA_RESULT: no-changes-needed";
-const verifiedNoChange = (s: Subtask) => s.summary?.trimEnd().split(/\r?\n/).at(-1) === NO_CHANGES;
+const HOSTED_REQUIRED = "NONA_RESULT: hosted-evidence-required";
+const finalLine = (s: Subtask) => s.summary?.trimEnd().split(/\r?\n/).at(-1);
+const verifiedNoChange = (s: Subtask) => finalLine(s) === NO_CHANGES;
+const needsHostedEvidence = (s: Subtask) => isNonaTarget(config.repo) && finalLine(s) === HOSTED_REQUIRED;
 
 interface Ctx {
   timing?: (elapsedMs: number, firstStart: number) => void;
@@ -146,6 +149,9 @@ Put the decision into "prior_work".
    - "standard": an ordinary bug fix or feature in a few files with a clear approach.
    - "hard": subtle or cross-cutting — algorithms, concurrency, security, performance, unclear root cause, large refactors.
 4. Rate the issue overall: "simple", "moderate" or "complex" (complex = needs careful design and a senior review).
+${isNonaTarget(config.repo) ? `Plan the implementation, measurement tooling and tests that can be completed locally. Identify measurements
+requiring a published PR in the rationale. Collecting or recording those results is a follow-up after publication.
+If prior work already implements everything except that follow-up, continue with an empty subtasks list for review.` : ""}
 
 Reply with ONLY a JSON object in a \`\`\`json block:
 {"complexity": "simple|moderate|complex", "rationale": "1-2 sentences",${ctx.prior ? ' "prior_work": "continue|redo",' : ""} "subtasks": [{"title": "short", "instructions": "precise, self-contained: what to change, which files, how to verify", "difficulty": "trivial|standard|hard"}]}`;
@@ -230,6 +236,9 @@ Rules:
 - Do only your step; later steps are done by other agents. Earlier steps are already committed (see git log).
 - Run the relevant tests / linters if the project has them, and make them pass.
 - Finish with a short summary of what you changed (mention which tests you ran).
+${isNonaTarget(config.repo) ? `- If all implementation, tests and measurement tooling are present and your only remaining work is to collect
+and document evidence that requires a published PR, identify the workflow and missing measurements, then end
+with the line \`${HOSTED_REQUIRED}\`. Never use this for failed checks, missing coverage or other incomplete work.` : ""}
 - If your step turns out to need no change to the repository at all (e.g. a check that already passes), leave the checkout unchanged, explain the evidence in your summary, and end it with the line \`${NO_CHANGES}\`.`;
 }
 
@@ -278,7 +287,7 @@ async function implement(ctx: Ctx, p: Plan): Promise<string[]> {
     s.doneBy = tier;
     s.summary = r.text;
     if (!r.ok) throw new Error(`Step ${i + 1} "${s.title}" failed: ${r.text}`);
-    if (!changed && !verifiedNoChange(s)) {
+    if (!changed && !verifiedNoChange(s) && !needsHostedEvidence(s)) {
       const warning = `Step ${i + 1} produced no change and no verification marker. Check this step before marking the PR ready.`;
       ctx.log.warn(warning);
       incomplete.push(warning);
@@ -304,7 +313,7 @@ function reviewPrompt(ctx: Ctx, p: Plan): string {
 ${issueBlock(ctx.issue)}
 
 The work was planned as:
-${p.subtasks.map((s, i) => `${i + 1}. ${s.title}`).join("\n")}
+${p.subtasks.map((s, i) => `${i + 1}. ${s.title}${needsHostedEvidence(s) ? " (hosted results outstanding)" : ""}`).join("\n")}
 
 Review the changes on the current branch: run \`git log --oneline origin/${ctx.ws.base}..HEAD\` and \`git diff origin/${ctx.ws.base}...HEAD\`.
 Check: does it fully resolve the issue; correctness and edge cases; tests; no unrelated changes; consistency with the codebase.
@@ -368,7 +377,7 @@ function reviewBlock(rv: Review, rounds: number): string {
     rv.hostedEvidence + "\n\n" + rv.summary;
   const head = rv.approved
     ? `✅ Approved by **${rv.by}**${rounds > 1 ? ` after ${rounds} rounds` : ""}`
-    : `⚠️ **${rv.by}** still requests changes after ${rounds} rounds — opened as draft`;
+    : `⚠️ **${rv.by}** did not approve publication after ${rounds} review round(s)`;
   const findings = rv.findings.length
     ? "\n\n" + rv.findings.map((f) => `- **${f.severity}** ${f.file ? `\`${f.file}\` ` : ""}${f.comment}`).join("\n")
     : "";
@@ -395,10 +404,14 @@ export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode
   await beforeWrite?.();
   await gh.comment(issue, `🤖 nona plan\n\n${resumeNote ? resumeNote + "\n\n" : ""}${planTable(p)}`).catch(() => {});
 
-  ctx.reviewRequired = config.review === "all" || (config.review === "complex" &&
+  // A resumed plan can have no local steps when only a hosted run remains.
+  // Always review the retained diff before publishing it in that case.
+  ctx.reviewRequired = (isNonaTarget(config.repo) && ws.resumed && !p.subtasks.length) ||
+    config.review === "all" || (config.review === "complex" &&
     (p.complexity === "complex" || !!issue.labels?.some(label => label.name === "complex")));
   if (ctx.reviewRequired) await gh.holdPRForReview(ws.branch, ws.base, beforeWrite);
   const incomplete = await implement(ctx, p);
+  const pendingEvidence = p.subtasks.some(needsHostedEvidence);
   const reportedNoChange = p.subtasks.length > 0 && p.subtasks.every(verifiedNoChange);
   if (isNonaTarget(config.repo) && !reportedNoChange && !(await git.changedFiles(ws)).length)
     throw new Error("No implementation diff after planned work. Review skipped and workspace retained.");
@@ -418,6 +431,8 @@ export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode
     log.info(`review · skipped (${p.complexity})`);
   }
 
+  if (pendingEvidence && !rv?.hostedEvidence)
+    incomplete.push("Hosted measurement outstanding. Publication requires explicit approval for CI.");
   const summaries = p.subtasks
     .map((s, i) => `### ${i + 1}. ${s.title} — ${s.doneBy}\n\n${(s.summary ?? "").trim()}`)
     .join("\n\n");
@@ -429,9 +444,11 @@ export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode
   ].join("\n\n");
   const noChangesNeeded = (!rv || rv.approved) && reportedNoChange;
   // A hosted handoff cannot turn an incomplete implementation into a ready PR.
-  if (incomplete.length && rv?.hostedEvidence) rv.hostedEvidence = undefined;
-  const report = body.replaceAll(NO_CHANGES, "").trim();
-  return { body: rv?.hostedEvidence ? "<!-- nona-hosted-evidence -->\n" + report : report,
-    hostedEvidence: rv?.hostedEvidence, draft: incomplete.length > 0 || (!!rv && !rv.approved), reviewedHead: rv?.reviewedHead,
-    reviewFailure: rv && !rv.approved ? reviewBlock(rv, rounds) : undefined, noChangesNeeded };
+  const hostedEvidence = incomplete.length ? undefined : rv?.hostedEvidence;
+  const report = body.replaceAll(NO_CHANGES, "").replaceAll(HOSTED_REQUIRED, "").trim();
+  const reasons = [...incomplete];
+  if (rv && !rv.approved && !hostedEvidence) reasons.push(reviewBlock(rv, rounds));
+  return { body: hostedEvidence ? "<!-- nona-hosted-evidence -->\n" + report : report,
+    hostedEvidence, draft: incomplete.length > 0 || (!!rv && !rv.approved), reviewedHead: rv?.reviewedHead,
+    reviewFailure: reasons.join("\n\n") || undefined, noChangesNeeded };
 }
