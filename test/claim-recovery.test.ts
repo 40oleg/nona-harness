@@ -174,7 +174,7 @@ test("startup reports observation and completes its first recovery scan without 
     config: { ghHeartbeatMin: 30, maxParallel: 1 }, process: { env: {}, once: () => {} },
     assertNoOperatorHold: () => {}, lowerPriority: () => {}, preventSleep: () => {}, mode: "codex", MODEL: {}, logDir: "fixture",
     log: (_l: string, _s: string, text: string) => f.messages.push(text),
-    dashboard: undefined, pauseForTransport: () => false,
+    dashboard: undefined, pausedUntil: 0, pauseForTransport: () => false,
     gh: { verifyTargetRepository: async () => {}, trustedUsers: async () => new Set(), ensureLabels: async () => {}, defaultBranch: async () => "main" },
     ensureClone: async () => {}, setInterval: () => 1, clearInterval: () => {},
     heartbeat: () => {}, githubHeartbeat: () => {}, shutdown: new AbortController(),
