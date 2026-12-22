@@ -12,11 +12,20 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- Serve a read-only loopback dashboard with worker activity, searchable tasks, failed checks and release readiness. Show stale observations explicitly and keep dashboard reads independent of release decisions.
+- Support opt-in advance implementation and PR repairs for Nona, prioritizing the current release. Keep merges and releases serial. Hold PRs awaiting hosted evidence for final review.
+- Resume explicitly approved clean worktrees at a pinned commit. Preserve ignored evidence after verified publication.
+- Give planners, implementers, reviewers and maintenance workers explicit worktree boundaries. Add an offline controller test with a real local Git remote and simulated agent and GitHub responses.
 - Optional Codex CLI provider for the existing issue-to-PR pipeline, with saved CLI login, structured completion/error handling, process-tree cancellation and honest usage reporting (#39).
 - Lead time tracking: issue opened → released in a tagged version. Recorded on every release (log, `.nona/leadtime.csv`, comment on the release issue); `scripts/leadtime.mjs` reports it for all tagged versions.
 
 ### Fixed
 
+- Start eligible work before scanning the rest of the queue. Keep retained maintenance worktrees from consuming worker slots and pause dispatch on transient GitHub errors.
+- Validate startup settings and share claim and release requirements across both Nona repository names. Keep status and stop available when startup settings are invalid.
+- Recheck external approvals, stop workers on lost ownership and serialize maintenance publication with heartbeats. A repair that cannot trigger CI reports failure.
+- Reject incomplete agent responses and partial plans. Preserve unexpected changes from read-only agents and hold incomplete work in draft.
+- Verify current CI attempts and the live Nona base before merging. Keep releases on hold while claims or open PRs remain.
 - Preserve uncertain worktrees and ignored evidence. Ordinary workers verify attempt ownership through publication and cleanup, use fast-forward pushes and retain previous work on a planner-requested redo.
 - Require a successful, valid review verdict and an explicit final no-change result. Verify draft state, metadata and head when publishing a new or existing PR.
 - Check stacked PRs and current CI before merging. Apply required CI labels before behind-branch updates, including cross-platform Linux shims and renamed files.

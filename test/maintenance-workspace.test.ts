@@ -263,3 +263,25 @@ test("cleanup rejects a junction inside the workspace before recursive removal",
   assert.ok(calls.every(a => a[0] === "status"), "only the read-only dirtiness preflight may run");
   assert.equal(readFileSync(join(target, "preserve.txt"), "utf8"), "preserve external target");
 });
+
+test("workspace preparation refuses a redirected worktree parent before running Git", async () => {
+  mkdirSync(wtRoot, { recursive: true });
+  reparsePath = wtRoot;
+  await assert.rejects(git.createWorkspace(754, "main"), /reparse|redirected/i);
+  assert.deepEqual(calls, []);
+});
+
+test("a parent redirected during the cleanup guard cancels removal", async () => {
+  mkdirSync(ws.dir, { recursive: true });
+  await assert.rejects(git.removeWorkspace(ws, "a".repeat(40), async () => {
+    reparsePath = wtRoot;
+  }), /reparse|redirected/i);
+  assert.ok(!calls.some(a => a.includes("remove")));
+});
+
+test("maintenance preflight checks retained work locally without any Git mutation", async () => {
+  mkdirSync(ws.dir, { recursive: true });
+  await assert.rejects(git.assertWorkspaceAvailable(1), /retained/);
+  await git.assertWorkspaceAvailable(600);
+  assert.deepEqual(calls, []);
+});

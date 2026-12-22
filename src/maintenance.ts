@@ -3,7 +3,7 @@ import { hostname } from "node:os";
 import { setTimeout as pause } from "node:timers/promises";
 import { config, labels } from "./config.js";
 import { claimHistory, positiveId as id, type ClaimComment as Comment, type ClaimEvent as Event } from "./claim-history.js";
-import { addPRLabels, getIssue, maintenanceAPI as api, pullRequestCILabels, updateBranch, type Issue, type PrInfo } from "./github.js";
+import { addPRLabels, getIssue, maintenanceAPI as api, pullRequestCILabels, updateBranch, type Approval, type Issue, type PrInfo } from "./github.js";
 
 const MARK = "<!-- nona-maintenance ";
 const sha = (s: unknown): s is string => typeof s === "string" && /^[a-f\d]{40}$/i.test(s);
@@ -36,7 +36,8 @@ export class MaintenanceClaim {
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(readonly issue: number, private pr: PrInfo, private base: string,
-    private current: () => Promise<string | undefined>, private remote: (branch: string) => Promise<string>) { this.pr = { ...pr }; }
+    private current: () => Promise<string | undefined>, private remote: (branch: string) => Promise<string>,
+    private eligible?: (issue: Issue) => boolean, private approval?: Approval) { this.pr = { ...pr }; }
 
   private ordered<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.queue.then(fn, fn);
@@ -51,7 +52,11 @@ export class MaintenanceClaim {
     // Pin the live target independently, including terminal delivery/removal and cleanup.
     const refs = await Promise.all([this.remote(this.pr.headRefName), this.remote(this.base)]);
     const issue = await getIssue(this.issue);
+    if (this.eligible && !this.eligible(issue)) fail("advance authorization changed");
     const { comments, events } = await claimHistory(this.issue, [labels.wip, config.claimLabel], this.commentId, fail);
+    const approval = this.approval;
+    if (approval && !comments.some(c => c.id === approval.id && c.user.login === approval.login && c.body === approval.body))
+      fail("maintainer approval changed or disappeared");
     if (!version || issue.number !== this.issue || issue.milestone?.title !== version || !id(issue.milestone.number) ||
       (this.milestone && this.milestone !== issue.milestone.number) || (this.version && this.version !== version) ||
       typeof issue.state !== "string" || issue.state.toUpperCase() !== "OPEN" || !Array.isArray(issue.assignees) || issue.assignees.length ||
@@ -168,10 +173,23 @@ export class MaintenanceClaim {
     this.body = body;
   }
 
-  /** Publication is followed by checks against the exact head this attempt pushed. */
-  published(head: string) {
-    if (!sha(head)) fail("published head unavailable");
-    this.head = head;
+  /** Hold heartbeats across the push and head transition. Re-entering assertOwned
+   * through this queue would deadlock, so publication gets an inline guard. */
+  publish(signal: AbortSignal,
+    send: (issue: Issue, guard: () => Promise<void>) => Promise<string>): Promise<string> {
+    return this.ordered(async () => {
+      const assertOwned = async () => {
+        signal.throwIfAborted();
+        const issue = await this.check();
+        signal.throwIfAborted();
+        return issue;
+      };
+      const head = await send(await assertOwned(), async () => { await assertOwned(); });
+      if (!sha(head) || head === this.head) fail("new published head unavailable");
+      this.head = head;
+      await assertOwned();
+      return head;
+    });
   }
 
   /** One owned API transition. Heartbeats share this queue, never observe an unpinned own merge.

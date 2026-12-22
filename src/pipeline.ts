@@ -1,8 +1,10 @@
+import { workerRules } from "./worker-rules.js";
 import { isNonaTarget } from "./nona-target.js";
 import { runAgent, type AgentResult, type AuthMode } from "./agent.js";
 import { AgentCleanupError } from "./agent-process.js";
 import { config } from "./config.js";
-import { commitAll, discardChanges, priorWork, workspaceHead, type Workspace } from "./git.js";
+import { commitAll, priorWork, workspaceClean, workspaceHead, type Workspace } from "./git.js";
+import * as git from "./git.js";
 import { publishProgress } from "./publication.js";
 import * as gh from "./github.js";
 import { setPhase, type IssueLog } from "./log.js";
@@ -37,17 +39,22 @@ export interface Plan {
 }
 
 export interface Outcome {
+  hostedEvidence?: string;
   body: string;
   draft: boolean;
   /** Exact implementation commit approved by the required reviewer. */
   reviewedHead?: string;
+  /** Completed reviewer findings retained when implementation cannot yet be published. */
+  reviewFailure?: string;
   /** Every step reported that nothing had to change (e.g. a verification task that passed). */
   noChangesNeeded: boolean;
 }
 
 const NO_CHANGES = "NONA_RESULT: no-changes-needed";
+const verifiedNoChange = (s: Subtask) => s.summary?.trimEnd().split(/\r?\n/).at(-1) === NO_CHANGES;
 
 interface Ctx {
+  timing?: (elapsedMs: number, firstStart: number) => void;
   issue: gh.Issue;
   ws: Workspace;
   mode: AuthMode;
@@ -55,6 +62,7 @@ interface Ctx {
   log: IssueLog;
   beforeWrite?: () => Promise<void>;
   reviewRequired: boolean;
+  ahead?: boolean;
   /** Commits an interrupted earlier run left on the branch (git log + diffstat), if any. */
   prior?: string;
 }
@@ -63,23 +71,34 @@ interface Ctx {
 
 async function step(
   ctx: Ctx, label: string, tiers: Tier[], prompt: string, opts: { readOnly?: boolean; maxTurns?: number } = {},
-  reviewedHead?: string,
+  readOnlyHead?: string,
 ): Promise<{ r: AgentResult; tier: Tier }> {
   const chain = tiers.filter(isAvailable);
   if (chain.length === 0) chain.push(tiers[tiers.length - 1]);
   for (let i = 0; i < chain.length; i++) {
     const tier = chain[i];
     await ctx.beforeWrite?.();
+    if (opts.readOnly) {
+      readOnlyHead ??= await workspaceHead(ctx.ws);
+      if (!await workspaceClean(ctx.ws)) throw new Error(`${label}: uncommitted work before read-only agent; workspace retained.`);
+    }
     setPhase(ctx.issue.number, label, tier);
+    const started = Date.now();
     const r = await runAgent({
-      issue: ctx.issue.number, log: ctx.log, label, prompt,
+      issue: ctx.issue.number, log: ctx.log, label,
+      prompt: (ctx.ahead ? "Owner opted into advance implementation. This selected issue may be implemented and reviewed before the preceding release is published. Do not merge into main, prepare or publish releases, or start dependent work. All claim and CI requirements apply.\n\n" : "") +
+        `${prompt}\n\nHarness rules:\n${workerRules(opts.readOnly ? "read-only" : "implementation")}`,
       cwd: ctx.ws.dir, model: MODEL[tier], mode: ctx.mode, signal: ctx.signal, ...opts,
-    });
+    }).finally(() => ctx.timing?.(Date.now() - started, started));
     if (r.error === "cleanup_failed") throw new AgentCleanupError(r.text);
-    if (ctx.signal.aborted) throw new Error("harness shutting down");
+    ctx.signal.throwIfAborted();
     await ctx.beforeWrite?.();
-    if (reviewedHead !== undefined && await workspaceHead(ctx.ws) !== reviewedHead)
-      throw new Error("Review HEAD changed during the reviewer run; workspace retained for coordinator intervention.");
+    if (readOnlyHead !== undefined) {
+      if (await workspaceHead(ctx.ws) !== readOnlyHead)
+        throw new Error(`${label}: read-only agent HEAD changed; workspace retained for coordinator intervention.`);
+      if (!await workspaceClean(ctx.ws))
+        throw new Error(`${label}: read-only agent changed workspace files; workspace retained for coordinator intervention.`);
+    }
     if (r.stop === "billing") throw new StopError("billing");
     const next = chain[i + 1];
     if (next && r.error && FALLBACK_ERRORS.has(r.error)) {
@@ -94,38 +113,12 @@ async function step(
   throw new Error("no model left to run " + label);
 }
 
-function extractJson(text: string): any | null {
-  const blocks = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/g)].map((m) => m[1]).reverse();
-  const a = text.indexOf("{");
-  const b = text.lastIndexOf("}");
-  if (a >= 0 && b > a) blocks.push(text.slice(a, b + 1));
-  for (const c of blocks) {
-    try {
-      return JSON.parse(c);
-    } catch {
-      /* next candidate */
-    }
-  }
-  return null;
-}
-
-/** Keeps agents from saturating the machine (full test suites can spawn a process per CPU core). */
-function resourceRules(): string {
-  const n = config.testConcurrency;
-  const lines = [
-    "- This machine is shared with a person using it. Keep CPU and memory use low.",
-    `- Limit parallelism of anything you run to ${n}: e.g. \`node --test --test-concurrency=${n} …\`, \`jest -w ${n}\`, \`vitest --maxWorkers=${n}\`, \`pytest -n ${n}\`, \`make -j${n}\`.`,
-    "- Never start two heavy commands at once, and do not leave background processes running when you finish.",
-    "- Stay inside this checkout: never create links or junctions to, install into, or modify files outside the current directory (in particular the harness's own node_modules). If node_modules is missing, run `npm ci` here.",
-    "- Stay on the branch that is checked out: do not create, rename or switch git branches. The harness names, pushes and opens the pull request for this branch itself.",
-  ];
-  if (config.testPolicy === "targeted") {
-    lines.push(
-      "- Run only the tests relevant to your change (specific test files). Do NOT run the whole test suite (e.g. `npm test`, `npm run check`) — CI runs it on the pull request.",
-    );
-  }
-  lines.push("- Follow the repository's AGENTS.md / CLAUDE.md if present, except where it conflicts with these limits.");
-  return lines.join("\n");
+/** Accept a single, complete answer. Examples embedded in prose are not decisions. */
+function responseJson(r: AgentResult): any {
+  if (!r.ok || r.error || r.timedOut) return null;
+  const text = r.text.trim();
+  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(text);
+  try { return JSON.parse(fenced?.[1] ?? text); } catch { return null; }
 }
 
 const issueBlock = (i: gh.Issue) => `Issue #${i.number}: ${i.title}\n\n${i.body?.trim() || "(no description)"}`;
@@ -161,36 +154,41 @@ Reply with ONLY a JSON object in a \`\`\`json block:
 function normalizePlan(raw: any, by: Tier, resumed = false): Plan | null {
   if (resumed && raw?.prior_work === "redo")
     throw new Error("Planner requested a redo. Prior commits and PR preserved for coordinator intervention.");
-  if (!raw || !Array.isArray(raw.subtasks)) return null;
+  if (resumed && raw?.prior_work !== "continue") return null;
+  const diffs: Difficulty[] = ["trivial", "standard", "hard"];
+  if (!Array.isArray(raw?.subtasks) || raw.subtasks.length > config.maxSubtasks ||
+      !["simple", "moderate", "complex"].includes(raw.complexity) ||
+      !raw.subtasks.every((s: any) => typeof s?.title === "string" && s.title.trim() &&
+        diffs.includes(s.difficulty) && typeof (s.instructions ?? s.description ?? "") === "string")) return null;
   const priorWork = resumed ? "continue" : undefined;
   if (raw.subtasks.length === 0 && priorWork !== "continue") return null;
-  const diffs: Difficulty[] = ["trivial", "standard", "hard"];
-  const subtasks: Subtask[] = raw.subtasks.slice(0, config.maxSubtasks).map((s: any, i: number) => ({
-    title: String(s?.title ?? `Step ${i + 1}`).slice(0, 200),
-    instructions: String(s?.instructions ?? s?.description ?? ""),
-    difficulty: diffs.includes(s?.difficulty) ? s.difficulty : "standard",
+  const subtasks: Subtask[] = raw.subtasks.map((s: any) => ({
+    title: s.title.trim().slice(0, 200),
+    instructions: s.instructions ?? s.description ?? "",
+    difficulty: s.difficulty,
   }));
-  let complexity: Plan["complexity"] = ["simple", "moderate", "complex"].includes(raw.complexity) ? raw.complexity : "moderate";
+  let complexity: Plan["complexity"] = raw.complexity;
   if (subtasks.some((s) => s.difficulty === "hard")) complexity = "complex";
   return { complexity, rationale: String(raw.rationale ?? ""), subtasks, plannedBy: by, priorWork };
 }
 
 async function plan(ctx: Ctx): Promise<Plan> {
   const triage = await step(ctx, "triage", [TRIAGE], plannerPrompt(ctx, false), { readOnly: true, maxTurns: 30 });
-  let p = normalizePlan(extractJson(triage.r.text), triage.tier, ctx.ws.resumed);
-  await discardChanges(ctx.ws);
+  let p = normalizePlan(responseJson(triage.r), triage.tier, ctx.ws.resumed);
   if (!p) ctx.log.warn("triage · could not parse a plan from the answer");
 
   if (!p || p.complexity === "complex") {
     ctx.log.info(`${p ? "triage says complex" : "no usable triage"} → deep planning with ${DEEP_PLANNER}`);
     const deep = await step(ctx, "plan", [DEEP_PLANNER], plannerPrompt(ctx, true), { readOnly: true, maxTurns: 40 });
-    const p2 = normalizePlan(extractJson(deep.r.text), deep.tier, ctx.ws.resumed);
-    await discardChanges(ctx.ws);
+    const p2 = normalizePlan(responseJson(deep.r), deep.tier, ctx.ws.resumed);
     if (!p2) ctx.log.warn("plan · could not parse a plan from the answer");
+    if (p2 && p?.complexity === "complex") p2.complexity = "complex";
     p = p2 ?? p;
   }
+  if (!p && ctx.ws.resumed)
+    throw new Error("No valid prior_work decision to continue. Prior commits and PR preserved for coordinator intervention.");
   return p ?? {
-    complexity: "moderate",
+    complexity: "complex",
     rationale: "Planner output could not be parsed; solving the issue in one step.",
     subtasks: [{ title: ctx.issue.title, instructions: "Resolve the issue as described.", difficulty: "standard" }],
     plannedBy: "fallback",
@@ -231,57 +229,68 @@ Instructions: ${s.instructions || "(see the issue)"}
 Rules:
 - Do only your step; later steps are done by other agents. Earlier steps are already committed (see git log).
 - Run the relevant tests / linters if the project has them, and make them pass.
-- Commit your work with a clear message. Do NOT push and do NOT open a PR.
 - Finish with a short summary of what you changed (mention which tests you ran).
-- If your step turns out to need no change to the repository at all (e.g. a check that already passes), commit nothing, explain the evidence in your summary, and end it with the line \`${NO_CHANGES}\`.
-${resourceRules()}`;
+- If your step turns out to need no change to the repository at all (e.g. a check that already passes), leave the checkout unchanged, explain the evidence in your summary, and end it with the line \`${NO_CHANGES}\`.`;
 }
 
 const ranOut = (r: AgentResult) => !r.ok && (r.timedOut || /error_max_turns/.test(r.text));
 
-async function saveProgress(ctx: Ctx, message: string): Promise<void> {
+async function saveProgress(ctx: Ctx, message: string, previous: string): Promise<string> {
   await ctx.beforeWrite?.();
   await commitAll(ctx.ws, message, ctx.beforeWrite);
+  const head = await workspaceHead(ctx.ws);
+  if (head === previous) return head;
   // A resumed branch can already feed a ready PR. Keep unreviewed commits local.
-  if (ctx.reviewRequired) return;
+  if (ctx.reviewRequired) return head;
   // Keep intermediate commits local while an existing Nona PR could trigger
   // another matrix. Final publication still verifies labels and the exact head.
-  if (isNonaTarget(config.repo) && await gh.findOpenPR(ctx.ws.branch, ctx.ws.base)) return;
+  if (isNonaTarget(config.repo) && await gh.findOpenPR(ctx.ws.branch, ctx.ws.base)) return head;
   await publishProgress(ctx.issue, ctx.ws, ctx.beforeWrite);
+  return head;
 }
 
 /**
  * Run a work step; if the agent runs out of turns or time, keep what it did (commit + push) and let
  * a fresh agent continue from there, up to NONA_STEP_CONTINUATIONS times.
  */
-async function workStep(ctx: Ctx, label: string, tier: Tier, prompt: string, commitMsg: string): Promise<{ r: AgentResult; tier: Tier }> {
+async function workStep(ctx: Ctx, label: string, tier: Tier, prompt: string, commitMsg: string): Promise<{ r: AgentResult; tier: Tier; changed: boolean }> {
+  const start = await workspaceHead(ctx.ws);
+  let head = start;
   let res = await step(ctx, label, [tier], prompt);
   for (let k = 1; ranOut(res.r) && k <= config.stepContinuations; k++) {
-    await saveProgress(ctx, `${commitMsg} (partial)`);
+    head = await saveProgress(ctx, `${commitMsg} (partial)`, head);
     ctx.log.warn(`${label} · ran out of ${res.r.timedOut ? "time" : "turns"} → continuation ${k}/${config.stepContinuations}`);
     res = await step(ctx, `${label} cont ${k}`, [tier], `${prompt}
 
-IMPORTANT: a previous agent worked on exactly this and ran out of ${res.r.timedOut ? "time" : "turns"}. Its partial work is committed on this branch (see \`git log -p origin/${ctx.ws.base}..HEAD\` and \`git status\`). Continue from where it stopped: do not redo finished parts, finish the rest, verify, commit. Be economical with turns — avoid re-reading large files you do not need.`);
+IMPORTANT: a previous agent worked on exactly this and ran out of ${res.r.timedOut ? "time" : "turns"}. Its partial work is committed on this branch (see \`git log -p origin/${ctx.ws.base}..HEAD\` and \`git status\`). Continue from where it stopped: do not redo finished parts, finish the rest and verify. Be economical with turns — avoid re-reading large files you do not need.`);
   }
-  return res;
+  if (res.r.ok) head = await saveProgress(ctx, commitMsg, head);
+  return { ...res, changed: head !== start };
 }
 
-async function implement(ctx: Ctx, p: Plan): Promise<void> {
+async function implement(ctx: Ctx, p: Plan): Promise<string[]> {
+  const incomplete: string[] = [];
   for (let i = 0; i < p.subtasks.length; i++) {
     const s = p.subtasks[i];
     const label = `impl ${i + 1}/${p.subtasks.length}`;
     ctx.log.info(`${label} · "${s.title}" (${s.difficulty} → ${IMPLEMENTER[s.difficulty]})`);
-    const { r, tier } = await workStep(ctx, label, IMPLEMENTER[s.difficulty], implementPrompt(ctx, p, i), `nona: #${ctx.issue.number} ${s.title}`);
+    const { r, tier, changed } = await workStep(ctx, label, IMPLEMENTER[s.difficulty], implementPrompt(ctx, p, i), `nona: #${ctx.issue.number} ${s.title}`);
     s.doneBy = tier;
     s.summary = r.text;
     if (!r.ok) throw new Error(`Step ${i + 1} "${s.title}" failed: ${r.text}`);
-    await saveProgress(ctx, `nona: #${ctx.issue.number} ${s.title}`);
+    if (!changed && !verifiedNoChange(s)) {
+      const warning = `Step ${i + 1} produced no change and no verification marker. Check this step before marking the PR ready.`;
+      ctx.log.warn(warning);
+      incomplete.push(warning);
+    }
   }
+  return incomplete;
 }
 
 // ---- 3. review ------------------------------------------------------------------------------
 
 interface Review {
+  hostedEvidence?: string;
   approved: boolean;
   reviewedHead?: string;
   summary: string;
@@ -290,7 +299,7 @@ interface Review {
 }
 
 function reviewPrompt(ctx: Ctx, p: Plan): string {
-  return `You are a senior code reviewer. Do NOT modify any files (you may run tests and builds).
+  return `You are a senior code reviewer. Do NOT modify any files.
 
 ${issueBlock(ctx.issue)}
 
@@ -299,37 +308,44 @@ ${p.subtasks.map((s, i) => `${i + 1}. ${s.title}`).join("\n")}
 
 Review the changes on the current branch: run \`git log --oneline origin/${ctx.ws.base}..HEAD\` and \`git diff origin/${ctx.ws.base}...HEAD\`.
 Check: does it fully resolve the issue; correctness and edge cases; tests; no unrelated changes; consistency with the codebase.
-${resourceRules()}
 
 Reply with ONLY a JSON object in a \`\`\`json block:
 {"verdict": "approve|request_changes", "summary": "2-4 sentences", "findings": [{"severity": "blocking|minor", "file": "path", "comment": "what is wrong and how to fix it"}]}
-Use "request_changes" only if there is at least one blocking finding.`;
+Use "request_changes" only if there is at least one blocking finding.
+${isNonaTarget(config.repo) ? `Review the code for publication. Ordinary automated PR checks run after publication.
+If the code and measurement tooling are approved and the ONLY remaining requirement is collecting
+and documenting hosted evidence unavailable before publication, use verdict "approve_for_ci"
+with no blocking findings and an additional "hostedEvidence" string naming the workflow and
+exact results still required. This allows a PR for review with automatic merge held by a hosted
+evidence marker. Never use this for missing implementation,
+missing coverage, failed checks, known defects, local test failures or missing workflow tooling.` : ""}`;
 }
 
 async function review(ctx: Ctx, p: Plan, round: number): Promise<Review> {
   const label = `review ${round}`;
   const head = await workspaceHead(ctx.ws);
   const { r, tier } = await step(ctx, label, REVIEWERS, reviewPrompt(ctx, p), { readOnly: true, maxTurns: 40 }, head);
-  await discardChanges(ctx.ws);
-  const text = r.text.trim();
-  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(text);
-  let j;
-  try { j = JSON.parse(fenced?.[1] ?? text); } catch { /* invalid review */ }
+  const j = responseJson(r);
   const findings = j?.findings;
-  const valid = r.ok && !r.error && !r.timedOut && typeof j?.summary === "string" && j.summary.trim() &&
+  const valid = typeof j?.summary === "string" && j.summary.trim() &&
     Array.isArray(findings) && findings.every((f: any) => f && ["minor", "blocking"].includes(f.severity) &&
       typeof f.comment === "string" && f.comment.trim() && (f.file === undefined || typeof f.file === "string"));
   const blocking = valid && findings.some((f: any) => f.severity === "blocking");
+  if (valid && !blocking && isNonaTarget(config.repo) && j.verdict === "approve_for_ci" &&
+      typeof j.hostedEvidence === "string" && j.hostedEvidence.trim()) {
+    ctx.log.info(label + " · code approved for hosted evidence only");
+    return { approved: false, hostedEvidence: j.hostedEvidence.trim(), reviewedHead: head, summary: j.summary, findings, by: tier };
+  }
   if (!valid || j.verdict !== (blocking ? "request_changes" : "approve")) {
     ctx.log.warn(`${label} · missing a valid completed review; keeping the work in draft`);
-    return { approved: false, summary: "Review unavailable or inconsistent. " + text.slice(0, 2000), findings: [], by: tier };
+    return { approved: false, summary: "Review unavailable or inconsistent. " + r.text.trim().slice(0, 2000), findings: [], by: tier };
   }
   const approved = j.verdict === "approve";
   ctx.log.info(`${label} · ${tier}: ${approved ? "APPROVED" : `changes requested (${findings.length} findings)`}`);
   return { approved, reviewedHead: approved ? head : undefined, summary: j.summary, findings, by: tier };
 }
 
-async function fix(ctx: Ctx, rv: Review, round: number): Promise<void> {
+async function fix(ctx: Ctx, rv: Review, round: number): Promise<boolean> {
   const list = rv.findings
     .map((f) => `- [${f.severity}] ${f.file ? f.file + ": " : ""}${f.comment}`)
     .join("\n");
@@ -341,14 +357,15 @@ Review summary: ${rv.summary}
 Findings:
 ${list}
 
-Fix every blocking finding (and minor ones when cheap). Run the relevant tests. Commit with a clear message. Do NOT push or open a PR. Finish with a short summary.
-${resourceRules()}`;
-  const { r } = await workStep(ctx, `fix ${round}`, FIXER, prompt, `nona: #${ctx.issue.number} address review (round ${round})`);
+Fix every blocking finding (and minor ones when cheap). Run the relevant tests. Finish with a short summary.`;
+  const { r, changed } = await workStep(ctx, `fix ${round}`, FIXER, prompt, `nona: #${ctx.issue.number} address review (round ${round})`);
   if (!r.ok) throw new Error(`Fixing review findings failed: ${r.text}`);
-  await saveProgress(ctx, `nona: #${ctx.issue.number} address review (round ${round})`);
+  return changed;
 }
 
 function reviewBlock(rv: Review, rounds: number): string {
+  if (rv.hostedEvidence) return "Code approved for hosted validation only. Final review required before merge.\n\n" +
+    rv.hostedEvidence + "\n\n" + rv.summary;
   const head = rv.approved
     ? `✅ Approved by **${rv.by}**${rounds > 1 ? ` after ${rounds} rounds` : ""}`
     : `⚠️ **${rv.by}** still requests changes after ${rounds} rounds — opened as draft`;
@@ -361,8 +378,8 @@ function reviewBlock(rv: Review, rounds: number): string {
 // ---- whole pipeline -------------------------------------------------------------------------
 
 export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode, signal: AbortSignal, log: IssueLog,
-  beforeWrite?: () => Promise<void>): Promise<Outcome> {
-  const ctx: Ctx = { issue, ws, mode, signal, log, beforeWrite, reviewRequired: false };
+  beforeWrite?: () => Promise<void>, ahead = false, timing?: Ctx["timing"]): Promise<Outcome> {
+  const ctx: Ctx = { issue, ws, mode, signal, log, beforeWrite, ahead, timing, reviewRequired: false };
   if (ws.resumed) {
     ctx.prior = await priorWork(ws);
     log.info(`resume · branch already has work from an interrupted run:\n${ctx.prior}`);
@@ -381,15 +398,21 @@ export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode
   ctx.reviewRequired = config.review === "all" || (config.review === "complex" &&
     (p.complexity === "complex" || !!issue.labels?.some(label => label.name === "complex")));
   if (ctx.reviewRequired) await gh.holdPRForReview(ws.branch, ws.base, beforeWrite);
-  await implement(ctx, p);
+  const incomplete = await implement(ctx, p);
+  const reportedNoChange = p.subtasks.length > 0 && p.subtasks.every(verifiedNoChange);
+  if (isNonaTarget(config.repo) && !reportedNoChange && !(await git.changedFiles(ws)).length)
+    throw new Error("No implementation diff after planned work. Review skipped and workspace retained.");
 
   let rv: Review | undefined;
   let rounds = 0;
   if (ctx.reviewRequired) {
     for (rounds = 1; ; rounds++) {
       rv = await review(ctx, p, rounds);
-      if (rv.approved || !rv.findings.length || rounds > config.reviewRounds) break;
-      await fix(ctx, rv, rounds);
+      if (rv.approved || rv.hostedEvidence || !rv.findings.length || rounds > config.reviewRounds) break;
+      if (!await fix(ctx, rv, rounds)) {
+        log.warn("Fixer left the same commit under review. Keeping blocking findings and draft status.");
+        break;
+      }
     }
   } else {
     log.info(`review · skipped (${p.complexity})`);
@@ -401,9 +424,14 @@ export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode
   const body = [
     "## Plan", ...(resumeNote ? [resumeNote] : []), planTable(p),
     "## Changes", summaries,
+    ...(incomplete.length ? ["## Incomplete steps", ...incomplete] : []),
     ...(rv ? ["## Review", reviewBlock(rv, rounds)] : []),
   ].join("\n\n");
-  const noChangesNeeded = (!rv || rv.approved) && p.subtasks.length > 0 &&
-    p.subtasks.every((s) => s.summary?.trimEnd().split(/\r?\n/).at(-1) === NO_CHANGES);
-  return { body: body.replaceAll(NO_CHANGES, "").trim(), draft: !!rv && !rv.approved, reviewedHead: rv?.reviewedHead, noChangesNeeded };
+  const noChangesNeeded = (!rv || rv.approved) && reportedNoChange;
+  // A hosted handoff cannot turn an incomplete implementation into a ready PR.
+  if (incomplete.length && rv?.hostedEvidence) rv.hostedEvidence = undefined;
+  const report = body.replaceAll(NO_CHANGES, "").trim();
+  return { body: rv?.hostedEvidence ? "<!-- nona-hosted-evidence -->\n" + report : report,
+    hostedEvidence: rv?.hostedEvidence, draft: incomplete.length > 0 || (!!rv && !rv.approved), reviewedHead: rv?.reviewedHead,
+    reviewFailure: rv && !rv.approved ? reviewBlock(rv, rounds) : undefined, noChangesNeeded };
 }

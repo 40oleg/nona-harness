@@ -7,7 +7,8 @@ import { setTimeout as pause } from "node:timers/promises";
 import type { EventEmitter } from "node:events";
 import { ordinaryResponse, type OrdinaryFixture } from "./ordinary-api.fixture.js";
 
-const directory = mkdtempSync(join(tmpdir(), "nona-release-order-"));
+const tempRoot = realpathSync.native(tmpdir());
+const directory = mkdtempSync(join(tempRoot, "nona-release-order-"));
 process.env.NONA_REPO = "40oleg/release-fixture";
 process.env.NONA_PROVIDER = "codex";
 process.env.NONA_WORK_AHEAD = "0";
@@ -19,6 +20,7 @@ process.env.NONA_AUTO_MERGE = "false";
 process.env.NONA_AUTO_RELEASE = "false";
 process.env.NONA_ADOPT_VERSION_ISSUES = "false";
 process.env.NONA_PREVENT_SLEEP = "false";
+process.env.NONA_DASHBOARD = "false";
 process.env.NONA_PRIORITY = "normal";
 process.env.NONA_MAX_PARALLEL = "1";
 process.env.NONA_CLAIM_LABEL = "blocked";
@@ -57,6 +59,9 @@ type Fixture = {
   metadataError?: string;
   issueMetadata?: Record<number, Record<string, unknown>>;
   recordWorkspace?: boolean;
+  retained?: number[];
+  retryMetadata?: Record<string, unknown>;
+  retryComment?: () => void;
   claimComments?: any[];
   ordinary?: OrdinaryFixture;
   claimEvents?: any[];
@@ -65,9 +70,12 @@ type Fixture = {
   onTerminal?: () => void;
   agentResult?: { ok: boolean; text: string; stop?: string; error?: string };
   pushError?: boolean;
+  unchanged?: boolean;
+  duringPush?: () => Promise<void>;
   terminalError?: boolean;
   duringLabels?: () => void;
   ciAttempts?: number;
+  retryPlan?: boolean;
   remoteHead?: string;
   remoteBase?: string;
   remoteBaseError?: boolean;
@@ -78,11 +86,14 @@ type Fixture = {
   beforeCleanup?: () => void;
   workspaceEvents?: string[];
   afterAgent?: () => void;
-  duringAgent?: (options: { signal: AbortSignal }) => Promise<void>;
+  duringAgent?: (options: { signal: AbortSignal; prompt: string }) => Promise<void>;
   duringPipeline?: (signal: AbortSignal) => Promise<void>;
   ownershipReadError?: boolean;
   beforeMergeBase?: () => void;
   openMembership?: "open-pr" | "malformed";
+  releasePR?: string;
+  approval?: { id: number; login: string; body: string };
+  unauthorized?: boolean;
   wip?: ReturnType<typeof issue>[];
   duringUpdate?: (number: number, expectedHead: string) => Promise<void>;
   duringReconcile?: () => Promise<void>;
@@ -114,6 +125,7 @@ const ilog = { info: (s: string) => logMessages.push(s), warn: (s: string) => lo
 // Mock only external boundaries. The real version selector, dispatcher, PR maintenance and
 // release finalizer run together, without gh, git, a model process or repository mutations.
 mock.module("../src/github.ts", { namedExports: {
+  verifyTargetRepository: async () => {},
   maintenanceAPI: async (...args: string[]) => {
     const comments = fixture.claimComments ??= [];
     const events = fixture.claimEvents ??= [];
@@ -176,9 +188,10 @@ mock.module("../src/github.ts", { namedExports: {
   },
   listTags: async () => { checkError("tags"); return fixture.tags; },
   listMilestones: async (state = "open") => { checkError("milestones"); return fixture.milestones.filter((m) => state === "all" || m.state === state); },
-  issuesInMilestone: async (ms: string | { title: string }) => {
+  issuesInMilestone: async (ms: string | { title: string }, includeOpenPRs = false) => {
     checkError("issues");
-    return fixture.members[typeof ms === "string" ? ms : ms.title] ?? [];
+    const members = fixture.members[typeof ms === "string" ? ms : ms.title] ?? [];
+    return includeOpenPRs && fixture.openMembership === "open-pr" ? [...members, member(919, "Open PR", "OPEN")] : members;
   },
   milestoneHasNoOpenMembers: async (number: number) => {
     fixture.queries.push(`open-member-number:${number}`);
@@ -190,6 +203,7 @@ mock.module("../src/github.ts", { namedExports: {
   releaseForTag: async () => { checkError("release"); return fixture.release; },
   releaseWorkflowRuns: async () => { checkError("workflow"); return fixture.runs; },
   getIssue: async (n: number) => {
+    fixture.queries.push("issue:" + n);
     if (n === fixture.ordinary?.issue.number) return structuredClone(fixture.ordinary.issue);
     return { ...issue(n, fixture.issueVersions?.[n] ?? (n === 286 || n === 369 ? "v0.33.0" : n >= 350 ? "v0.35.0" : "v0.34.0"), n === 341 ? "Release v0.34.0" : "Implementation"), ...fixture.issueMetadata?.[n] };
   },
@@ -200,35 +214,54 @@ mock.module("../src/github.ts", { namedExports: {
   isFailed, isPending: (c: any) => c.status !== "completed", isCancelled: (c: any) => c.conclusion === "cancelled",
   cancelPending: async () => { fixture.actions.push("cancel"); return 1; },
   countPRComments: async () => fixture.ciAttempts ?? 0,
-  mergePR: async (pr: any, _base: string, guard: () => Promise<void>) => { await guard(); fixture.actions.push(`merge:${pr.number}`); },
+  mergePR: async (pr: any, _base: string, guard: () => Promise<void>, version?: string) => {
+    await guard();
+    fixture.queries.push("merge-version:" + version);
+    fixture.actions.push(`merge:${pr.number}`);
+  },
   updateStatus: action("status"), setLabels: action("labels"), commentPR: action("comment-pr"),
   closePR: action("close-pr"), closeIssue: action("close-issue"),
   closeMilestone: async (n: number) => { fixture.actions.push(`close-milestone:${n}`); fixture.milestones.find((m) => m.number === n)!.state = "closed"; },
-  releaseBuildRunning: async () => false, rerunCancelled: async () => 0,
+  releaseBuildRunning: async () => false, rerunCancelled: async (head: string, guard: () => Promise<void>) => {
+    await guard();
+    fixture.actions.push("rerun:" + head);
+    return 1;
+  },
+  failedJobRetryPlan: async () => fixture.retryPlan ? [{ runId: 9, jobIds: [10] }] : [], rerunFailedJobs: async () => 0,
+  priorityBuildRunning: async () => false,
   commitDate: async () => Date.now() - 3_600_000,
   updateBranch: async (number: number, expectedHead: string) => {
     fixture.actions.push(`update-branch:${number}:${expectedHead}`);
     await fixture.duringUpdate?.(number, expectedHead);
   },
   closingMergeCommit: async () => fixture.closingSha === undefined ? sha : fixture.closingSha,
-  verifiedReleaseHead: async () => fixture.noChangeSha ?? null, comment: action("comment"),
+  verifiedReleaseHead: async () => fixture.noChangeSha ?? null,
+  comment: async (...args: any[]) => { fixture.retryComment?.(); await action("comment")(...args); },
+  addLabel: action("adopt"),
   createIssue: async (_title: string, _body: string, _labels: string[], milestone?: string) => {
     fixture.actions.push("create-release"); fixture.createdReleaseMilestone = milestone; fixture.createdReleaseLabels = _labels; return 900;
   },
-  setMilestone: action("move-milestone"),
+  setMilestone: async (n: number, title: string) => {
+    fixture.actions.push("move-milestone:" + n);
+    (fixture.issueMetadata ??= {})[n] = { milestone: fixture.milestones.find(m => m.title === title) };
+  },
   ensureLabels: async () => {}, trustedUsers: async () => new Set(["owner"]), listWip: async () => fixture.wip ?? [],
   ensureIssueMetadata: async (number: number, required: string[], milestone: string, mode: string) => {
     fixture.queries.push(`verify-release-metadata:${number}:${milestone}:${required.join(",")}:${mode}`);
     if (fixture.metadataError) throw new Error(fixture.metadataError);
   },
   readStatus: async (n: number) => { fixture.queries.push(`status:${n}`); return null; },
-  issueMeta: async (n: number) => ({ number: n, author: "owner", assignees: ["another-worker"], labels: ["blocked"], updatedAt: clock - 13 * 3_600_000, isPR: false }),
+  issueMeta: async (n: number) => ({ number: n, title: "Candidate", author: "owner", assignees: ["another-worker"], labels: ["blocked"],
+    updatedAt: clock - 13 * 3_600_000, isPR: false, state: "OPEN", milestone: "v0.34.0", ...fixture.retryMetadata }),
   lastPRActivity: async () => 0,
-  listFreeIssues: async () => fixture.queued, isAuthorized: async () => ({ ok: true, why: "fixture owner" }),
+  listFreeIssues: async () => fixture.queued, isAuthorized: async (i: { number: number }) => {
+    fixture.queries.push("authorize:" + i.number);
+    return { ok: !fixture.unauthorized, why: "fixture owner", approval: fixture.approval };
+  },
   defaultBranch: async () => "main", claim: action("claim"), closeVerified: action("verified"),
   failedChecksLog: async () => "fixture failure", markFailed: action("failed"),
   ciLabels: () => ["full-ci"],
-  findOpenPR: async () => "https://example.test/pr/1",
+  findOpenPR: async () => fixture.releasePR ?? "https://example.test/pr/1",
   addPRLabels: async (url: string) => {
     fixture.actions.push("verify-ci-labels"); fixture.duringLabels?.();
     return { added: false, headSha: fixture.prs.find(p => p.url === url)?.headRefOid };
@@ -236,15 +269,31 @@ mock.module("../src/github.ts", { namedExports: {
   release: async (i: any) => { fixture.actions.push(`release-claim:${i.number}`); },
 } });
 mock.module("../src/git.ts", { namedExports: {
+  assertWorkspaceAvailable: async (n: number) => {
+    if (fixture.retained?.includes(n)) throw new Error("retained worktree for " + n);
+  },
   ensureClone: async () => {}, createWorkspace: async (n: number) => { fixture.workspaceEvents?.push("prepare"); fixture.beforePrepare?.(); await fixture.duringPrepare?.(); if (fixture.recordWorkspace) fixture.actions.push("prepare-workspace"); return { dir: directory, branch: `nona/issue-${n}`, base: "main" }; },
-  workspaceHead: async (ws: any) => ws.branch === `nona/issue-${fixture.ordinary?.issue.number}` ? sha : fixture.prs[0].headRefOid,
+  workspaceHead: async (ws: any) => ws.branch === `nona/issue-${fixture.ordinary?.issue.number}` ? sha :
+    ws.localHead ?? fixture.prs.find(p => p.headRefName === ws.branch).headRefOid,
   workspaceClean: async () => true,
   removeWorkspace: async (_ws: any, _head?: string, guard?: () => Promise<void>) => { fixture.beforeCleanup?.(); await guard?.(); fixture.workspaceEvents?.push("remove"); }, commitsAhead: async () => 0, changedFiles: async () => [], diffStat: async () => "",
-  push: async (_ws: any, guard?: () => Promise<void>) => {
+  push: async (ws: any, guard?: () => Promise<void>) => {
     await guard?.();
     if (fixture.pushError) throw new Error("publication failed");
     fixture.actions.push("push");
-  }, pushProgress: async () => {}, commitAll: async (_ws: any, _message: string, guard?: () => Promise<void>) => { await guard?.(); fixture.workspaceEvents?.push("commit"); },
+    if (ws.localHead) {
+      fixture.prs.find(p => p.headRefName === ws.branch).headRefOid = ws.localHead;
+      fixture.remoteHead = ws.localHead;
+    }
+    await fixture.duringPush?.();
+  }, pushProgress: async () => {},
+  commitAll: async (ws: any, _message: string, guard?: () => Promise<void>) => {
+    await guard?.();
+    if (fixture.unchanged) return false;
+    fixture.workspaceEvents?.push("commit");
+    ws.localHead = "8".repeat(40);
+    return true;
+  },
   stageResolvedConflicts: async () => { fixture.actions.push("stage-resolved-conflicts"); },
   hasConflicts: async () => fixture.prs.some((pr) => pr.mergeable === "CONFLICTING") && !fixture.actions.includes("stage-resolved-conflicts"),
   mergeBaseInto: async () => { fixture.beforeMergeBase?.(); return !fixture.prs.some((pr) => pr.mergeable === "CONFLICTING"); }, remoteTagExists: async () => fixture.tags.includes("v0.34.0"),
@@ -269,6 +318,7 @@ const releases = await import("../src/release.js");
 const { config } = await import("../src/config.js");
 
 beforeEach(() => {
+  config.workAhead = 0;
   liveActivity.clear();
   clock += 60_000;
   fixture = {
@@ -444,6 +494,32 @@ test("evidence reads are shared briefly and an expired success cannot hide an ou
   clock += 15_001;
   assert.equal(await releases.currentVersion(), "v0.34.0");
 });
+test("concurrent release-order guards share one live scan and a later call verifies again", async () => {
+  fixture.milestones[1].state = "closed";
+  const observations: string[] = [];
+  const versions = await Promise.all([
+    releases.currentVersion((version) => observations.push(version!)),
+    releases.currentVersion((version) => observations.push(version!)),
+    releases.currentVersion(),
+  ]);
+  assert.deepEqual(versions, ["v0.35.0", "v0.35.0", "v0.35.0"]);
+  assert.deepEqual(observations, ["v0.35.0", "v0.35.0"]);
+  assert.equal(fixture.queries.filter(q => q === "tags").length, 1);
+  fixture.error = "milestones";
+  await assert.rejects(releases.currentVersion());
+  assert.equal(fixture.queries.filter(q => q === "tags").length, 2);
+  fixture.error = undefined;
+  assert.equal(await releases.currentVersion(), "v0.35.0");
+  assert.equal(fixture.queries.filter(q => q === "tags").length, 3);
+});
+test("advance dispatch window includes only configured following open milestones", async () => {
+  fixture.milestones.push(milestone(36, "v0.36.0"), milestone(37, "v0.37.0", "closed"), milestone(38, "v0.38.0"));
+  assert.deepEqual(await releases.workAheadVersions("v0.34.0"), []);
+  config.workAhead = 2;
+  assert.deepEqual(await releases.workAheadVersions("v0.34.0"), ["v0.35.0", "v0.36.0"]);
+  assert.deepEqual(await releases.workAheadVersions(undefined), []);
+  assert.deepEqual(await releases.workAheadVersions("v0.36.0"), ["v0.38.0"]);
+});
 test("milestone metadata failure cannot select a later issue as fallback", async () => {
   fixture.error = "milestones";
   await assert.rejects(releases.currentVersion(), /unavailable/);
@@ -533,11 +609,26 @@ for (const [name, counts] of [
   });
 }
 
+test("a completed failed workflow is retried while an independent workflow is still pending", async () => {
+  fixture.release = null;
+  fixture.retryPlan = true;
+  const failed = pr(341);
+  fixture.prs = [{ ...failed, statusCheckRollup: [...failed.statusCheckRollup, { name: "independent", status: "in_progress", conclusion: "" }] }];
+  const jobs = await releases.maintainPRs(() => false, ctx);
+  assert.deepEqual(jobs.map(job => [job.issue, job.kind]), [[341, "retry-ci"]]);
+  assert.deepEqual(fixture.actions, []);
+});
+
 test("current CI repair works with auto-merge off and future PRs are preserved", async () => {
   fixture.release = null;
   fixture.prs = [pr(341), pr(351), pr(342, "success")];
-  const jobs = await releases.maintainPRs(() => false, ctx);
+  const observed: [number | undefined, string, string][] = [];
+  const jobs = await releases.maintainPRs(() => false, { ...ctx,
+    observePR: (_pr, issue, state, reason) => observed.push([issue, state, reason]),
+  });
   assert.deepEqual(jobs.map((j) => [j.issue, j.kind]), [[341, "ci-fix"]]);
+  assert.ok(observed.some(([issue, state, reason]) => issue === 341 && state === "queued" && /CI repair/.test(reason)));
+  assert.ok(observed.some(([issue, state, reason]) => issue === 351 && state === "waiting" && /current release/.test(reason)));
   assert.deepEqual(fixture.actions, []);
 });
 
@@ -709,6 +800,7 @@ test("successful CI may auto-merge with skipped checks alongside it", async () =
   fixture.prs = [{ ...pr(343), statusCheckRollup: [{ status: "completed", conclusion: "success" }, { status: "completed", conclusion: "skipped" }] }];
   await releases.maintainPRs(() => false, ctx);
   assert.ok(fixture.actions.includes("merge:1343"));
+  assert.ok(fixture.queries.includes("merge-version:v0.34.0"));
 });
 test("claimed stale current blockers stay in place even when version tending is enabled", async () => {
   config.adoptVersionIssues = true;
@@ -769,7 +861,7 @@ test("real poll repairs current CI with auto-merge off and never dispatches futu
   fixture.metadataError = "created release issue metadata remains unverified";
   fixture.wip = [issue(340, "v0.34.0"), issue(404, "v0.35.0")];
   config.maxParallel = 2; // one free slot remains while current CI is being repaired
-  config.workAhead = 2; // even a runtime mutation cannot bypass the dispatch comparison
+  config.workAhead = 0; // strict default remains available
   logMessages.length = 0;
   fixture.claimComments = [{ id: 1000, body: '<!-- nona-status {"state":"done","note":"historical bytes"} -->', user: { login: "old-worker" } }];
   const history = structuredClone(fixture.claimComments[0]);
@@ -842,15 +934,44 @@ async function until(predicate: () => boolean, message: string) {
   assert.ok(predicate(), message);
 }
 
-test("BEHIND selection queues an API maintenance job without any poll mutations", async () => {
+test("idle controller runs an authorized next-version issue while the current release is incomplete, without closing or merging ahead", async () => {
   fixture.release = null;
-  fixture.prs = [{ ...pr(321, "success"), mergeStateStatus: "BEHIND" }];
-  const jobs = await releases.maintainPRs(() => false, ctx);
-  assert.deepEqual(fixture.actions, [], "poll must never update a branch outside a worker/claim");
-  assert.deepEqual(jobs.map(j => [j.issue, j.kind]), [[321, "update-branch"]]);
-  assert.deepEqual(fixture.claimComments ?? [], []);
+  const limit = config.maxParallel;
+  config.maxParallel = 1; config.workAhead = 1;
+  const later = issue(351, "v0.35.0");
+  fixture.queued = [issue(350, "v0.35.0", "Release v0.35.0"), later];
+  fixture.ordinary = { issue: later, comments: [], events: [] };
+  let ran = false;
+  fixture.duringPipeline = async () => { ran = true; };
+  try {
+    await withController(async () => {});
+    assert.ok(ran, "advance implementation must use the idle slot");
+    assert.equal(fixture.ordinary.issue.state, "OPEN");
+    assert.ok(fixture.ordinary.comments.some(comment => comment.body.includes('"state":"released"')));
+    assert.ok(!fixture.actions.some(action => /^(merge:|tag:|create-release)/.test(action)));
+    assert.ok(!fixture.ordinary.issue.labels.some(label => label.name === "blocked" || label.name === "nona-agent:wip"));
+  } finally { config.maxParallel = limit; }
 });
 
+test("advance repairs respect queue ownership and release pressure and never merge", async () => {
+  const repo = config.repo;
+  try {
+    config.repo = "nona-friends/nona";
+    config.workAhead = 1;
+    config.autoMerge = true;
+    fixture.release = null;
+    const labels = [{name:"nona-agent"},{name:"nona-agent:done"}];
+    fixture.issueMetadata = { 386: {labels}, 387:{labels},388:{labels:[...labels,{name:"blocked"}]},389:{labels} };
+    fixture.prs = [pr(386,"cancelled"),pr(387,"success"),pr(388),pr(389),pr(390)];
+    const jobs = await releases.maintainPRs(()=>false,ctx);
+    assert.deepEqual(jobs.map(j=>[j.issue,j.kind,j.ahead]),[[386,"retry-ci",true],[389,"ci-fix",true]]);
+    fixture.prs.push({...pr(335),statusCheckRollup:[{status:"queued",conclusion:""}]});
+    let pressure = false;
+    assert.deepEqual(await releases.maintainPRs(()=>false,{...ctx,onPressure:()=>{pressure=true;}}),[]);
+    assert.equal(pressure,true);
+    assert.deepEqual(fixture.actions,[]);
+  } finally { config.repo = repo; }
+});
 test("Nona coalesces sibling updates but keeps CI repair and existing holds", async () => {
   const repo = config.repo;
   try {
@@ -876,6 +997,24 @@ test("Nona coalesces sibling updates but keeps CI repair and existing holds", as
   } finally {
     config.repo = repo;
   }
+});
+
+test("BEHIND selection queues an API maintenance job without any poll mutations", async () => {
+  fixture.release = null;
+  fixture.prs = [{ ...pr(321, "success"), mergeStateStatus: "BEHIND" }];
+  const jobs = await releases.maintainPRs(() => false, ctx);
+  assert.deepEqual(fixture.actions, [], "poll must never update a branch outside a worker/claim");
+  assert.deepEqual(jobs.map(j => [j.issue, j.kind]), [[321, "update-branch"]]);
+  assert.deepEqual(fixture.claimComments ?? [], []);
+});
+
+test("known behind PRs refresh even if checks for their previous integration are pending", async () => {
+  fixture.release = null;
+  fixture.prs = [{ ...pr(321, "success"), mergeStateStatus: "BEHIND",
+    statusCheckRollup: [{ name: "old integration", status: "in_progress" }] }];
+  const jobs = await releases.maintainPRs(() => false, ctx);
+  assert.deepEqual(jobs.map(j => [j.issue, j.kind]), [[321, "update-branch"]]);
+  assert.deepEqual(fixture.actions, []);
 });
 
 test("BEHIND actual controller with a full pool performs no API write or claim", async () => {
@@ -933,7 +1072,7 @@ test("BEHIND actual scheduler reserves one slot through pending reconciliation a
   try {
     await withController(async refresh => {
       await until(() => dispatched, "owned API dispatched by real worker");
-      assert.equal(liveActivity.get(323)?.phase, "update-branch");
+      assert.equal(liveActivity.get(323)?.phase, "updating branch");
       assert.equal(fixture.claimComments!.length, 3, "second queued job cannot acquire the full slot");
       refresh();
       await pause(5);
@@ -961,7 +1100,7 @@ test("BEHIND actual main heartbeat has maintenance activity during claim acquisi
   try {
     await withController(async refresh => {
       await until(() => acquiring, "acquisition paused");
-      assert.equal(liveActivity.get(325)?.phase, "update-branch");
+      assert.equal(liveActivity.get(325)?.phase, "acquiring claim");
       refresh(); await pause(5);
       assert.ok(!fixture.actions.includes("status:325"));
       resume();
@@ -1202,7 +1341,7 @@ test("maintenance acquisition and queued terminal heartbeats never abort or revi
 
 test.after(() => {
   now.mock.restore();
-  assert.ok(resolve(directory).startsWith(resolve(tmpdir()) + sep + "nona-release-order-"));
+  assert.ok(resolve(directory).startsWith(tempRoot + sep + "nona-release-order-"));
   assert.equal(realpathSync(directory).toLowerCase(), resolve(directory).toLowerCase());
   const check = (path: string) => {
     assert.equal(lstatSync(path).isSymbolicLink(), false);
@@ -1447,5 +1586,274 @@ for (const kind of ["advanced", "removed", "malformed", "unknown read"] as const
     assert.ok(!fixture.actions.includes("push"));
     assert.ok(stillClaimed());
     assert.match(fixture.claimComments!.at(-1)!.body, /"state":"working"/);
+  });
+}
+
+for (const kind of ["ci-fix", "conflicts"] as const) {
+  test(kind + " agents receive the same checkout and publication restrictions", async () => {
+    observedMaintenance(kind);
+    const [job] = await releases.maintainPRs(() => false, ctx);
+    let instructions = "";
+    fixture.duringAgent = async ({ prompt }) => { instructions = prompt; };
+    await job.run();
+    assert.match(instructions, /never read, list, write or execute files outside this worktree/i);
+    assert.match(instructions, /do not stage, commit, push/i);
+  });
+}
+
+test("an ordinary heartbeat stops only the worker whose claim was handed off", async () => {
+  fixture.release = null;
+  fixture.prs = [pr(319)];
+  fixture.queued = [issue(320, "v0.34.0")];
+  fixture.ordinary = { issue: fixture.queued[0], comments: [], events: [] };
+  config.maxParallel = 2;
+  let worker: AbortSignal | undefined, maintenance: AbortSignal | undefined;
+  let resume!: () => void;
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  fixture.duringAgent = async ({ signal }) => { maintenance = signal; await gate; };
+  fixture.duringPipeline = async signal => { worker = signal; await gate; };
+  try {
+    await withController(async refresh => {
+      await until(() => !!worker && !!maintenance, "both workers started");
+      const claim = fixture.ordinary!;
+      claim.comments.at(-1)!.body += " claimed by another worker";
+      const foreign = structuredClone(claim.comments);
+      refresh();
+      await until(() => logMessages.some(m => m.includes("status update failed")), "ordinary heartbeat rejected");
+      assert.equal(worker!.aborted, true);
+      assert.equal(maintenance!.aborted, false);
+      assert.deepEqual(claim.comments, foreign);
+      resume();
+    });
+    assert.ok(fixture.ordinary.issue.labels.some(l => l.name === "blocked"));
+    assert.equal(fixture.ordinary.issue.state, "OPEN");
+    assert.ok(fixture.actions.includes("push"));
+  } finally { resume(); }
+});
+
+test("overlapping timer ticks coalesce per worker without blocking other work", async () => {
+  fixture.release = null;
+  fixture.queued = [issue(322, "v0.34.0")];
+  fixture.ordinary = { issue: fixture.queued[0], comments: [], events: [] };
+  let running = false, finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  fixture.duringPipeline = async () => { running = true; await gate; };
+  try {
+    await withController(async refresh => {
+      await until(() => running, "ordinary worker started");
+      refresh(); refresh(); refresh();
+      await until(() => fixture.actions.includes("status:322"), "heartbeat happened");
+      finish();
+    });
+    assert.equal(fixture.actions.filter(a => a === "status:322").length, 1);
+    assert.equal(fixture.ordinary.issue.state, "CLOSED");
+  } finally { finish(); }
+});
+
+test("one idle poll shares release selection and avoids authorization traffic for future versions", async () => {
+  fixture.release = null;
+  fixture.queued = Array.from({length: 100}, (_, n) => issue(600 + n, "v0.35.0"));
+  await withController(async () => {});
+  assert.equal(fixture.queries.filter(q => q === "milestones").length, 1);
+  assert.equal(fixture.queries.filter(q => q.startsWith("authorize:")).length, 0);
+  assert.deepEqual(fixture.actions, []);
+});
+
+test("a cold current PR needs just one live issue lookup for selection", async () => {
+  fixture.release = null;
+  fixture.prs = [pr(291)];
+  assert.equal((await releases.maintainPRs(() => false, ctx)).length, 1);
+  assert.equal(fixture.queries.filter(q => q === "issue:291").length, 1);
+});
+
+test("maintenance without a distinct claim label cannot consume the only worker slot", async () => {
+  const original = config.claimLabel;
+  try {
+    config.claimLabel = "";
+    fixture.release = null;
+    fixture.prs = [pr(292), {...pr(293), mergeable: "CONFLICTING"}, {...pr(294, "success"), mergeStateStatus: "BEHIND"}];
+    assert.deepEqual(await releases.maintainPRs(() => false, ctx), []);
+    assert.deepEqual(fixture.actions, []);
+  } finally { config.claimLabel = original; }
+});
+
+test("a retained worktree cannot starve other repairs or require a repeated maintenance claim", async () => {
+  fixture.release = null;
+  fixture.prs = [pr(295), {...pr(296), mergeable: "CONFLICTING"}, pr(297),
+    {...pr(298, "success"), mergeStateStatus: "BEHIND"}];
+  fixture.retained = [295, 296, 298];
+  logMessages.length = 0;
+  for (let poll = 0; poll < 2; poll++) {
+    const jobs = await releases.maintainPRs(() => false, ctx);
+    assert.deepEqual(jobs.map(j => j.issue), [297, 298], "API updates do not use a worktree");
+  }
+  assert.equal(logMessages.filter(s => s.includes("retained worktree for 295")).length, 1);
+  assert.equal(fixture.actions.length, 0);
+  fixture.retained = [];
+  const jobs = await releases.maintainPRs(() => false, ctx);
+  assert.deepEqual(jobs.map(j => j.issue), [295, 296, 297, 298]);
+});
+
+test("new work cannot be assigned to an open but already tagged milestone", async () => {
+  fixture.members["v0.34.0"] = [member(111)];
+  const queued = { ...issue(344, "v0.34.0"), milestone: null };
+  fixture.issueMetadata = {344: {milestone: null}};
+  assert.equal(await releases.ensureMilestone(queued, ilog), "v0.35.0");
+  assert.equal(fixture.queries.filter(s => s === "issues").length, 1);
+});
+
+test("a release issue is not created while the milestone still has an open PR", async () => {
+  fixture.tags = ["v0.33.0"];
+  fixture.members["v0.34.0"] = [member(222)];
+  fixture.openMembership = "open-pr";
+  await releases.manageReleases("main");
+  assert.deepEqual(fixture.actions, []);
+});
+
+test("a closed issue with a pending claim blocks both tagging and advancement", async () => {
+  fixture.members["v0.34.0"][0].labels.push({name:"nona-agent:wip"});
+  fixture.milestones[1].state = "closed";
+  assert.equal(await releases.currentVersion(), "v0.34.0");
+  fixture.tags = ["v0.33.0"];
+  await releases.manageReleases("main");
+  assert.deepEqual(fixture.actions, []);
+});
+
+test("a malformed issue state is never treated as proof of completion", async () => {
+  fixture.members["v0.34.0"][0].state = "unknown";
+  fixture.milestones[1].state = "closed";
+  assert.equal(await releases.currentVersion(), "v0.34.0");
+  fixture.tags = ["v0.33.0"];
+  await releases.manageReleases("main");
+  assert.deepEqual(fixture.actions, []);
+});
+
+test("the release gate waits until a closed blocker's worker releases the claim", async () => {
+  fixture.members["v0.34.0"].push({ ...member(300), labels: [{name:"blocked"}] });
+  assert.equal(await releases.releaseGate(issue(341, "v0.34.0", "Release v0.34.0"), ilog), false);
+});
+
+test("an existing release issue waits for open milestone PRs before dispatch", async () => {
+  fixture.openMembership = "open-pr";
+  let reason = "";
+  assert.equal(await releases.releaseGate(issue(341, "v0.34.0", "Release v0.34.0"), ilog, s => { reason = s; }), false);
+  assert.match(reason, /#919/);
+  assert.ok(!fixture.queries.some(q => q.startsWith("verify-release-metadata:")));
+  fixture.releasePR = "https://github.com/40oleg/release-fixture/pull/919";
+  assert.equal(await releases.releaseGate(issue(341, "v0.34.0", "Release v0.34.0"), ilog), true,
+    "an existing release PR for this very issue does not block resuming it");
+});
+
+test("inactive approval prevents scheduling, and withdrawal during maintenance stops publication", async () => {
+  observedMaintenance();
+  fixture.unauthorized = true;
+  assert.deepEqual(await releases.maintainPRs(() => false, ctx), []);
+  fixture.unauthorized = false;
+  const approval = fixture.approval = { id: 71, login: "owner", body: "/nona approve" };
+  fixture.claimComments = [{ id: approval.id, user: { login: approval.login }, body: approval.body }];
+  fixture.afterAgent = () => { fixture.claimComments![0].body = "withdrawn"; };
+  const [job] = await releases.maintainPRs(() => false, ctx);
+  await assert.rejects(job.run(), /approval changed/);
+  assert.ok(stillClaimed());
+  assert.ok(!fixture.actions.includes("push"));
+});
+
+test("a retained repair is reported as blocked instead of remaining queued on the dashboard", async () => {
+  fixture.prs = [pr(277)];
+  fixture.retained = [277];
+  const states: string[] = [];
+  const jobs = await releases.maintainPRs(() => false, { ...ctx, observePR: (_pr, _n, state) => states.push(state) });
+  assert.deepEqual(jobs, []);
+  assert.equal(states.at(-1), "blocked");
+});
+
+test("cancelled CI uses a fresh maintenance claim, without needing a workspace or dispatching in the poll", async () => {
+  fixture.release = null;
+  fixture.prs = [pr(289, "cancelled")];
+  fixture.retained = [289];
+  fixture.recordWorkspace = true;
+  const [job] = await releases.maintainPRs(() => false, ctx);
+  assert.deepEqual(fixture.actions, []);
+  assert.equal(job.kind, "retry-ci");
+  await job.run();
+  assert.deepEqual(fixture.actions, ["maintenance-claim", "rerun:" + fixture.prs[0].headRefOid]);
+  assert.deepEqual(fixture.issueMetadata![289].labels, [{ name: "nona-agent" }]);
+});
+
+test("a CI repair without a new commit does not claim a successful publication or start a push loop", async () => {
+  observedMaintenance();
+  fixture.unchanged = true;
+  const [job] = await releases.maintainPRs(() => false, ctx);
+  await assert.rejects(job.run(), /no new commit/i);
+  assert.ok(!fixture.actions.includes("push"));
+  assert.match(fixture.claimComments!.at(-1)!.body, /"state":"failed"/);
+  assert.equal(stillClaimed(), false);
+  assert.ok(!fixture.workspaceEvents!.includes("remove"));
+});
+
+test("an owned heartbeat during push waits for the controller to verify its new commit", async () => {
+  observedMaintenance();
+  const [job] = await releases.maintainPRs(() => false, ctx);
+  let heartbeat: Promise<void> | undefined, failure: unknown;
+  fixture.duringPush = async () => {
+    heartbeat = job.heartbeat("publishing").catch(error => { failure = error; });
+    // Let a non-serialized heartbeat observe the new remote while push is still returning.
+    await pause(0);
+  };
+  await job.run();
+  assert.ok(heartbeat);
+  await heartbeat;
+  assert.equal(failure, undefined);
+  assert.match(fixture.claimComments!.at(-1)!.body, /"state":"done"/);
+  assert.equal(stillClaimed(), false);
+});
+
+function pendingRetry() {
+  config.adoptVersionIssues = true;
+  fixture.members["v0.34.0"].push({ ...member(340, "Retry candidate", "OPEN"),
+    labels: [{ name: "nona-agent:failed" }, { name: "nona-agent" }] });
+  fixture.retryMetadata = { assignees: [], labels: ["nona-agent", "nona-agent:failed"] };
+}
+
+for (const label of ["nona-agent:wip", "nona-agent:done", "blocked"]) {
+  test("version retries respect the live " + label + " state", async () => {
+    pendingRetry();
+    fixture.retryMetadata!.labels = ["nona-agent", "nona-agent:failed", label];
+    await releases.tendCurrentVersion("v0.34.0");
+    assert.deepEqual(fixture.actions, []);
+  });
+}
+
+test("version retries keep the failed label and retry budget when a workspace needs an operator", async () => {
+  pendingRetry();
+  fixture.retained = [340];
+  await releases.tendCurrentVersion("v0.34.0");
+  assert.equal(fixture.actions.length, 0);
+  fixture.retained = [];
+  await releases.tendCurrentVersion("v0.34.0");
+  assert.deepEqual(fixture.actions.map(s => s.split(":")[0]), ["comment", "labels"]);
+});
+
+test("version retries do not clear a failure if the issue moved during the retry comment", async () => {
+  pendingRetry();
+  fixture.retryComment = () => { fixture.retryMetadata!.milestone = "v0.35.0"; };
+  await releases.tendCurrentVersion("v0.34.0");
+  assert.ok(!fixture.actions.includes("labels:340"));
+});
+
+test("a missing retry receipt cannot cause uncounted retries", async () => {
+  pendingRetry();
+  fixture.retryComment = () => { throw new Error("HTTP 503"); };
+  await assert.rejects(releases.tendCurrentVersion("v0.34.0"), /503/);
+  assert.deepEqual(fixture.actions, []);
+});
+
+for (const status of [{ state: "CLOSED" }, { milestone: "v0.35.0" }, { labels: ["nona-agent:wip"] }]) {
+  test("automatic adoption respects live metadata " + JSON.stringify(status), async () => {
+    config.adoptVersionIssues = true;
+    fixture.members["v0.34.0"].push(member(340, "Candidate", "OPEN"));
+    fixture.retryMetadata = { assignees: [], labels: [], ...status };
+    await releases.tendCurrentVersion("v0.34.0");
+    assert.deepEqual(fixture.actions, []);
   });
 }

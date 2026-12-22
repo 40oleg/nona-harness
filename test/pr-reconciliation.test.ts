@@ -54,6 +54,14 @@ test("a resumed PR becomes draft, inherits type and milestone and keeps owner la
   await github.finishPR(url, issue, branch, "main", "new report", ["full-ci"], false, head);
   assert.equal(pr.isDraft, false);
 });
+test("hosted evidence drafts cannot close issues from generated text", async () => {
+  const body = "<!-- nona-hosted-evidence -->\nFixes #3 and resolves #1";
+  await github.stagePR(url, issue, branch, "main", body, ["full-ci"]);
+  assert.equal(pr.body, "Related to #1\n\n<!-- nona-hosted-evidence -->\nRelated to #3 and Related to #1");
+  assert.equal(pr.isDraft,true);
+  rows = [pr];
+  assert.equal((await github.listHarnessPRs("main"))[0].evidencePending,true);
+});
 test("missing metadata read-back or a changed remote head prevents readiness", async () => {
   ignorePatch = true;
   await assert.rejects(github.stagePR(url, issue, branch, "main", "new report", []));
@@ -98,5 +106,6 @@ test("Nona accepts only the completed integration check for the current main rev
   assert.equal(state({...gate, status: "QUEUED"}), "unverified");
   assert.equal(state(gate, {...gate, conclusion: "SKIPPED"}), "unverified");
   assert.equal(state(gate, {...gate, conclusion: "FAILURE"}), "unverified");
+  assert.equal(state({...gate, conclusion: "SKIPPED"}, gate), "unverified");
   assert.equal(github.integrationState({baseRefName: "nona/issue-2", baseRefOid: base, statusCheckRollup: [gate]}), "unverified");
 });

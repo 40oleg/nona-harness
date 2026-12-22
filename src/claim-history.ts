@@ -12,7 +12,7 @@ export async function claimHistory(issue: number, watched: string[], ownId: numb
     if (!Array.isArray(pages) || !pages.length || !pages.every(Array.isArray)) fail("unavailable paginated ownership metadata");
     return pages.flat();
   }
-  const comments = await list("comments") as ClaimComment[];
+  const [comments, all] = await Promise.all([list("comments") as Promise<ClaimComment[]>, list("events")]);
   if (!comments.every(c => positiveId(c?.id) && typeof c.body === "string" && typeof c.user?.login === "string" && c.user.login) ||
       new Set(comments.map(c => c.id)).size !== comments.length) fail("unknown claim comment metadata");
   for (const c of comments) {
@@ -24,7 +24,6 @@ export async function claimHistory(issue: number, watched: string[], ownId: numb
       if (!["done", "failed", "released"].includes(String(state))) fail("active or unknown foreign claim comment");
     }
   }
-  const all = await list("events");
   if (!all.every(e => positiveId(e?.id) && typeof e.event === "string")) fail("unknown issue event metadata");
   const events = all.filter(e => ["labeled", "unlabeled"].includes(e.event)).filter(e => {
     if (typeof e.label?.name !== "string") fail("unknown label event metadata");

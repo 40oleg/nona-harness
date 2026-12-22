@@ -1,0 +1,205 @@
+import assert from "node:assert/strict";
+import { request } from "node:http";
+import { test } from "node:test";
+import { Dashboard, type DashboardOptions, type InventoryTask } from "../src/dashboard.js";
+
+const task = (number: number, labels: string[] = [], kind: InventoryTask["kind"] = "issue"): InventoryTask =>
+  ({ number, title: "Task " + number, kind, labels, assignees: [], milestone: "v0.39.0" });
+const now = Date.now();
+
+const options = (): DashboardOptions => ({
+  repo: "owner/repo", label: "queue", claimLabel: "blocked", pollIntervalSec: 60,
+  inventory: async () => [task(1, ["queue"]), task(2, [], "pr")],
+  runtime: () => ({
+    mode: "codex", phase: "running", maxParallel: 1, running: [], workers: [],
+    done: 0, failed: 0, pausedUntil: 0, nextPollAt: 0, lastPoll: "",
+  }),
+});
+
+test("invalid GitHub inventory retains the last valid rows without exposing extra fields", async () => {
+  let rows = [{ ...task(1), body: "private issue body" }];
+  const dashboard = new Dashboard({ ...options(), inventory: async () => rows });
+  await dashboard.refresh();
+  assert.doesNotMatch(JSON.stringify(dashboard.snapshot()), /private issue body/);
+  rows = [rows[0], rows[0]];
+  await dashboard.refresh();
+  assert.equal(dashboard.snapshot().inventoryStale, true);
+  assert.equal(dashboard.snapshot().tasks.length, 1);
+});
+
+test("fresh inventory cannot renew an expired decision or its CI credit", async t => {
+  let time = now;
+  t.mock.method(Date, "now", () => time);
+  const dashboard = new Dashboard(options());
+  dashboard.current("v0.39.0", undefined, {
+    number: 34, version: "v0.39.0", closed: false, members: [
+      { number: 1, title: "Open", labels: [], release: false, state: "OPEN" },
+    ],
+  });
+  dashboard.observe("issue", 1, "queued", "Waiting for worker");
+  dashboard.observe("pr", 2, "ready", "Green", {
+    issue: 1, total: 2, passed: 2, pending: 0, failed: 0, failedNames: [], verified: true,
+  });
+  await dashboard.refresh();
+  assert.equal(dashboard.snapshot().readiness?.issues[0].validation, 1);
+  time += 181_000;
+  await dashboard.refresh();
+  const snapshot = dashboard.snapshot();
+  assert.equal(snapshot.inventoryStale, false);
+  assert.deepEqual(snapshot.tasks.map(row => row.state), ["unknown", "unknown"]);
+  assert.equal(snapshot.tasks[1].checks, null);
+  assert.equal(snapshot.readiness?.issues[0].validation, 0);
+});
+
+test("foreign browsers are denied and a snapshot exception cannot terminate the controller", async () => {
+  const settings = options();
+  let fail = true;
+  const dashboard = new Dashboard({ ...settings, runtime: () => {
+    if (fail) throw new Error("private diagnostics");
+    return settings.runtime();
+  } });
+  const url = await dashboard.start(0);
+  try {
+    const api = url + "/api/status";
+    assert.equal((await fetch(api, { headers: { Origin: "https://foreign.example" } })).status, 403);
+    const unavailable = await fetch(api);
+    assert.equal(unavailable.status, 503);
+    assert.doesNotMatch(await unavailable.text(), /private/);
+    fail = false;
+    const ok = await fetch(api, { headers: { Origin: url } });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get("cross-origin-resource-policy"), "same-origin");
+    assert.equal(ok.headers.get("referrer-policy"), "no-referrer");
+  } finally {
+    await dashboard.close();
+  }
+});
+
+test("dashboard reports actual worker slots, decisions and CI; failed reads retain stale inventory", async () => {
+  const tasks = [task(1), task(2, ["blocked"]), task(3, ["nona-agent"]), task(4, [], "pr"),
+    { ...task(5, ["nona-agent"]), milestone: "v0.40.0" }];
+  let offline = false;
+  let reads = 0;
+  let running = [1];
+  const dashboard = new Dashboard({
+    repo: "nona-friends/nona", label: "nona-agent", claimLabel: "blocked", pollIntervalSec: 60,
+    inventory: async () => {
+      reads++;
+      if (offline) throw new Error("private auth diagnostic");
+      return tasks;
+    },
+    runtime: () => ({
+      mode: "codex", phase: "running", maxParallel: 3, running,
+      modelRouting: [{ difficulty: "Complex", requested: "gpt-6.3-astra", effective: "gpt-6-astra" }],
+      workers: [{ issue: 1, phase: "review", model: "opus", startedAt: now, phaseStartedAt: now,
+        lastEventAt: now, lastEvent: "private agent command", costUsd: 0 }],
+      done: 1, failed: 0, pausedUntil: 0, nextPollAt: now + 60_000, lastPoll: "1 free issue(s)",
+    }),
+  });
+  dashboard.current("v0.39.0", "Release pending");
+  dashboard.observe("issue", 3, "queued", "Eligible; awaiting a worker slot");
+  dashboard.observe("pr", 4, "waiting", "Hosted CI is queued or running",
+    { issue: 3, total: 5, passed: 2, pending: 2, failed: 1, failedNames: ["Windows checks"] });
+  const url = await dashboard.start(0);
+  try {
+    await Promise.all([dashboard.refresh(), dashboard.refresh()]);
+    assert.equal(reads, 1);
+    const response = await fetch(url + "/api/status");
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const raw = await response.text();
+    assert.doesNotMatch(raw, /private agent command/);
+    const snapshot = JSON.parse(raw);
+    assert.equal(snapshot.running, 1);
+    assert.equal(snapshot.maxParallel, 3);
+    assert.equal(snapshot.workers[0].phase, "review");
+    assert.equal(snapshot.workers[0].milestone, "v0.39.0");
+    assert.equal(snapshot.workers[0].activityKind, "—");
+    assert.deepEqual(snapshot.modelRouting, [{ difficulty: "Complex", requested: "gpt-6.3-astra", effective: "gpt-6-astra" }]);
+    assert.equal(snapshot.releaseReason, "Release pending");
+    assert.deepEqual(snapshot.tasks.map((t: any) => t.state), ["running", "blocked", "queued", "waiting", "waiting"]);
+    assert.equal(snapshot.tasks[3].checks.failedNames[0], "Windows checks");
+    assert.match(snapshot.tasks[4].reason, /v0\.39\.0/);
+    const html = await (await fetch(url)).text();
+    assert.match(html, /Local workers/);
+    assert.ok(html.indexOf('id="workers"') < html.indexOf('id="readinessPercent"'));
+    assert.match(html, /Available models in the ChatGPT app/);
+    assert.equal((await fetch(url + "/api/status", { method: "POST" })).status, 405);
+    const forbidden = await new Promise<number | undefined>((resolve, reject) => {
+      const req = request(url + "/api/status", { headers: { Host: "foreign.example" } }, res => {
+        res.resume(); resolve(res.statusCode);
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(forbidden, 403);
+    assert.equal(reads, 1, "HTTP requests must not query GitHub");
+    offline = true;
+    running = [];
+    await dashboard.refresh();
+    const stale = dashboard.snapshot();
+    assert.equal(stale.running, 0);
+    assert.equal(stale.inventoryStale, true);
+    assert.equal(stale.inventoryAt, snapshot.inventoryAt);
+    assert.equal(stale.tasks.length, 5);
+    assert.doesNotMatch(JSON.stringify(stale), /private auth diagnostic/);
+  } finally {
+    await dashboard.close();
+  }
+  await assert.rejects(fetch(url + "/api/status"));
+});
+
+test("each advance milestone has independent weighted readiness and stale scope evidence", async () => {
+  const current = { number: 34, version: "v0.39.0", closed: false, members: [
+    { number: 1, title: "Current implementation", state: "CLOSED" as const, labels: [], release: false },
+  ] };
+  const next = { number: 35, version: "v0.40.0", closed: false, members: [
+    { number: 2, title: "Future implementation", state: "OPEN" as const, labels: ["complex"], release: false },
+    { number: 3, title: "Cancelled", state: "CLOSED" as const, stateReason: "not_planned", labels: [], release: false },
+  ] };
+  const later = { number: 36, version: "v0.41.0", closed: false, members: [
+    { number: 4, title: "Closed task", state: "CLOSED" as const, labels: [], release: false },
+    { number: 5, title: "Open task", state: "OPEN" as const, labels: [], release: false },
+  ] };
+  let missing = false;
+  let reads = 0;
+  const dashboard = new Dashboard({
+    repo: "nona-friends/nona", label: "nona-agent", claimLabel: "blocked", pollIntervalSec: 60,
+    inventory: async () => [task(1), { ...task(2), milestone: next.version }, { ...task(5), milestone: later.version },
+      { ...task(10, [], "pr"), milestone: later.version }],
+    runtime: () => ({
+      mode: "codex", phase: "running", maxParallel: 3, running: [2],
+      workers: [{ issue: 2, phase: "impl 2/3", model: "opus", startedAt: now, phaseStartedAt: now,
+        lastEventAt: now, lastEvent: "", costUsd: 0 }],
+      done: 0, failed: 0, pausedUntil: 0, nextPollAt: now + 60_000, lastPoll: "Advance",
+    }),
+    advanceScopes: async versions => {
+      reads++;
+      return [next, later].filter(scope => versions.includes(scope.version) && (!missing || scope.version === later.version));
+    },
+  });
+  dashboard.current(current.version, "Current release", current);
+  dashboard.workAhead([next.version, later.version]);
+  dashboard.observe("pr", 10, "waiting", "Future merge held", { issue: 5, total: 10, passed: 7, pending: 3, failed: 0, failedNames: [] });
+  await Promise.all([dashboard.refresh(), dashboard.refresh()]);
+  const snapshot = dashboard.snapshot();
+  assert.equal(reads, 1, "coalesced scope refresh");
+  assert.deepEqual(snapshot.releases.map(r => r.version), [current.version, next.version, later.version]);
+  assert.equal(snapshot.releases[0].readiness?.percent, 80);
+  assert.equal(snapshot.releases[1].workerCount, 1);
+  assert.equal(snapshot.releases[1].readiness?.excluded, 1);
+  assert.ok((snapshot.releases[1].readiness?.percent ?? 0) > 0);
+  assert.equal(snapshot.releases[1].readiness?.benchmarkRun, null);
+  assert.equal(snapshot.releases[2].readiness?.issues.find(issue => issue.number === 5)?.validation, 0.7);
+  assert.ok(snapshot.releases[2].readiness!.percent < 80);
+  missing = true;
+  await dashboard.refresh();
+  const stale = dashboard.snapshot().releases;
+  assert.equal(stale[1].scopeError, true);
+  assert.equal(stale[1].scopeStale, true);
+  assert.equal(stale[1].readiness?.percent, snapshot.releases[1].readiness?.percent);
+  assert.equal(stale[2].scopeError, false);
+  dashboard.workAhead([later.version]);
+  await dashboard.refresh();
+  assert.deepEqual(dashboard.snapshot().releases.map(r => r.version), [current.version, later.version]);
+});

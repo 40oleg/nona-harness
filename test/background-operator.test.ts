@@ -46,6 +46,23 @@ test("the log follower uses the same .env work directory and honors an environme
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+test("operator status and stop still find the configured logs when the repository name becomes invalid", () => {
+  const root = checkout();
+  try {
+    for (const action of ["status", "stop", "start"]) {
+      const result = spawnSync(process.execPath, ["--import", "tsx", "scripts/background-config.mjs", action],
+        { cwd: root, env: { ...env, NONA_REPO: "bad/owner/name" }, encoding: "utf8", timeout: 5000 });
+      if (action === "start") {
+        assert.notEqual(result.status, 0);
+        assert.match(result.stderr, /NONA_REPO/);
+      } else {
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(JSON.parse(result.stdout).workDir, join(root, "operator-data"));
+      }
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("background status finds the operator log configured only in .env", { skip: process.platform !== "win32" }, () => {
   const root = checkout();
   try {

@@ -39,7 +39,7 @@ export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<Agen
       cwd: o.cwd, env: process.env, stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true, detached: process.platform !== "win32",
     });
-    let completed = false, protocolError = "", failure = "", stderr = "", lastMessage = "";
+    let inTurn = false, protocolError = "", failure = "", stderr = "", lastMessage = "";
     let spawnError: Error | undefined;
     child.stderr.on("data", (data) => { stderr = (stderr + data).slice(-2000); });
     child.stdin.on("error", (error: NodeJS.ErrnoException) => {
@@ -54,9 +54,14 @@ export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<Agen
         protocolError ||= "Invalid Codex JSON protocol event";
         return;
       }
-      if (message.type === "turn.started") result.turns++;
-      else if (message.type === "turn.completed") {
-        completed = true;
+      if (message.type === "turn.started") {
+        if (inTurn) protocolError ||= "Invalid Codex protocol: overlapping turns";
+        inTurn = true;
+        lastMessage = "";
+        result.turns++;
+      } else if (message.type === "turn.completed") {
+        if (!inTurn) protocolError ||= "Invalid Codex protocol: completion without a turn";
+        inTurn = false;
         if (message.usage && typeof message.usage === "object")
           result.usage = Object.fromEntries(Object.entries(message.usage)
             .filter((entry): entry is [string, number] =>
@@ -66,7 +71,8 @@ export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<Agen
           : typeof message.message === "string" ? message.message : "";
         failure ||= text.trim() || "Codex turn failed";
       } else if (message.type === "item.completed" && message.item?.type === "agent_message") {
-        if (typeof message.item.text === "string") lastMessage = message.item.text;
+        if (!inTurn || typeof message.item.text !== "string") protocolError ||= "Invalid Codex protocol: unexpected agent message";
+        else lastMessage = message.item.text;
       }
       const event = String(message.item?.type ?? message.type ?? "event");
       touch(o.issue, o.label + ": " + event);
@@ -102,8 +108,8 @@ export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<Agen
       result.text = "Codex exited with code " + code + (exitSignal ? " (" + exitSignal + ")" : "")
         + (stderr.trim() ? ": " + stderr.trim() : "");
       classify(result, result.text);
-    } else if (protocolError || !completed) {
-      result.text = protocolError || "Incomplete Codex protocol: no completed turn";
+    } else if (protocolError || !result.turns || inTurn || !finalMessage.trim()) {
+      result.text = protocolError || "Incomplete Codex protocol: missing completed turn or final answer";
       result.error = "protocol_error";
     } else {
       result.ok = true;

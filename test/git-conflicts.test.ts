@@ -90,3 +90,24 @@ test("host refuses conflict markers in an untracked resolution file before chang
     assert.equal(await hasConflicts(f.ws), true);
   } finally { f.cleanup(); }
 });
+
+test("a valid untracked resolution with a leading space is checked by its exact path", async () => {
+  const f = fixture();
+  try {
+    writeFileSync(join(f.dir, "CHANGELOG.md"), "resolved\n");
+    writeFileSync(join(f.dir, " new resolution.txt"), "extra\n");
+    await stageResolvedConflicts(f.ws);
+    assert.equal(f.git("show", ": new resolution.txt"), "extra");
+  } finally { f.cleanup(); }
+});
+
+test("a host commit still captures a new file when Git hides untracked files", async () => {
+  const f = fixture();
+  try {
+    f.git("merge", "--abort");
+    f.git("config", "status.showUntrackedFiles", "no");
+    writeFileSync(join(f.dir, "solution.ts"), "export const ok = true;\n");
+    assert.equal(await commitAll(f.ws, "solution"), true);
+    assert.equal(f.git("show", "HEAD:solution.ts"), "export const ok = true;");
+  } finally { f.cleanup(); }
+});

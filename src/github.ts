@@ -1,6 +1,9 @@
 import { isNonaTarget } from "./nona-target.js";
+import { nonaRepository, nonaRepositoryId } from "../scripts/repository-target.mjs";
 import { config, labels } from "./config.js";
 import { sh } from "./sh.js";
+import { readChecks } from "./throughput.js";
+import type { InventoryTask } from "./dashboard.js";
 
 export interface Issue {
   number: number;
@@ -24,8 +27,18 @@ export async function maintenanceAPI(...args: string[]): Promise<any> {
   return JSON.parse(await gh("api", ...args));
 }
 
+export async function verifyTargetRepository(): Promise<void> {
+  if (!isNonaTarget(config.repo)) return;
+  const repository = await maintenanceAPI("repos/" + config.repo);
+  if (repository.id !== nonaRepositoryId || repository.full_name !== nonaRepository)
+    throw new Error("Nona repository identity does not match the confirmed canonical target");
+  // GitHub returns the new owner in PR URLs and repository metadata even
+  // when a legacy installation still uses the former slug in its profile.
+  config.repo = nonaRepository;
+}
+
 /** Open issues with the harness label that nobody is working on yet. */
-export async function listFreeIssues(): Promise<Issue[]> {
+export async function listFreeIssues(current?: string): Promise<Issue[]> {
   const search = [
     `label:"${config.label}"`,
     `-label:"${labels.wip}"`,
@@ -37,12 +50,18 @@ export async function listFreeIssues(): Promise<Issue[]> {
     // version's issues out of the list, and the harness sat idle
     "sort:created-asc",
   ].join(" ");
-  const out = await gh(
-    "issue", "list", "-R", config.repo,
-    "--state", "open", "--search", search,
+  const read = async (query: string): Promise<Issue[]> => JSON.parse(await gh(
+    "issue", "list", "-R", config.repo, "--state", "open", "--search", query,
     "--json", ISSUE_FIELDS, "--limit", "1000",
-  );
-  const issues = JSON.parse(out || "[]") as Issue[];
+  ));
+  const issues = await read(search);
+  // A saturated repository search may contain only parked work. Retain the
+  // broad scan for milestone assignment and prefer the more recent observation.
+  if (current && issues.length >= 1000) {
+    const byNumber = new Map(issues.map(i => [i.number, i]));
+    for (const i of await read(`${search} milestone:"${current}"`)) byNumber.set(i.number, i);
+    return [...byNumber.values()].sort((a, b) => a.number - b.number);
+  }
   return issues.sort((a, b) => a.number - b.number);
 }
 
@@ -53,6 +72,13 @@ export async function listWip(): Promise<Issue[]> {
     "--json", "number,title,body,url,milestone", "--limit", "200",
   );
   return JSON.parse(out || "[]") as Issue[];
+}
+
+/** One paginated read of open issues and PRs for the read-only dashboard. */
+export async function dashboardInventory(): Promise<InventoryTask[]> {
+  const out = await gh("api", "--paginate", `repos/${config.repo}/issues?state=open&per_page=100`, "--jq",
+    '.[] | {number,kind:(if .pull_request then "pr" else "issue" end),title,milestone:(.milestone.title // null),labels:[.labels[].name],assignees:[.assignees[].login]}');
+  return out.split("\n").filter(line => line.trim()).map(line => JSON.parse(line) as InventoryTask);
 }
 
 /** Make sure the state labels exist so `--add-label` doesn't fail. */
@@ -236,7 +262,11 @@ function publicationLabels(issue: Issue, extraLabels: string[]): string[] {
   return required;
 }
 
-const publicationBody = (issue: Issue, body: string) => `Closes #${issue.number}\n\n${body}`.replaceAll("\r\n", "\n").slice(0, 60000);
+const publicationBody = (issue: Issue, body: string) => {
+  const prefix = body.startsWith("<!-- nona-hosted-evidence -->") ? "Related to" : "Closes";
+  const report = body.replace(/\b(?:clos(?:e[sd]?|ing)|fix(?:e[sd])?|resolv(?:e[sd]?|ing))\s+(?=(?:[\w.-]+\/[\w.-]+)?#\d+|https:\/\/github\.com\/)/gi, "Related to ");
+  return `${prefix} #${issue.number}\n\n${report}`.replaceAll("\r\n", "\n").slice(0, 60000);
+};
 
 async function publicationState(url: string, branch: string, base: string) {
   prNumber(url);
@@ -377,6 +407,8 @@ export async function setMilestone(issueNumber: number, title: string): Promise<
 }
 
 export interface IssueMeta {
+  state: string;
+  milestone?: string;
   number: number;
   title: string;
   author: string;
@@ -388,7 +420,13 @@ export interface IssueMeta {
 
 export async function issueMeta(n: number): Promise<IssueMeta> {
   const i = JSON.parse(await gh("api", `repos/${config.repo}/issues/${n}`));
+  if (i?.number !== n || typeof i.state !== "string" || typeof i.title !== "string" ||
+      !Array.isArray(i.assignees) || !Array.isArray(i.labels) ||
+      !i.labels.every((label: any) => typeof label?.name === "string"))
+    throw new Error(`Unavailable assignment metadata for issue #${n}`);
   return {
+    state: i.state.toUpperCase(),
+    milestone: i.milestone?.title,
     number: i.number,
     title: i.title,
     author: String(i.user?.login ?? "").toLowerCase(),
@@ -415,6 +453,7 @@ export interface MilestoneIssue {
   number: number;
   title: string;
   state: "OPEN" | "CLOSED";
+  stateReason?: string | null;
   labels: { name: string }[];
   /** ISO time the issue was opened. */
   createdAt: string;
@@ -425,7 +464,7 @@ export interface MilestoneIssue {
  * `gh issue list --milestone` now and then came back empty for a version that still had open issues,
  * and the harness then took the next version as the current one and started its issues.
  */
-export async function issuesInMilestone(milestone: string | Milestone): Promise<MilestoneIssue[]> {
+export async function issuesInMilestone(milestone: string | Milestone, includeOpenPRs = false): Promise<MilestoneIssue[]> {
   const ms = typeof milestone === "string"
     ? (await listMilestones("all")).find(m => m.title === milestone)
     : milestone;
@@ -433,7 +472,7 @@ export async function issuesInMilestone(milestone: string | Milestone): Promise<
     throw new Error(`Requested milestone ${ms?.title ?? milestone} is unavailable; cannot verify its issues`);
   const out = await gh(
     "api", "--paginate", `repos/${config.repo}/issues?milestone=${ms.number}&state=all&per_page=100`,
-    "--jq", ".[] | select(.pull_request == null) | {number, title, state: (.state | ascii_upcase), labels: [.labels[] | {name}], createdAt: .created_at}",
+    "--jq", ".[] | select(.pull_request == null" + (includeOpenPRs ? ' or .state == "open"' : "") + ") | {number, title, state: (.state | ascii_upcase), stateReason: .state_reason, labels: [.labels[] | {name}], createdAt: .created_at}",
   );
   const issues = out.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as MilestoneIssue);
   if (issues.length === 0 && (ms.open_issues !== 0 || ms.closed_issues !== 0))
@@ -574,6 +613,7 @@ export async function releaseWorkflowRuns(sha: string): Promise<ReleaseWorkflowR
 }
 
 export interface PrInfo {
+  body?: string;
   number: number;
   url: string;
   state?: string;
@@ -588,32 +628,71 @@ export interface PrInfo {
   mergeStateStatus: string;
   createdAt: string;
   statusCheckRollup: any[];
+  incompleteChecks?: boolean;
+  evidencePending?: boolean;
+}
+
+const checkQuery = `query($owner:String!, $repo:String!, $sha:GitObjectID!, $cursor:String) {
+  repository(owner:$owner,name:$repo) {
+    object(oid:$sha) { ... on Commit {
+      oid statusCheckRollup { contexts(first:100,after:$cursor) {
+        totalCount pageInfo { hasNextPage endCursor }
+        nodes { __typename
+          ... on CheckRun { id name detailsUrl status conclusion startedAt completedAt
+            checkSuite { workflowRun { workflow { name } } } }
+          ... on StatusContext { id context state targetUrl createdAt }
+        }
+      } }
+    } }
+  }
+}`;
+
+async function completeRollup(pr: PrInfo) {
+  if (!Array.isArray(pr.statusCheckRollup) || pr.statusCheckRollup.length < 100) return;
+  const [owner, repo] = config.repo.split("/");
+  pr.statusCheckRollup = await readChecks(pr.headRefOid, cursor =>
+    maintenanceAPI("graphql", "-f", "query=" + checkQuery, "-f", "owner=" + owner, "-f", "repo=" + repo,
+      "-f", "sha=" + pr.headRefOid, ...(cursor ? ["-f", "cursor=" + cursor] : [])));
 }
 
 /** Open PRs the harness opened (branch nona/issue-N). */
-export async function listHarnessPRs(base: string): Promise<PrInfo[]> {
-  const prs: PrInfo[] = JSON.parse(await gh("pr", "list", "-R", config.repo, "--state", "open", "--limit", "100",
-    "--base", base, "--json", prIdentityFields + ",number,baseRefOid,headRefOid,isDraft,mergeable,mergeStateStatus,createdAt,statusCheckRollup"));
-  return prs
-    .filter(p => harnessBranch.test(p.headRefName) && sameRepoPR(p, base, p.headRefName))
-    .map((p) => ({ ...p, statusCheckRollup: latestChecks(p.statusCheckRollup ?? []) }));
+export async function listHarnessPRs(base: string, observeOther?: (pr: PrInfo) => void): Promise<PrInfo[]> {
+  const prs: PrInfo[] = JSON.parse(await gh("pr", "list", "-R", config.repo, "--state", "open", "--limit", "1000",
+    "--base", base, "--json", prIdentityFields + ",number,body,baseRefOid,headRefOid,isDraft,mergeable,mergeStateStatus,createdAt,statusCheckRollup"));
+  const normalized: PrInfo[] = [];
+  for (const p of prs) {
+    if (harnessBranch.test(p.headRefName) && sameRepoPR(p, base, p.headRefName)) {
+      try { await completeRollup(p); }
+      catch {
+        p.statusCheckRollup = [{ name: "Incomplete GitHub check inventory", status: "UNKNOWN" }];
+        p.incompleteChecks = true;
+      }
+    }
+    normalized.push({ ...p, evidencePending: p.body?.includes("<!-- nona-hosted-evidence -->"),
+      statusCheckRollup: latestChecks(p.statusCheckRollup ?? []) });
+  }
+  return normalized.filter(p => {
+    if (harnessBranch.test(p.headRefName) && sameRepoPR(p, base, p.headRefName)) return true;
+    observeOther?.(p);
+    return false;
+  });
 }
 
 /**
  * The rollup lists a check once per workflow run on the head commit, so a cancelled or failed
  * run that a later run of the same workflow superseded still shows up next to the new result.
- * Keep only the newest entry per (workflow, check name), so a re-run that went green counts as green.
+ * Drop only demonstrably older runs. A tie or a queued check without a start time must
+ * survive in either array order so an earlier success can't mask missing evidence.
  */
 export function latestChecks(checks: any[]): any[] {
   const key = (c: any) => c.__typename === "StatusContext" ? `status:${c.context}` : `${c.workflowName ?? ""}\u0000${c.name ?? ""}`;
-  const at = (c: any) => Date.parse(c.startedAt ?? c.completedAt ?? c.createdAt ?? "") || 0;
-  const latest = new Map<string, any>();
+  const at = (c: any) => Date.parse(c.__typename === "StatusContext" ? c.createdAt : c.startedAt);
+  const newest = new Map<string, number>();
   for (const c of checks) {
-    const k = key(c);
-    const prev = latest.get(k);
-    if (!prev || at(c) >= at(prev)) latest.set(k, c);
+    const time = at(c);
+    if (Number.isFinite(time)) newest.set(key(c), Math.max(time, newest.get(key(c)) ?? -Infinity));
   }
-  return [...latest.values()];
+  return checks.filter(c => !Number.isFinite(at(c)) || at(c) === newest.get(key(c)));
 }
 
 let allowedMethods: string[] | null = null;
@@ -639,12 +718,12 @@ export function integrationState(pr: Pick<PrInfo, "baseRefName" | "baseRefOid" |
     return "unverified";
   const gates = latestChecks(pr.statusCheckRollup ?? []).filter(c =>
     c.workflowName === "PR validation" && /^Integrated [a-f0-9]{40}$/.test(c.name));
-  const current = gates.find(c => c.name === "Integrated " + pr.baseRefOid);
-  if (!current) return gates.length ? "stale" : "unverified";
-  return !isPending(current) && current.conclusion === "SUCCESS" ? "verified" : "unverified";
+  const current = gates.filter(c => c.name === "Integrated " + pr.baseRefOid);
+  if (!current.length) return gates.length ? "stale" : "unverified";
+  return current.every(c => !isPending(c) && c.conclusion === "SUCCESS") ? "verified" : "unverified";
 }
 
-export async function mergePR(pr: PrInfo, base?: string, beforeMerge?: () => Promise<void>): Promise<void> {
+export async function mergePR(pr: PrInfo, base?: string, beforeMerge?: () => Promise<void>, expectedVersion?: string): Promise<void> {
   const expectedBase = base ?? (config.baseBranch || await defaultBranch());
   await beforeMerge?.();
   // Some repositories delete merged branches automatically. Even without --delete-branch
@@ -652,7 +731,11 @@ export async function mergePR(pr: PrInfo, base?: string, beforeMerge?: () => Pro
   const children = await maintenanceAPI(`repos/${config.repo}/pulls?state=open&base=${encodeURIComponent(pr.headRefName)}&per_page=1`);
   if (!Array.isArray(children) || children.length) throw new Error("Dependent PRs or unknown stack state; preserving the parent branch");
   const live = JSON.parse(await gh("pr", "view", String(pr.number), "-R", config.repo, "--json",
-    prIdentityFields + ",number,baseRefOid,headRefOid,isDraft,mergeable,mergeStateStatus,statusCheckRollup"));
+    prIdentityFields + ",number,body,milestone,baseRefOid,headRefOid,isDraft,mergeable,mergeStateStatus,statusCheckRollup"));
+  if (expectedVersion !== undefined && live.milestone?.title !== expectedVersion)
+    throw new Error("PR milestone changed or is missing; automatic merge held");
+  await completeRollup(live);
+  if (live.body?.includes("<!-- nona-hosted-evidence -->")) throw new Error("Final evidence review outstanding");
   if (!sameRepoPR(live, expectedBase, pr.headRefName) || live.number !== pr.number || live.isDraft !== false ||
     !/^[a-f\d]{40}$/i.test(pr.headRefOid) || live.headRefOid !== pr.headRefOid ||
     live.mergeable !== "MERGEABLE" || !["CLEAN", "HAS_HOOKS"].includes(live.mergeStateStatus) ||
@@ -662,6 +745,12 @@ export async function mergePR(pr: PrInfo, base?: string, beforeMerge?: () => Pro
     integrationState(live) !== "verified"))
     throw new Error("Current head lacks integrated Nona validation against the pinned main commit");
   const method = await pickMergeMethod();
+  if (isNonaTarget(config.repo)) {
+    // baseRefOid is PR comparison metadata and can lag the actual target ref.
+    const ref = await maintenanceAPI(`repos/${config.repo}/git/ref/heads/${expectedBase}`);
+    if (ref?.ref !== `refs/heads/${expectedBase}` || ref.object?.type !== "commit" || ref.object.sha !== live.baseRefOid)
+      throw new Error("Live base is unavailable or differs from the integrated commit");
+  }
   await gh("pr", "merge", String(pr.number), "-R", config.repo, `--${method}`, "--match-head-commit", pr.headRefOid);
 }
 
@@ -722,14 +811,70 @@ export async function releaseBuildRunning(): Promise<boolean> {
   return runs.some((r: any) => r.status !== "completed" && /^v\d/.test(r.headBranch));
 }
 
+export async function priorityBuildRunning(): Promise<boolean> {
+  const runs = JSON.parse(await gh("run", "list", "-R", config.repo, "--event", "push", "--limit", "100", "--json", "status,headBranch"));
+  return runs.some((r: any) => r.status !== "completed" && (r.headBranch === "main" || /^v\d/.test(r.headBranch)));
+}
+
+interface FailedJobRetry {
+  runId: number;
+  jobIds: number[];
+}
+
+/** Find failed jobs of an original, completed Actions attempt on this exact PR head.
+ * After one retry, a persistent failure needs a diagnosis rather than another replay. */
+export async function failedJobRetryPlan(pr: PrInfo): Promise<FailedJobRetry[]> {
+  const runIds = new Set<number>();
+  for (const check of pr.statusCheckRollup ?? []) {
+    if (!isFailed(check)) continue;
+    const match = String(check.detailsUrl ?? check.targetUrl ?? "").match(/\/actions\/runs\/(\d+)(?:\/|$)/);
+    if (match) runIds.add(Number(match[1]));
+  }
+  const retries: FailedJobRetry[] = [];
+  for (const runId of runIds) {
+    const run = await maintenanceAPI(`repos/${config.repo}/actions/runs/${runId}`);
+    if (run.id !== runId || run.head_sha !== pr.headRefOid || run.run_attempt !== 1 || run.status !== "completed") continue;
+    const pages = await maintenanceAPI("--paginate", "--slurp", `repos/${config.repo}/actions/runs/${runId}/attempts/1/jobs?per_page=100`);
+    if (!Array.isArray(pages) || !pages.length || pages.some(page => !Array.isArray(page.jobs) ||
+      page.total_count !== pages[0].total_count)) throw new Error("Incomplete failed-job inventory");
+    const jobs = pages.flatMap(page => page.jobs);
+    if (jobs.length !== pages[0].total_count || new Set(jobs.map(job => job.id)).size !== jobs.length ||
+      jobs.some(job => !Number.isSafeInteger(job.id) || job.run_id !== runId || job.status !== "completed"))
+      throw new Error("Incomplete failed-job inventory");
+    const bad = jobs.filter(job => isFailed(job));
+    if (bad.length) retries.push({ runId, jobIds: bad.map(job => job.id) });
+  }
+  return retries;
+}
+
+/** Restart only the failed jobs, preserving successful jobs from the original attempt. */
+export async function rerunFailedJobs(pr: PrInfo, beforeRetry: () => Promise<void>): Promise<number> {
+  const plans = await failedJobRetryPlan(pr);
+  let count = 0;
+  for (const plan of plans) {
+    await beforeRetry();
+    // Recheck the attempt after the ownership verification, so a concurrent
+    // retry or a new attempt cannot lead to a second dispatch.
+    const run = await maintenanceAPI(`repos/${config.repo}/actions/runs/${plan.runId}`);
+    if (run.id !== plan.runId || run.head_sha !== pr.headRefOid || run.run_attempt !== 1 || run.status !== "completed") continue;
+    if (plan.jobIds.length === 1)
+      await gh("api", "-X", "POST", `repos/${config.repo}/actions/jobs/${plan.jobIds[0]}/rerun`);
+    else
+      await gh("run", "rerun", String(plan.runId), "-R", config.repo, "--failed");
+    count += plan.jobIds.length;
+  }
+  return count;
+}
+
 /** Re-run the cancelled workflow runs of a commit; returns how many were restarted. */
-export async function rerunCancelled(sha: string): Promise<number> {
+export async function rerunCancelled(sha: string, beforeRetry?: () => Promise<void>): Promise<number> {
   const runs = JSON.parse(await gh("run", "list", "-R", config.repo, "--commit", sha, "--limit", "50", "--json", "databaseId,conclusion,workflowName"));
   const latest = new Map<string, any>(); // gh lists newest first: only the latest run per workflow counts
   for (const r of runs) if (!latest.has(r.workflowName)) latest.set(r.workflowName, r);
   let n = 0;
   for (const r of latest.values()) {
     if (r.conclusion === "cancelled") {
+      await beforeRetry?.();
       await gh("run", "rerun", String(r.databaseId), "-R", config.repo);
       n++;
       continue;
@@ -740,6 +885,7 @@ export async function rerunCancelled(sha: string): Promise<number> {
     const jobs: any[] = JSON.parse(await gh("run", "view", String(r.databaseId), "-R", config.repo, "--json", "jobs")).jobs ?? [];
     const bad = jobs.filter((j) => ["failure", "cancelled", "timed_out", "startup_failure"].includes(String(j.conclusion)));
     if (!bad.length || !bad.every((j) => j.conclusion === "cancelled")) continue;
+    await beforeRetry?.();
     await gh("run", "rerun", String(r.databaseId), "-R", config.repo, "--failed");
     n++;
   }
@@ -833,10 +979,13 @@ let trusted: Set<string> | null = null;
 export async function trustedUsers(): Promise<Set<string>> {
   if (!trusted) {
     const me = (await gh("api", "user", "--jq", ".login")).toLowerCase();
+    if (!me.trim()) throw new Error("Authenticated GitHub login is unavailable");
     trusted = new Set([me, ...config.trustedUsers]);
   }
   return trusted;
 }
+
+export interface Approval { id: number; login: string; body: string }
 
 const AWAIT_MARK = "🤖 nona: waiting for approval";
 
@@ -844,17 +993,19 @@ const AWAIT_MARK = "🤖 nona: waiting for approval";
  * An issue may be worked on if a trusted user wrote it, or a trusted user commented the approve
  * command on it (only comments by trusted users count). Otherwise ask once for approval.
  */
-export async function isAuthorized(issue: Issue): Promise<{ ok: boolean; why: string }> {
+export async function isAuthorized(issue: Issue, notify = true): Promise<{ ok: boolean; why: string; approval?: Approval }> {
   const t = await trustedUsers();
   const author = issue.author?.login?.toLowerCase() ?? "";
   if (t.has(author)) return { ok: true, why: `author ${author}` };
   const out = await gh("api", "--paginate", `repos/${config.repo}/issues/${issue.number}/comments?per_page=100`,
-    "--jq", ".[] | {user: {login: .user.login}, body}");
-  const comments: { user: { login: string }; body: string }[] = out.split("\n").filter(Boolean).map((l) => JSON.parse(l));
-  const cmd = config.approveCommand.toLowerCase();
-  const approver = comments.find((c) => t.has(c.user.login.toLowerCase()) && c.body.trim().toLowerCase().startsWith(cmd));
-  if (approver) return { ok: true, why: `approved by ${approver.user.login}` };
-  if (!comments.some((c) => c.body.includes(AWAIT_MARK))) {
+    "--jq", ".[] | {id, user: {login: .user.login}, body}");
+  const comments: { id: number; user: { login: string }; body: string }[] = out.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const cmd = config.approveCommand.trim().toLowerCase();
+  const approver = comments.find(c => Number.isSafeInteger(c.id) && c.id > 0 &&
+    t.has(c.user?.login?.toLowerCase()) && cmd && c.body.trim().split(/\r?\n/, 1)[0].trim().toLowerCase() === cmd);
+  if (approver) return { ok: true, why: `approved by ${approver.user.login}`,
+    approval: { id: approver.id, login: approver.user.login, body: approver.body } };
+  if (notify && !comments.some((c) => c.body.includes(AWAIT_MARK))) {
     await comment(issue, `${AWAIT_MARK}. @${issue.author?.login ?? "author"} is not on the trusted list, so the harness will not work on this until a maintainer comments \`${config.approveCommand}\`.`).catch(() => {});
   }
   return { ok: false, why: `author ${author || "?"} is not trusted and no approval yet` };

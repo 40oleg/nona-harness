@@ -1,13 +1,15 @@
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, readlink, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { config } from "./config.js";
+import { assertWorkDirectory, config } from "./config.js";
+import { isNonaRepository, repositoryStorageKey } from "../scripts/repository-target.mjs";
 import { sh } from "./sh.js";
 
-// One clone per target repo, so switching NONA_REPO never reuses another repo's checkout.
-const repoRoot = join(config.workDir, "repos", config.repo.replace("/", "__"));
+// One clone per target repository; a rename keeps its existing checkout and worktrees.
+const repoRoot = join(config.workDir, "repos", repositoryStorageKey(config.repo));
 const repoDir = join(repoRoot, "clone");
 const wtRoot = join(repoRoot, "worktrees");
 
@@ -22,15 +24,32 @@ function serialized<T>(fn: () => Promise<T>): Promise<T> {
 const git = (cwd: string, ...args: string[]) => sh("git", args, cwd);
 const execFileAsync = promisify(execFile);
 
+/** Check parents first, before looking up or creating anything beneath a link. */
+async function checkWorkspacePaths(target?: string): Promise<void> {
+  assertWorkDirectory(config.workDir);
+  const paths = [join(config.workDir, "repos"), repoRoot, repoDir, wtRoot];
+  if (target) paths.push(target);
+  for (const path of paths) {
+    const entry = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!entry) continue;
+    if (!entry.isDirectory() || entry.isSymbolicLink() || relative(path, await realpath(path)) !== "")
+      throw new Error(`Refusing workspace operation through a reparse/redirected path: ${path}`);
+  }
+}
+
 export async function ensureClone(): Promise<void> {
+  await checkWorkspacePaths();
   await mkdir(wtRoot, { recursive: true });
   if (!existsSync(join(repoDir, ".git"))) {
     await sh("gh", ["repo", "clone", config.repo, repoDir]);
   }
   // Guard: the clone must belong to NONA_REPO.
-  const origin = (await git(repoDir, "remote", "get-url", "origin")).replace(/\.git$/, "").toLowerCase();
-  if (!origin.endsWith("/" + config.repo.toLowerCase()) && !origin.endsWith(":" + config.repo.toLowerCase())) {
-    throw new Error(`${repoDir} is a clone of ${origin}, not ${config.repo}. Delete that folder and restart.`);
+  const origin = (await git(repoDir, "remote", "get-url", "origin")).replace(/\.git\/?$/, "").toLowerCase();
+  const legacy = isNonaRepository(config.repo) && /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)40oleg\/nona$/.test(origin);
+  if (!legacy && !origin.endsWith("/" + config.repo.toLowerCase()) && !origin.endsWith(":" + config.repo.toLowerCase())) {
+    throw new Error(`Unexpected origin for ${config.repo}. Inspect the retained clone at ${repoDir}.`);
   }
   // Let git push over HTTPS with the gh token.
   await sh("gh", ["auth", "setup-git"]).catch(() => {});
@@ -40,21 +59,32 @@ export interface Workspace {
   dir: string;
   branch: string;
   base: string;
-  /** The branch already existed on origin with commits (an earlier, interrupted attempt). */
+  /** The branch contains verified work from an earlier attempt. */
   resumed: boolean;
+}
+
+/** Read-only scheduling hint. Repeat inside the clone lock before preparing work. */
+export async function assertWorkspaceAvailable(issueNumber: number): Promise<string> {
+  if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) throw new Error("Invalid workspace issue number");
+  await checkWorkspacePaths();
+  const dir = join(wtRoot, `issue-${issueNumber}`);
+  const existing = await lstat(dir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  const approvedHead = config.resumeLocal?.[String(issueNumber)];
+  if (approvedHead) {
+    if (!existing) throw new Error("Approved retained workspace is missing: " + dir);
+    await checkWorkspacePaths(dir);
+  }
+  if (existing && !approvedHead) throw new Error(`Workspace retained or unknown; coordinator must explicitly preserve/resume it: ${dir}`);
+  return dir;
 }
 
 export function createWorkspace(issueNumber: number, base: string): Promise<Workspace> {
   return serialized(async () => {
     const branch = `nona/issue-${issueNumber}`;
-    const dir = join(wtRoot, `issue-${issueNumber}`);
-    // Existing work may include unpublished commits, a merge index or untracked files.
-    // Absence of a marker is not permission to discard it, including after a restart.
-    const existing = await lstat(dir).then(() => true, (error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return false;
-      throw error;
-    });
-    if (existing) throw new Error(`Workspace retained or unknown; coordinator must explicitly preserve/resume it: ${dir}`);
+    const dir = await assertWorkspaceAvailable(issueNumber);
+    const approvedHead = config.resumeLocal?.[String(issueNumber)];
     await git(repoDir, "fetch", "--no-prune", "origin");
     // A deleted remote branch can still have a tracking ref. Select a real origin
     // commit and prove the local branch is expendable before pruning worktree metadata.
@@ -70,6 +100,26 @@ export function createWorkspace(issueNumber: number, base: string): Promise<Work
     const baseSha = heads.get(baseRef), remote = heads.get(branchRef);
     if (!baseSha || await git(repoDir, "rev-parse", "--verify", `refs/remotes/origin/${base}`) !== baseSha)
       throw new Error("Origin base changed or is unavailable during workspace preparation");
+    if (approvedHead) {
+      // Never alter a retained directory during recovery. The prior operator
+      // approval names its exact head; the new issue claim is acquired later.
+      const info = await lstat(dir);
+      if (!info.isDirectory() || info.isSymbolicLink())
+        throw new Error(`Retained workspace is a redirected or non-directory path: ${dir}`);
+      const common = await git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+      if (await realpath(common) !== await realpath(join(repoDir, ".git")) ||
+          await git(dir, "rev-parse", "--abbrev-ref", "HEAD") !== branch ||
+          await git(dir, "rev-parse", "HEAD") !== approvedHead ||
+          await git(repoDir, "rev-parse", "--verify", branchRef) !== approvedHead ||
+          await git(dir, "status", "--porcelain", "--untracked-files=all"))
+        throw new Error(`Approved retained workspace identity or cleanliness changed: ${dir}`);
+      for (const operation of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer"]) {
+        const marker = await git(dir, "rev-parse", "--path-format=absolute", "--git-path", operation);
+        if (existsSync(marker)) throw new Error(`Retained workspace has an unfinished Git operation: ${dir}`);
+      }
+      if (remote) await git(dir, "merge-base", "--is-ancestor", remote, approvedHead);
+      return { dir, branch, base, resumed: true };
+    }
     const count = remote ? await git(repoDir, "rev-list", "--count", `${baseSha}..${remote}`) : "0";
     if (!/^\d+$/.test(count)) throw new Error("Unknown remote commit count during workspace preparation");
     const resumed = count !== "0", target = resumed ? remote! : baseSha;
@@ -82,6 +132,7 @@ export function createWorkspace(issueNumber: number, base: string): Promise<Work
         throw new Error(`Local branch may contain unpublished commits; retained: ${branch} at ${tip}`);
       });
     }
+    await assertWorkspaceAvailable(issueNumber);
     await git(repoDir, "worktree", "prune");
     if (local) {
       await git(repoDir, "worktree", "add", dir, branch);
@@ -89,6 +140,7 @@ export function createWorkspace(issueNumber: number, base: string): Promise<Work
     } else {
       await git(repoDir, "worktree", "add", "-b", branch, dir, target);
     }
+    await checkWorkspacePaths(dir);
     if (await git(dir, "rev-parse", "HEAD") !== target) throw new Error(`Workspace tip changed during preparation; retained: ${dir}`);
     return { dir, branch, base, resumed };
   });
@@ -99,21 +151,42 @@ export async function workspaceClean(ws: Workspace, includeIgnored = false): Pro
   return status === "";
 }
 
-export function removeWorkspace(ws: Workspace, publishedHead?: string, beforeRemove?: () => Promise<void>): Promise<void> {
+export function removeWorkspace(ws: Workspace, publishedHead?: string, beforeRemove?: () => Promise<void>,
+  onArchived?: (path: string) => void): Promise<void> {
   return serialized(async () => {
     const target = resolve(ws.dir);
     if (!/^nona\/issue-[1-9]\d*$/.test(ws.branch) || target !== resolve(wtRoot, ws.branch.replace("nona/", "")))
       throw new Error(`Refusing workspace removal outside its exact intended target: ${target}`);
-    // Check every existing ancestor: Windows junctions are symbolic links to Node.
-    for (let path = target; ; path = dirname(path)) {
-      if ((await lstat(path)).isSymbolicLink() || (await realpath(path)).toLowerCase() !== path.toLowerCase())
-        throw new Error(`Refusing workspace removal through a reparse/redirected path: ${path}`);
-      if (dirname(path) === path) break;
-    }
+    await checkWorkspacePaths(target);
     // An ignored dependency tree or local evidence already prevents removal.
     // Let Git summarize whole directories before walking and checking every path.
-    if (publishedHead && await git(target, "status", "--porcelain", "--untracked-files=normal", "--ignored", "--ignore-submodules=none"))
-      throw new Error(`Workspace has unpublished changes; retained: ${target}`);
+    if (publishedHead && await git(target, "status", "--porcelain", "--untracked-files=normal", "--ignored", "--ignore-submodules=none")) {
+      // A successful maintenance claim can leave generated files, dependency
+      // caches or local test evidence. Preserve the complete worktree and free
+      // its original path only when normal tracked/untracked state is clean.
+      if (!onArchived || !beforeRemove || !await workspaceClean(ws))
+        throw new Error(`Workspace has unpublished changes; retained: ${target}`);
+      const archiveRoot = resolve(repoRoot, "retained-worktrees");
+      assertWorkDirectory(archiveRoot);
+      await mkdir(archiveRoot, { recursive: true });
+      if ((await lstat(archiveRoot)).isSymbolicLink() || (await realpath(archiveRoot)).toLowerCase() !== archiveRoot.toLowerCase())
+        throw new Error(`Refusing redirected archive directory: ${archiveRoot}`);
+      const archive = resolve(archiveRoot, `${ws.branch.replace("nona/", "")}-${publishedHead.slice(0, 8)}-${randomUUID()}`);
+      if (!/^[a-f0-9]{40}$/i.test(publishedHead) || dirname(archive) !== archiveRoot)
+        throw new Error("Invalid published head or archive destination");
+      await beforeRemove();
+      if (await workspaceHead(ws) !== publishedHead || !await workspaceClean(ws) ||
+        await git(target, "rev-parse", "--abbrev-ref", "HEAD") !== ws.branch)
+        throw new Error(`Workspace changed before archival; retained: ${target}`);
+      // Detach the saved copy at exactly the already-published commit. Git
+      // moves it without traversing/deleting its ignored contents.
+      await git(target, "checkout", "--detach", "--no-overwrite-ignore", publishedHead);
+      await git(repoDir, "worktree", "move", target, archive);
+      if (await git(archive, "rev-parse", "HEAD") !== publishedHead || existsSync(target))
+        throw new Error(`Workspace archive requires inspection: ${archive}`);
+      onArchived(archive);
+      return;
+    }
     const checkContents = async (path: string): Promise<void> => {
       for (const entry of await readdir(path, { withFileTypes: true })) {
         const child = join(path, entry.name);
@@ -135,6 +208,7 @@ export function removeWorkspace(ws: Workspace, publishedHead?: string, beforeRem
     };
     await checkContents(target);
     await beforeRemove?.();
+    await checkWorkspacePaths(target);
     if (!publishedHead || await workspaceHead(ws) !== publishedHead || !await workspaceClean(ws, true))
       throw new Error(`Workspace has unpublished changes; retained: ${target}`);
     await git(repoDir, "worktree", "remove", target);
@@ -164,7 +238,7 @@ export async function reattach(ws: Workspace): Promise<void> {
 /** Commit anything the agent left uncommitted. Returns true if something was committed. */
 export async function commitAll(ws: Workspace, message: string, beforeCommit?: () => Promise<void>): Promise<boolean> {
   await reattach(ws);
-  const status = await git(ws.dir, "status", "--porcelain");
+  const status = await git(ws.dir, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none");
   const merging = !status && await git(ws.dir, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").then(() => true, () => false);
   if (!status && !merging) return false;
   await git(ws.dir, "add", "-A");
@@ -178,12 +252,6 @@ export async function commitAll(ws: Workspace, message: string, beforeCommit?: (
 export async function commitsAhead(ws: Workspace): Promise<number> {
   await reattach(ws);
   return Number(await git(ws.dir, "rev-list", "--count", `origin/${ws.base}..HEAD`));
-}
-
-/** Drop uncommitted changes (e.g. files a read-only reviewer produced while running tests). */
-export async function discardChanges(ws: Workspace): Promise<void> {
-  await git(ws.dir, "reset", "--hard", "HEAD");
-  await git(ws.dir, "clean", "-fd");
 }
 
 export async function diffStat(ws: Workspace): Promise<string> {
@@ -229,8 +297,9 @@ export async function mergeBaseInto(ws: Workspace): Promise<boolean> {
     await git(ws.dir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
       "merge", "--no-commit", "--no-ff", `origin/${ws.base}`);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (await hasConflicts(ws)) return false;
+    throw error;
   }
 }
 
@@ -242,7 +311,9 @@ export async function stageResolvedConflicts(ws: Workspace): Promise<void> {
   await git(ws.dir, "diff", "--cached", "--check");
   // Neither diff view includes new files. Preflight each before touching the
   // real index; Git recognizes /dev/null on Windows as well as POSIX hosts.
-  const untracked = (await git(ws.dir, "ls-files", "--others", "--exclude-standard", "-z")).split("\0").filter(Boolean);
+  const { stdout } = await execFileAsync("git", ["ls-files", "--others", "--exclude-standard", "-z"],
+    { cwd: ws.dir, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 3 * 60_000, windowsHide: true });
+  const untracked = stdout.split("\0").filter(Boolean);
   for (const path of untracked) {
     try {
       await execFileAsync("git", ["diff", "--no-index", "--check", "--", "/dev/null", path], { cwd: ws.dir });
@@ -288,5 +359,8 @@ export function tagAndPush(tag: string, sha: string, message: string, base: stri
 /** Current commit of origin/<base>. */
 export async function baseHead(base: string): Promise<string> {
   const out = await sh("git", ["ls-remote", "origin", `refs/heads/${base}`], repoDir, 3 * 60_000);
-  return out.split(/\s+/)[0];
+  const [sha, ref, ...extra] = out.split("\t");
+  if (!/^[a-f\d]{40}$/i.test(sha) || ref !== `refs/heads/${base}` || extra.length)
+    throw new Error(`Remote branch ${base} is missing or its head is unavailable`);
+  return sha;
 }

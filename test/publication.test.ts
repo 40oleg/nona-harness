@@ -70,6 +70,17 @@ test("new PR triggers synchronize only after creation and verified metadata", as
   assert.equal(requestedDraft, true);
   assert.deepEqual(events, ["paths", "ci-labels", "find-pr", "initial-push", "create-and-verify-pr", "ci-commit", "ci-push", "local-head", "verified-ready"]);
 });
+test("a reviewed hosted-evidence PR is ready for review after metadata verification", async () => {
+  ci = [];
+  await publishPR(issue, ws, "main", {
+    body: "<!-- nona-hosted-evidence -->\\nCollect a hosted receipt",
+    draft: true,
+    reviewedHead: localHead,
+    hostedEvidence: "Collect a hosted receipt",
+  }, { info: () => {} });
+  assert.equal(requestedDraft, true);
+  assert.equal(events.at(-1), "verified-ready");
+});
 test("no additional CI labels means no empty CI commit or extra push", async () => {
   ci = [];
   await publish();

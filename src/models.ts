@@ -12,6 +12,18 @@ export const MODEL: Record<Tier, string> = {
   fable: process.env.NONA_MODEL_FABLE || (config.provider === "codex" ? process.env.NONA_CODEX_MODEL || "" : "claude-fable-5-1"),
 };
 
+/** The requested policy can differ from the account's verified CLI catalog. */
+export const MODEL_ROUTING = ([
+  ["Simple", "haiku"],
+  ["Standard", "sonnet"],
+  ["Complex", "opus"],
+  ["Review", "fable"],
+] as const).map(([difficulty, tier]) => ({
+  difficulty,
+  requested: process.env[`NONA_MODEL_DESIRED_${tier.toUpperCase()}`] || MODEL[tier],
+  effective: MODEL[tier],
+}));
+
 /** How hard a single subtask is, as judged by the planner. */
 export type Difficulty = "trivial" | "standard" | "hard";
 

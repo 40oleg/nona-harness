@@ -1,6 +1,6 @@
-import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { appendFileSync, lstatSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { config } from "./config.js";
+import { assertWorkDirectory, config } from "./config.js";
 
 const dir = join(config.workDir, "logs");
 
@@ -18,9 +18,12 @@ export const logDir = dir;
 
 function write(file: string, line: string): void {
   try {
+    assertWorkDirectory(dir);
     const path = join(dir, file);
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (info && (!info.isFile() || info.nlink !== 1)) return;
     // UTF-8 BOM on new files so Windows PowerShell's Get-Content shows "·", "→" etc. correctly.
-    if (!existsSync(path)) {
+    if (!info) {
       mkdirSync(dir, { recursive: true });
       appendFileSync(path, "\uFEFF");
     }

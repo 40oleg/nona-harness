@@ -21,8 +21,18 @@ const fixture = `
     }
     if (scenario === "rate_limit" || scenario === "billing_error")
       console.log(JSON.stringify({type: "assistant", error: scenario}));
-    console.log(JSON.stringify({type: "result", subtype: "success", result: "done", num_turns: 1, total_cost_usd: 0.1}));
-    if (scenario !== "ok") process.exitCode = 9;
+    const answer = {type: "result", subtype: "success", result: "done", num_turns: 1, total_cost_usd: 0.1};
+    if (scenario === "malformed") console.log("{bad json");
+    if (scenario === "ambiguous-flag") answer.is_error = 0;
+    if (scenario === "stream-error") console.log(JSON.stringify({type: "error", error: {type: "rate_limit_error", message: "Rate limit reached"}}));
+    if (scenario === "missing") return;
+    if (scenario === "empty") answer.result = " ";
+    if (scenario === "invalid-text") answer.result = {incomplete: true};
+    if (scenario === "invalid-cost") answer.total_cost_usd = "unavailable";
+    if (scenario === "overloaded") console.log(JSON.stringify({type: "assistant", error: "overloaded"}));
+    console.log(JSON.stringify(answer));
+    if (scenario === "duplicate") console.log(JSON.stringify({...answer, is_error: true}));
+    if (["nonzero", "wait", "rate_limit", "billing_error"].includes(scenario)) process.exitCode = 9;
   });
 `;
 let launches = 0;
@@ -80,4 +90,31 @@ test("cancelling a CLI request after its success event terminates its working de
     assert.equal(result.ok, false);
     assert.match(result.text, /abort/i);
   } finally { controller.abort(); await pending; }
+});
+
+for (const scenario of ["duplicate", "empty", "invalid-text", "ambiguous-flag", "malformed", "missing"]) {
+  test("Claude rejects " + scenario + " protocol results even on zero exit", async () => {
+    const result = await run(scenario);
+    assert.equal(result.ok, false);
+    assert.equal(result.error, "protocol_error");
+    assert.match(result.text, /protocol|invalid|missing/i);
+  });
+}
+test("an assistant error cannot be published as a successful implementation", async () => {
+  const result = await run("overloaded");
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "overloaded");
+});
+test("invalid usage metadata does not crash the controller or corrupt cost totals", async () => {
+  const result = await run("invalid-cost");
+  assert.equal(result.ok, true);
+  assert.equal(result.costKnown, false);
+  assert.equal(result.costUsd, 0);
+});
+
+test("Claude stream errors keep their cause when followed by a success result", async () => {
+  const result = await run("stream-error");
+  assert.equal(result.ok, false);
+  assert.equal(result.stop, "rate_limit");
+  assert.match(result.text, /Rate limit reached/);
 });

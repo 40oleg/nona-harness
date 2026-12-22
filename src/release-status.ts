@@ -22,29 +22,40 @@ export function readReleaseStatus(tag: string): Promise<ReleaseStatus> {
   return entry.status;
 }
 
+/** Evaluate the supplied observation without populating the controller's cache. */
+export function releaseMetadata(tag: string, release: gh.ReleaseMetadata | null, templates: string[]) {
+  const published = !!release && release.tag_name === tag && release.draft === false &&
+    !!release.published_at && Number.isFinite(Date.parse(release.published_at));
+  const expected = templates.map(name => name.replaceAll("{tag}", tag).replaceAll("{version}", tag.replace(/^v/, "")));
+  const assets = Array.isArray(release?.assets) ? release.assets : [];
+  const missing = expected.filter(name => !assets.some(asset =>
+    asset.name === name && asset.state === "uploaded" && Number.isFinite(asset.size) && asset.size > 0));
+  const error = !release ? "GitHub release is missing"
+    : !published ? "GitHub release is draft, unpublished or has invalid metadata"
+    : !Array.isArray(release.assets) ? "release asset metadata is unavailable"
+    : missing.length ? `required uploaded asset is missing or empty: ${missing[0]}` : undefined;
+  return { published, assets: { uploaded: expected.length - missing.length, required: expected.length }, error };
+}
+
+export function latestTagPush(tag: string, sha: string, runs: gh.ReleaseWorkflowRun[]) {
+  if (runs.some((run) => !Number.isSafeInteger(run.id) || run.id <= 0 ||
+    !Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0 ||
+    typeof run.run_started_at !== "string" || !Number.isFinite(Date.parse(run.run_started_at))))
+    throw new Error("release workflow ordering metadata is unavailable");
+  return runs
+    .filter((run) => run.head_sha === sha && run.head_branch === tag && run.event === "push")
+    .sort((a, b) => Date.parse(b.run_started_at) - Date.parse(a.run_started_at) || b.id - a.id || b.run_attempt - a.run_attempt)[0];
+}
+
 async function inspectRelease(tag: string): Promise<ReleaseStatus> {
   const incomplete = (reason: string): ReleaseStatus => ({ complete: false, reason });
   try {
     const sha = await gh.tagCommit(tag);
     if (!sha) return incomplete("tag commit is missing");
     const release = await gh.releaseForTag(tag);
-    if (!release) return incomplete("GitHub release is missing");
-    if (release.tag_name !== tag || release.draft !== false || !release.published_at || !Number.isFinite(Date.parse(release.published_at)))
-      return incomplete("GitHub release is draft, unpublished or has invalid metadata");
-    if (!Array.isArray(release.assets)) return incomplete("release asset metadata is unavailable");
-    for (const template of config.releaseRequiredAssets) {
-      const name = template.replaceAll("{tag}", tag).replaceAll("{version}", tag.replace(/^v/, ""));
-      if (!release.assets.some((asset) => asset.name === name && asset.state === "uploaded" && Number.isFinite(asset.size) && asset.size > 0))
-        return incomplete(`required uploaded asset is missing or empty: ${name}`);
-    }
-    const runs = await gh.releaseWorkflowRuns(sha);
-    if (runs.some((run) => !Number.isSafeInteger(run.id) || run.id <= 0 ||
-      !Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0 ||
-      typeof run.run_started_at !== "string" || !Number.isFinite(Date.parse(run.run_started_at))))
-      return incomplete("release workflow ordering metadata is unavailable");
-    const latest = runs
-      .filter((run) => run.head_sha === sha && run.head_branch === tag && run.event === "push")
-      .sort((a, b) => Date.parse(b.run_started_at) - Date.parse(a.run_started_at) || b.id - a.id || b.run_attempt - a.run_attempt)[0];
+    const { error } = releaseMetadata(tag, release, config.releaseRequiredAssets);
+    if (error || !release?.published_at) return incomplete(error ?? "GitHub release is missing");
+    const latest = latestTagPush(tag, sha, await gh.releaseWorkflowRuns(sha));
     if (!latest || latest.status !== "completed" || latest.conclusion !== "success")
       return incomplete(`${config.releaseWorkflow} has no successful completed tag-push run on ${sha}`);
     return { complete: true, reason: "published release, exact tag workflow and required uploads verified", publishedAt: Date.parse(release.published_at) };

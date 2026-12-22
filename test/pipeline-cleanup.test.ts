@@ -8,7 +8,11 @@ test("unconfirmed tree cleanup stops the issue pipeline before fallback or anoth
     if (++launches > 1) throw Error("unexpected second agent");
     return { ok: false, timedOut: true, error: "cleanup_failed", text: "unconfirmed tree PID 456" };
   } } });
-  mock.module("../src/sh.ts", { namedExports: { sh: async () => { throw Error("unexpected external command"); } } });
+  mock.module("../src/sh.ts", { namedExports: { sh: async (cmd: string, args: string[]) => {
+    if (cmd === "git" && args[0] === "rev-parse") return "a".repeat(40);
+    if (cmd === "git" && args[0] === "status") return "";
+    throw Error("unexpected external command");
+  } } });
   const { runPipeline } = await import("../src/pipeline.js");
   await assert.rejects(runPipeline({ number: 1, title: "fixture", body: "", url: "fixture" },
     { base: "main", branch: "fixture", dir: ".", resumed: false }, "codex", new AbortController().signal,
