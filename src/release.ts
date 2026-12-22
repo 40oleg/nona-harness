@@ -13,7 +13,7 @@ import * as lead from "./leadtime.js";
 import { forIssue, log, setPhase, type IssueLog } from "./log.js";
 import { MODEL, type Tier } from "./models.js";
 import { StopError } from "./pipeline.js";
-import { readReleaseStatus } from "./release-status.js";
+import { readReleaseStatus, type ReleaseStatus } from "./release-status.js";
 import { MaintenanceClaim, unclaimedMaintenanceIssue } from "./maintenance.js";
 import type { TaskState } from "./dashboard.js";
 import type { ReleaseScope } from "./dashboard-progress.js";
@@ -149,9 +149,9 @@ function verifyMilestoneMembers(ms: gh.Milestone, issues: gh.MilestoneIssue[]): 
 }
 
 /** Closing an issue and delivering its terminal comment/removing its claim are separate writes. */
-function claimHeld(issue: gh.MilestoneIssue): boolean {
+function claimHeld(issue: gh.MilestoneIssue, historical = false): boolean {
   return !Array.isArray(issue.labels) || issue.labels.some(l =>
-    !l?.name || l.name === labels.wip || (!!config.claimLabel && l.name === config.claimLabel));
+    !l?.name || l.name === labels.wip || (!historical && !!config.claimLabel && l.name === config.claimLabel));
 }
 
 function unfinished(issue: gh.MilestoneIssue): boolean {
@@ -159,9 +159,12 @@ function unfinished(issue: gh.MilestoneIssue): boolean {
 }
 
 /** Completion additionally needs an explicit REST check that includes both issues and PRs. */
-async function milestoneWorkClosed(ms: gh.Milestone, issues: gh.MilestoneIssue[]): Promise<boolean> {
+async function milestoneWorkClosed(ms: gh.Milestone, issues: gh.MilestoneIssue[], publication?: ReleaseStatus): Promise<boolean> {
+  // A legacy manual claim on a closed issue cannot reopen published history.
+  // WIP, missing labels and all claims during tagging or closure still block.
+  const historical = ms.state === "closed" && publication?.complete === true;
   if (ms.open_issues !== 0 || !Number.isSafeInteger(ms.closed_issues) || ms.closed_issues < 0 ||
-    issues.some(unfinished)) return false;
+    issues.some(i => i.state !== "CLOSED" || claimHeld(i, historical))) return false;
   try {
     return await gh.milestoneHasNoOpenMembers(ms.number);
   } catch (e: any) {
@@ -257,7 +260,7 @@ async function inspectCurrentVersion(): Promise<CurrentRelease> {
     if (issues.length === 0 && !assigned.has(m.title) && m.state === "open" && !tagged && !isReleaseAnchor(m.title)) continue;
     const scope = releaseScope(m, issues);
     if (status) {
-      if (status.complete && m.state === "closed" && (await milestoneWorkClosed(m, issues))) continue;
+      if (status.complete && m.state === "closed" && (await milestoneWorkClosed(m, issues, status))) continue;
       const why = status.complete ? "milestone closure, member states or counters are not verified" : status.reason;
       once(`release-wait-${m.title}-${why}`, () => log("info", "versions", `${m.title} remains current: ${why}`));
       return { version: m.title, scope, reason: why.startsWith("release evidence is unavailable:") ? "Release evidence is unavailable; see controller log" : why };
@@ -886,7 +889,7 @@ export async function manageReleases(base: string): Promise<void> {
     if (issues.length === 0 && ms.state === "open" && !tags.includes(tag) && !isReleaseAnchor(ms.title)) continue;
     if (strict && tags.includes(tag)) {
       const status = await evidence(ms);
-      if (!status.complete || !(await milestoneWorkClosed(ms, issues))) {
+      if (!status.complete || !(await milestoneWorkClosed(ms, issues, status))) {
         const why = status.complete ? "milestone has open work or unavailable completion evidence" : status.reason;
         once(`publish-wait-${tag}-${why}`, () => log("info", "release", `${tag}: waiting for release completion — ${why}`));
         return;

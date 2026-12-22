@@ -1710,6 +1710,31 @@ test("a release issue is not created while the milestone still has an open PR", 
   assert.deepEqual(fixture.actions, []);
 });
 
+test("a leftover claim label cannot reopen verified, closed release history", async () => {
+  const historical = member(284);
+  historical.labels.push({ name: "blocked" });
+  fixture.members["v0.34.0"].push(historical);
+  fixture.milestones[1].closed_issues++;
+  fixture.milestones[1].state = "closed";
+  fixture.members["v0.35.0"] = [member(351)];
+  assert.equal(await releases.currentVersion(), "v0.35.0");
+  await releases.manageReleases("main");
+  assert.equal(fixture.createdReleaseMilestone, "v0.35.0");
+  assert.deepEqual(fixture.actions, ["create-release"]);
+  assert.deepEqual(historical.labels, [{ name: "blocked" }]);
+});
+
+test("a bare claim still prevents milestone closure and tagging", async () => {
+  fixture.members["v0.34.0"][0].labels.push({ name: "blocked" });
+  await releases.manageReleases("main");
+  assert.deepEqual(fixture.actions, []);
+  fixture.milestones[1].state = "closed";
+  fixture.tags = ["v0.33.0"];
+  assert.equal(await releases.currentVersion(), "v0.34.0");
+  await releases.manageReleases("main");
+  assert.deepEqual(fixture.actions, []);
+});
+
 test("a closed issue with a pending claim blocks both tagging and advancement", async () => {
   fixture.members["v0.34.0"][0].labels.push({name:"nona-agent:wip"});
   fixture.milestones[1].state = "closed";
