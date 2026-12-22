@@ -53,7 +53,7 @@ export class MaintenanceClaim {
     return next;
   }
 
-  private async snapshot(expectedHead = this.head || this.pr.headRefOid) {
+  private async snapshot(expectedHead = this.head || this.pr.headRefOid, previousHead?: string) {
     const version = await this.current();
     const pr = await api(`repos/${config.repo}/pulls/${this.pr.number}`);
     // The PR base SHA is a comparison snapshot, not the live target branch tip.
@@ -75,8 +75,8 @@ export class MaintenanceClaim {
       pr.head?.repo?.full_name?.toLowerCase() !== config.repo.toLowerCase() ||
       pr.base?.repo?.full_name?.toLowerCase() !== config.repo.toLowerCase() ||
       !sha(pr.head?.sha) || !sha(pr.base?.sha) ||
-      pr.head.sha !== expectedHead || !sha(refs[1]) ||
-      refs[0] !== pr.head.sha || (this.liveBaseSha && refs[1] !== this.liveBaseSha))
+      (pr.head.sha !== expectedHead && pr.head.sha !== previousHead) || !sha(refs[1]) ||
+      refs[0] !== expectedHead || (this.liveBaseSha && refs[1] !== this.liveBaseSha))
       fail("PR head/base changed or unavailable");
     // A repair may change the branch tip, never the operator's review handoff.
     // GitHub normalizes line endings differently in the list and REST responses.
@@ -116,12 +116,21 @@ export class MaintenanceClaim {
     throw this.ownershipError;
   }
 
-  private async checkOwnership(expectedHead?: string) {
-    const s = await this.snapshot(expectedHead);
-    this.verifyComment(s.comments);
-    if (!s.issue.labels!.some(l => l.name === config.claimLabel) || JSON.stringify(s.events) !== JSON.stringify(this.events))
-      fail("claim label event changed, removed/re-added or handed off");
-    return s.issue;
+  private async checkOwnership(expectedHead?: string, previousHead?: string, signal?: AbortSignal) {
+    // The REST view of a just-pushed PR can trail the Git ref. Only that
+    // exact previous SHA is transient. Require fresh ownership and both
+    // live refs on each read, and never return until both views agree.
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      const s = await this.snapshot(expectedHead, previousHead);
+      this.verifyComment(s.comments);
+      if (!s.issue.labels!.some(l => l.name === config.claimLabel) || JSON.stringify(s.events) !== JSON.stringify(this.events))
+        fail("claim label event changed, removed/re-added or handed off");
+      signal?.throwIfAborted();
+      if (!previousHead || s.pr.head.sha === expectedHead) return s.issue;
+      if (attempt >= 2) fail("published PR head has not caught up to the verified Git ref");
+      await pause(1000, undefined, { signal });
+    }
   }
 
   private render(state: string, phase: string, note?: string) {
@@ -207,8 +216,10 @@ export class MaintenanceClaim {
       };
       const head = await send(await assertOwned(), async () => { await assertOwned(); });
       if (!sha(head) || head === this.head) fail("new published head unavailable");
-      this.head = head;
-      await assertOwned();
+      try {
+        await this.checkOwnership(head, this.head, signal);
+        this.head = head;
+      } catch (error) { this.hold(error); }
       return head;
     });
   }

@@ -167,6 +167,57 @@ test("an ordinary maintenance selection cannot become an evidence repair", async
   assert.deepEqual(mutating(), []);
 });
 
+test("publication waits for the REST head to catch up to the verified push without resending", async () => {
+  let remoteHead = head, sends = 0, waits = 0;
+  const c = new MaintenanceClaim(1, pr, "main", async () => current,
+    async branch => branch === "main" ? base : remoteHead);
+  await c.acquire();
+  onWait = () => { waits++; pull.head.sha = commit.sha; };
+  const published = await c.publish(new AbortController().signal, async () => {
+    sends++;
+    requests = [];
+    remoteHead = commit.sha;
+    return commit.sha;
+  });
+  assert.equal(published, commit.sha);
+  assert.equal(waits, 1);
+  assert.equal(sends, 1);
+  assert.ok(requests.filter(args => args.some(a => a.endsWith("/pulls/1001"))).length >= 2);
+  assert.deepEqual(mutating(), []);
+  await c.finish("done", "verified published head");
+  await c.assertReleased();
+});
+
+for (const loss of ["sustained old REST head", "unrelated REST head", "foreign remote tip", "moved live base", "claim handoff"]) {
+  test(`post-push ${loss} retains the claim and never replays the push`, async t => {
+    let remoteHead = head, liveBase = base, sends = 0, waits = 0, now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const c = new MaintenanceClaim(1, pr, "main", async () => current,
+      async branch => branch === "main" ? liveBase : remoteHead);
+    await c.acquire();
+    onWait = () => { waits++; now += 1_000; };
+    await assert.rejects(c.publish(new AbortController().signal, async () => {
+      sends++;
+      requests = [];
+      remoteHead = commit.sha;
+      if (loss === "unrelated REST head") pull.head.sha = "d".repeat(40);
+      if (loss === "foreign remote tip") remoteHead = "d".repeat(40);
+      if (loss === "moved live base") liveBase = "d".repeat(40);
+      if (loss === "claim handoff") events.push(event("unlabeled"), event("labeled", "foreign"));
+      return commit.sha;
+    }));
+    assert.equal(sends, 1);
+    if (loss === "sustained old REST head") assert.ok(waits > 0 && waits <= 30);
+    else assert.equal(waits, 0, "only a lagging REST head with intact ownership may be retried");
+    // Even converged metadata cannot undo the uncertainty of the preceding attempt.
+    remoteHead = pull.head.sha = commit.sha;
+    liveBase = base;
+    await assert.rejects(c.finish("failed", "do not release"));
+    assert.ok(labelsOf().includes("blocked"));
+    assert.deepEqual(mutating(), []);
+  });
+}
+
 test("BEHIND repairs validation labels for the pinned diff before triggering CI", async () => {
   files = [{ filename: "misc/moved.ts", previous_filename: "src/runtime/gc.ts" }];
   const c = claim(); await c.acquire();
