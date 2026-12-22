@@ -181,7 +181,7 @@ test("unavailable required milestone prevents a successful issue creation report
   assert.ok(!requests.some(request => request.includes("PATCH")));
 });
 test("unavailable issue read-back propagates instead of reporting creation success", async () => {
-  responses = ["https://github.com/40oleg/github-fixture/issues/8", new Error("HTTP 503")];
+  responses = ["https://github.com/40oleg/github-fixture/issues/8", ...Array(3).fill(new Error("HTTP 503"))];
   await assert.rejects(github.createIssue("Release", "release", ["documentation"]), /503/);
 });
 test("malformed issue label evidence fails closed before repair", async () => {
@@ -405,7 +405,7 @@ test("only a closing PR from the expected repository merged into the release bas
 test("missing release is incomplete while unavailable release metadata propagates", async () => {
   responses = [new Error("gh api failed: Not Found (HTTP 404)")];
   assert.equal(await github.releaseForTag("v0.34.0"), null);
-  responses = [new Error("gh api failed: unavailable (HTTP 503)")];
+  responses = Array(3).fill(new Error("gh api failed: unavailable (HTTP 503)"));
   await assert.rejects(github.releaseForTag("v0.34.0"), /503/);
 });
 const successfulWorkflowRun = { id: 10, run_attempt: 1, run_started_at: "2026-10-31T01:00:00Z", head_sha: "a".repeat(40), head_branch: "v0.34.0", event: "push", status: "completed", conclusion: "success" };
@@ -489,7 +489,7 @@ test("explicit zero milestone counters permit a genuinely empty issue response",
 test("completion membership query explicitly proves empty using bounded REST data that includes PRs", async () => {
   responses = [[]];
   assert.equal(await github.milestoneHasNoOpenMembers(28), true);
-  assert.deepEqual(requests, [["api", "repos/40oleg/github-fixture/issues?milestone=28&state=open&per_page=1"]]);
+  assert.deepEqual(requests, [["api", "repos/40oleg/github-fixture/issues?milestone=28&state=open&per_page=5"]]);
 });
 test("an open PR prevents the completion membership query from proving empty", async () => {
   responses = [[{ number: 611, state: "open", pull_request: { url: "https://api.github.com/repos/40oleg/github-fixture/pulls/611" } }]];
@@ -502,7 +502,7 @@ for (const response of [null, { items: [] }, "not-json"]) {
   });
 }
 test("unavailable open membership response propagates to the completion caller", async () => {
-  responses = [new Error("gh api unavailable (HTTP 503)")];
+  responses = Array(3).fill(new Error("gh api unavailable (HTTP 503)"));
   await assert.rejects(github.milestoneHasNoOpenMembers(28), /503/);
 });
 test("Nona rechecks the pinned base and integrated gate immediately before merge", async () => {
