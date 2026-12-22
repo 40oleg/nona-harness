@@ -246,7 +246,8 @@
       const ranks = {running:0, blocked:1, queued:2, ready:3, waiting:4, unknown:5};
       const tasks = data.tasks.filter(t => (!filter || t.state === filter) &&
         (!version || (t.milestone || "(none)") === version) &&
-        (!q || [t.title, "#"+t.number, t.milestone, t.reason, ...t.labels, ...t.assignees, ...(t.checks?.failedNames || [])].join(" ").toLowerCase().includes(q)))
+        (!q || [t.title, "#"+t.number, t.milestone, t.reason, ...t.labels, ...t.assignees,
+          ...((t.checks ?? t.staleChecks)?.failedNames || [])].join(" ").toLowerCase().includes(q)))
         .sort((a,b) => ranks[a.state]-ranks[b.state] || a.number-b.number);
       const rows = tasks.map(task => {
         const row = document.createElement("tr"), title = text("td", "", "task");
@@ -257,9 +258,10 @@
         const reason = text("td", task.reason, "reason");
         reason.append(text("div", "Observed " + age(task.observedAt, data.now) + " ago", "muted"));
         const ci = text("td", "—", "checks");
-        if (task.checks) {
-          const c = task.checks;
+        const c = task.checks ?? task.staleChecks;
+        if (c) {
           ci.textContent = c.total ? c.passed+"/"+c.total+" passed" : "No checks reported";
+          if (task.staleChecks) ci.prepend(text("div", "Stale CI · "+clock(c.observedAt), "waiting"));
           if (c.total) ci.append(text("div", c.pending+" pending · "+c.failed+" failed", c.failed ? "check-fail" : "muted"));
           const other = c.total-c.passed-c.pending-c.failed;
           if (other > 0) ci.append(text("div", other+" skipped, neutral or unknown", "muted"));
@@ -268,7 +270,7 @@
             details.dataset.pr = String(task.number);
             details.open = expanded.has(details.dataset.pr);
             list.append(...c.failedNames.map(name => text("li", name, "check-fail")));
-            details.append(text("summary", "Failed checks"), list);
+            details.append(text("summary", task.staleChecks ? "Previously failed checks" : "Failed checks"), list);
             ci.append(details);
           }
         }

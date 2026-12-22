@@ -308,10 +308,6 @@ async function authorize(i: gh.Issue) {
 
 async function tick(base: string): Promise<void> {
   const stopped = () => shutdown.signal.aborted || Date.now() < pausedUntil;
-  if (Date.now() < pausedUntil) {
-    lastPoll = `paused until ${new Date(pausedUntil).toLocaleTimeString()}`;
-    return;
-  }
   const observeCurrent = () => currentVersion((version, reason, scope) => dashboard?.current(version, reason, scope));
   let current = await observeCurrent();
   if (stopped()) return;
@@ -428,6 +424,7 @@ function heartbeat(): void {
   const head =
     `♥ mode=${mode} running=${running.size}/${config.maxParallel} done=${doneCount} failed=${failedCount} ` +
     `${mode === "codex" ? "cost=unreported" : "spent=$" + totalCost.toFixed(2)} | last poll: ${lastPoll}` +
+    (now < pausedUntil ? `, dispatch paused until ${new Date(pausedUntil).toLocaleTimeString()}` : "") +
     (running.size < config.maxParallel && nextPollAt > now ? `, next in ${fmtDuration(nextPollAt - now)}` : "");
   log("info", "status", head);
   for (const a of activity.values()) {
@@ -532,19 +529,23 @@ async function main(): Promise<void> {
 
   while (!shutdown.signal.aborted) {
     const pollStart = Date.now();
-    try {
-      pollFailed = false;
-      await tick(base);
-      dashboard?.pollFinished(!pollFailed);
-    } catch (e: any) {
-      dashboard?.pollFinished(false);
-      if (!shutdown.signal.aborted) {
-        lastPoll = "failed";
-        log("error", "poll", `failed: ${e.message}`);
-        pauseForTransport(e);
+    // Sleeping through a transport pause is not a successful GitHub poll.
+    // Preserve the last real result, its timestamp and its duration.
+    if (pollStart >= pausedUntil) {
+      try {
+        pollFailed = false;
+        await tick(base);
+        dashboard?.pollFinished(!pollFailed);
+      } catch (e: any) {
+        dashboard?.pollFinished(false);
+        if (!shutdown.signal.aborted) {
+          lastPoll = "failed";
+          log("error", "poll", `failed: ${e.message}`);
+          pauseForTransport(e);
+        }
       }
+      lastPollMs = Date.now() - pollStart;
     }
-    lastPollMs = Date.now() - pollStart;
     if (once) break;
     nextPollAt = Date.now() + config.pollIntervalSec * 1000;
     await sleep(config.pollIntervalSec * 1000, undefined, { signal: shutdown.signal }).catch(() => {});
