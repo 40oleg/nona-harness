@@ -881,6 +881,25 @@ interface FailedJobRetry {
   jobIds: number[];
 }
 
+// A rerun uses the original event payload and can cancel a newer label-triggered
+// validation on the same commit. run_number stays stable across attempts.
+async function latestAttempt(sha: string, id: number, attempt: number, conclusion?: string): Promise<boolean> {
+  const pages = await maintenanceAPI("--paginate", "--slurp",
+    `repos/${config.repo}/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`);
+  if (!Array.isArray(pages) || !pages.length || pages.some(p => !Array.isArray(p?.workflow_runs) ||
+      p.total_count !== pages[0].total_count)) throw new Error("Incomplete workflow inventory");
+  const runs = pages.flatMap(p => p.workflow_runs);
+  if (runs.length !== pages[0].total_count || new Set(runs.map(r => r.id)).size !== runs.length ||
+      runs.some(r => r.head_sha !== sha || !Number.isSafeInteger(r.id) || !Number.isSafeInteger(r.workflow_id) ||
+        !Number.isSafeInteger(r.run_number) || !r.event || !r.head_branch))
+    throw new Error("Incomplete workflow inventory");
+  const current = runs.find(r => r.id === id);
+  return !!current && current.status === "completed" && current.run_attempt === attempt &&
+    (conclusion === undefined || current.conclusion === conclusion) &&
+    !runs.some(r => r.workflow_id === current.workflow_id && r.event === current.event &&
+      r.head_branch === current.head_branch && r.run_number > current.run_number && r.conclusion !== "skipped");
+}
+
 /** Find failed jobs of an original, completed Actions attempt on this exact PR head.
  * After one retry, a persistent failure needs a diagnosis rather than another replay. */
 export async function failedJobRetryPlan(pr: PrInfo): Promise<FailedJobRetry[]> {
@@ -902,7 +921,8 @@ export async function failedJobRetryPlan(pr: PrInfo): Promise<FailedJobRetry[]> 
       jobs.some(job => !Number.isSafeInteger(job.id) || job.run_id !== runId || job.status !== "completed"))
       throw new Error("Incomplete failed-job inventory");
     const bad = jobs.filter(job => isFailed(job));
-    if (bad.length) retries.push({ runId, jobIds: bad.map(job => job.id) });
+    if (bad.length && await latestAttempt(pr.headRefOid, runId, 1))
+      retries.push({ runId, jobIds: bad.map(job => job.id) });
   }
   return retries;
 }
@@ -915,8 +935,7 @@ export async function rerunFailedJobs(pr: PrInfo, beforeRetry: () => Promise<voi
     await beforeRetry();
     // Recheck the attempt after the ownership verification, so a concurrent
     // retry or a new attempt cannot lead to a second dispatch.
-    const run = await maintenanceAPI(`repos/${config.repo}/actions/runs/${plan.runId}`);
-    if (run.id !== plan.runId || run.head_sha !== pr.headRefOid || run.run_attempt !== 1 || run.status !== "completed") continue;
+    if (!await latestAttempt(pr.headRefOid, plan.runId, 1)) continue;
     if (plan.jobIds.length === 1)
       await gh("api", "-X", "POST", `repos/${config.repo}/actions/jobs/${plan.jobIds[0]}/rerun`);
     else
@@ -928,13 +947,14 @@ export async function rerunFailedJobs(pr: PrInfo, beforeRetry: () => Promise<voi
 
 /** Re-run the cancelled workflow runs of a commit; returns how many were restarted. */
 export async function rerunCancelled(sha: string, beforeRetry?: () => Promise<void>): Promise<number> {
-  const runs = JSON.parse(await gh("run", "list", "-R", config.repo, "--commit", sha, "--limit", "50", "--json", "databaseId,conclusion,workflowName"));
+  const runs = JSON.parse(await gh("run", "list", "-R", config.repo, "--commit", sha, "--limit", "50", "--json", "databaseId,conclusion,workflowName,attempt"));
   const latest = new Map<string, any>(); // gh lists newest first: only the latest run per workflow counts
   for (const r of runs) if (!latest.has(r.workflowName)) latest.set(r.workflowName, r);
   let n = 0;
   for (const r of latest.values()) {
     if (r.conclusion === "cancelled") {
       await beforeRetry?.();
+      if (!await latestAttempt(sha, r.databaseId, r.attempt, r.conclusion)) continue;
       await gh("run", "rerun", String(r.databaseId), "-R", config.repo);
       n++;
       continue;
@@ -946,6 +966,7 @@ export async function rerunCancelled(sha: string, beforeRetry?: () => Promise<vo
     const bad = jobs.filter((j) => ["failure", "cancelled", "timed_out", "startup_failure"].includes(String(j.conclusion)));
     if (!bad.length || !bad.every((j) => j.conclusion === "cancelled")) continue;
     await beforeRetry?.();
+    if (!await latestAttempt(sha, r.databaseId, r.attempt, r.conclusion)) continue;
     await gh("run", "rerun", String(r.databaseId), "-R", config.repo, "--failed");
     n++;
   }
