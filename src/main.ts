@@ -237,7 +237,7 @@ async function handle(issue: gh.Issue, base: string, approval?: gh.Approval, ahe
     if (ws && cleanup) {
       const { head, verify } = cleanup;
       await removeWorkspace(ws, head, async () => { await verify(); await claim.assertReleased(); shutdown.signal.throwIfAborted(); },
-        ahead ? path => ilog.info(`Preserved published advance workspace at ${path}`) : undefined)
+        ahead || outcome === "published" ? path => ilog.info(`Preserved published workspace at ${path}`) : undefined)
         .catch(error => { setupHolds.add(issue.number); ilog.warn(`workspace retained at ${ws!.dir}: ${error.message}`); });
     }
   }

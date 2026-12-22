@@ -12,6 +12,9 @@ import { sh } from "./sh.js";
 const repoRoot = join(config.workDir, "repos", repositoryStorageKey(config.repo));
 const repoDir = join(repoRoot, "clone");
 const wtRoot = join(repoRoot, "worktrees");
+// An exact local recovery approval belongs to one retained checkout. Keep
+// requiring it until that checkout has been successfully retired under lock.
+const pendingResumes = new Map(Object.entries(config.resumeLocal ?? {}));
 
 // Operations on the shared clone (fetch, worktree add/remove) must not overlap.
 let lock: Promise<unknown> = Promise.resolve();
@@ -71,7 +74,7 @@ export async function assertWorkspaceAvailable(issueNumber: number): Promise<str
   const existing = await lstat(dir).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
   });
-  const approvedHead = config.resumeLocal?.[String(issueNumber)];
+  const approvedHead = pendingResumes.get(String(issueNumber));
   if (approvedHead) {
     if (!existing) throw new Error("Approved retained workspace is missing: " + dir);
     await checkWorkspacePaths(dir);
@@ -84,7 +87,7 @@ export function createWorkspace(issueNumber: number, base: string): Promise<Work
   return serialized(async () => {
     const branch = `nona/issue-${issueNumber}`;
     const dir = await assertWorkspaceAvailable(issueNumber);
-    const approvedHead = config.resumeLocal?.[String(issueNumber)];
+    const approvedHead = pendingResumes.get(String(issueNumber));
     await git(repoDir, "fetch", "--no-prune", "origin");
     // A deleted remote branch can still have a tracking ref. Select a real origin
     // commit and prove the local branch is expendable before pruning worktree metadata.
@@ -184,6 +187,7 @@ export function removeWorkspace(ws: Workspace, publishedHead?: string, beforeRem
       await git(repoDir, "worktree", "move", target, archive);
       if (await git(archive, "rev-parse", "HEAD") !== publishedHead || existsSync(target))
         throw new Error(`Workspace archive requires inspection: ${archive}`);
+      pendingResumes.delete(ws.branch.slice("nona/issue-".length));
       onArchived(archive);
       return;
     }
@@ -212,6 +216,7 @@ export function removeWorkspace(ws: Workspace, publishedHead?: string, beforeRem
     if (!publishedHead || await workspaceHead(ws) !== publishedHead || !await workspaceClean(ws, true))
       throw new Error(`Workspace has unpublished changes; retained: ${target}`);
     await git(repoDir, "worktree", "remove", target);
+    pendingResumes.delete(ws.branch.slice("nona/issue-".length));
     await git(repoDir, "worktree", "prune").catch(() => {});
   });
 }
