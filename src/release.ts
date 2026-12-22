@@ -1,6 +1,7 @@
 import { workerRules } from "./worker-rules.js";
 import { isNonaTarget } from "./nona-target.js";
 import { RefreshQueue, type RefreshCandidate } from "./refresh-queue.js";
+import { releaseMemo } from "./throughput.js";
 import { runAgent, type AuthMode } from "./agent.js";
 import { AgentCleanupError } from "./agent-process.js";
 import { config, labels } from "./config.js";
@@ -724,8 +725,12 @@ async function branchJob(n: number, kind: Job["kind"], pr: gh.PrInfo, ctx: JobCt
   const ilog = forIssue(n);
   if (ctx.signal.aborted) throw new Error("PR maintenance cancelled before acquisition");
   const expectedHead = pr.headRefOid;
+  // Only reuse the release order for this branch job's short bursts of
+  // ownership checks. Head, base, issue and claim reads always remain live.
+  // Merge, tagging and milestone closure never consult this memo.
+  const branchVersion = releaseMemo();
   const eligibleVersion = async () => {
-    const live = await currentVersion();
+    const live = await branchVersion(() => currentVersion());
     if (!ctx.advanceVersion) return live;
     if (!isNonaTarget(config.repo) || !(await workAheadVersions(live)).includes(ctx.advanceVersion)) return undefined;
     return ctx.advanceVersion;

@@ -1,4 +1,5 @@
 import { isNonaTarget } from "./nona-target.js";
+import { setTimeout as pause } from "node:timers/promises";
 import { nonaRepository, nonaRepositoryId } from "../scripts/repository-target.mjs";
 import { config, labels } from "./config.js";
 import { sh } from "./sh.js";
@@ -19,8 +20,38 @@ export interface Issue {
 
 const ISSUE_FIELDS = "number,title,body,url,labels,milestone,author,assignees";
 
-/** GitHub calls never take minutes; a hung one (dropped connection) is killed and retried next poll. */
-const gh = (...args: string[]) => sh("gh", args, undefined, 3 * 60_000);
+/** Allow only known reads. Even a field without -X can turn gh api into a POST. */
+function retryableRead(args: string[]): boolean {
+  if (args[0] !== "api")
+    return ["issue", "pr", "repo", "run"].includes(args[0]) && ["view", "list"].includes(args[1]);
+  if (args[1] === "graphql") {
+    // Only the fixed check inventory query, never arbitrary documents or mutations.
+    return args[2] === "-f" && args[3] === "query=" + checkQuery && args.length % 2 === 0 &&
+      args.slice(4).every((arg, index) => index % 2 ? /^(owner|repo|sha|cursor)=/.test(arg) : arg === "-f");
+  }
+  let endpoint = false;
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--paginate" || arg === "--slurp") continue;
+    if (arg === "--jq" && args[i + 1] && !args[i + 1].startsWith("-")) { i++; continue; }
+    if (endpoint || !(arg === "user" || arg.startsWith("repos/"))) return false;
+    endpoint = true;
+  }
+  return endpoint;
+}
+
+async function gh(...args: string[]): Promise<string> {
+  const retries = retryableRead(args) ? 2 : 0;
+  for (let attempt = 0; ; attempt++) {
+    try { return await sh("gh", args, undefined, 3 * 60_000); }
+    catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (attempt >= retries || !/\bHTTP (?:502|503|504)\b|\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED)\b|timed out|connection reset|TLS handshake timeout|i\/o timeout|unexpected EOF/i.test(message))
+        throw error;
+      await pause(attempt === 0 ? 250 : 600);
+    }
+  }
+}
 
 /** Bounded REST boundary for the maintenance protocol; never uses the status ID cache. */
 export async function maintenanceAPI(...args: string[]): Promise<any> {
@@ -482,7 +513,7 @@ export async function issuesInMilestone(milestone: string | Milestone, includeOp
 
 /** REST issues include PRs; counters and issue-only lists cannot prove there is no open member. */
 export async function milestoneHasNoOpenMembers(number: number): Promise<boolean> {
-  const members = JSON.parse(await gh("api", `repos/${config.repo}/issues?milestone=${number}&state=open&per_page=1`));
+  const members = JSON.parse(await gh("api", `repos/${config.repo}/issues?milestone=${number}&state=open&per_page=5`));
   if (!Array.isArray(members)) throw new Error(`Invalid open milestone member metadata for ${number}`);
   return members.length === 0;
 }
