@@ -190,6 +190,7 @@ mock.module("../src/github.ts", { namedExports: {
   listTags: async () => { checkError("tags"); return fixture.tags; },
   listMilestones: async (state = "open") => { checkError("milestones"); return fixture.milestones.filter((m) => state === "all" || m.state === state); },
   issuesInMilestone: async (ms: string | { title: string }, includeOpenPRs = false) => {
+    if (onMembers) await onMembers(typeof ms === "string" ? ms : ms.title);
     checkError("issues");
     const members = fixture.members[typeof ms === "string" ? ms : ms.title] ?? [];
     return includeOpenPRs && fixture.openMembership === "open-pr" ? [...members, member(919, "Open PR", "OPEN")] : members;
@@ -494,6 +495,31 @@ test("evidence reads are shared briefly and an expired success cannot hide an ou
   fixture.error = "release";
   clock += 15_001;
   assert.equal(await releases.currentVersion(), "v0.34.0");
+});
+let onMembers: ((title: string) => Promise<void>) | undefined;
+test("Nona reads three closed memberships at most and consumes errors in release order", async t => {
+  const repo = config.repo;
+  t.after(() => { config.repo = repo; onMembers = undefined; });
+  config.repo = "nona-friends/nona";
+  fixture.milestones = [34,35,36,37].map(n => milestone(n, "v0." + n + ".0", "closed"));
+  fixture.tags = fixture.milestones.map(m => m.title);
+  const reads: string[] = [];
+  onMembers = async title => {
+    reads.push(title);
+    if (title === "v0.35.0") throw Error("unavailable second membership");
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  fixture.openMembership = "open-pr";
+  assert.equal(await releases.currentVersion(), "v0.34.0");
+  assert.deepEqual(reads, fixture.tags.slice(0, 3));
+  fixture.openMembership = undefined;
+  reads.length = 0;
+  await assert.rejects(releases.currentVersion(), /unavailable second membership/);
+  assert.deepEqual(reads, fixture.tags.slice(0, 3));
+  reads.length = 0;
+  await assert.rejects(releases.manageReleases("main"), /unavailable second membership/);
+  assert.deepEqual(reads, fixture.tags.slice(0, 3));
+  assert.deepEqual(fixture.actions, []);
 });
 test("concurrent release-order guards share one live scan and a later call verifies again", async () => {
   fixture.milestones[1].state = "closed";

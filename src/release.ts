@@ -234,14 +234,32 @@ function prefetchHistory(milestones: gh.Milestone[], tags: Set<string>) {
   const closed = milestones.filter(m => m.state === "closed" && parseVer(m.title) &&
     requiresReleaseEvidence(m.title) && tags.has(tagFor(m.title))).sort((a,b) => cmp(parseVer(a.title)!,parseVer(b.title)!));
   const reads = new Map<gh.Milestone, ReturnType<typeof readReleaseStatus>>();
-  return (m: gh.Milestone) => {
+  // Scope speculative reads to this scan. A later rejection must neither
+  // escape unhandled nor override the first unfinished release.
+  const members = new Map<gh.Milestone, Promise<() => gh.MilestoneIssue[]>>();
+  function start(m: gh.Milestone) {
     if (m.state === "closed" && !reads.has(m)) {
       const index = closed.indexOf(m);
       if (index >= 0) for (const item of closed.slice(index, index + 3)) {
         reads.set(item, readReleaseStatus(tagFor(item.title)));
+        if (isNonaTarget(config.repo)) {
+          members.set(item, gh.issuesInMilestone(item).then(
+            issues => () => issues, error => () => { throw error; },
+          ));
+        }
       }
     }
-    return reads.get(m) ?? readReleaseStatus(tagFor(m.title));
+  }
+  return {
+    async issues(m: gh.Milestone) {
+      if (isNonaTarget(config.repo)) start(m);
+      const pending = members.get(m);
+      return pending ? (await pending)() : gh.issuesInMilestone(m);
+    },
+    status(m: gh.Milestone) {
+      start(m);
+      return reads.get(m) ?? readReleaseStatus(tagFor(m.title));
+    },
   };
 }
 
@@ -255,8 +273,8 @@ async function inspectCurrentVersion(): Promise<CurrentRelease> {
     const strict = requiresReleaseEvidence(m.title);
     const tagged = tags.has(tagFor(m.title));
     if (!strict && tagged) continue; // historical compatibility before the explicit floor
-    const [issues, status] = await Promise.all([gh.issuesInMilestone(m),
-      strict && tagged ? evidence(m) : undefined]);
+    const [issues, status] = await Promise.all([evidence.issues(m),
+      strict && tagged ? evidence.status(m) : undefined]);
     verifyMilestoneMembers(m, issues);
     if (issues.length === 0 && !assigned.has(m.title) && m.state === "open" && !tagged && !isReleaseAnchor(m.title)) continue;
     const scope = releaseScope(m, issues);
@@ -912,11 +930,11 @@ export async function manageReleases(base: string): Promise<void> {
       if (ms.state === "open") await gh.closeMilestone(ms.number);
       continue;
     }
-    const issues = await gh.issuesInMilestone(ms);
+    const issues = await evidence.issues(ms);
     verifyMilestoneMembers(ms, issues);
     if (issues.length === 0 && ms.state === "open" && !tags.includes(tag) && !isReleaseAnchor(ms.title)) continue;
     if (strict && tags.includes(tag)) {
-      const status = await evidence(ms);
+      const status = await evidence.status(ms);
       if (!status.complete || !(await milestoneWorkClosed(ms, issues, status))) {
         const why = status.complete ? "milestone has open work or unavailable completion evidence" : status.reason;
         once(`publish-wait-${tag}-${why}`, () => log("info", "release", `${tag}: waiting for release completion — ${why}`));
