@@ -3,12 +3,14 @@ import { beforeEach, mock, test } from "node:test";
 
 process.env.NONA_REPO = "owner/repo";
 let calls: string[][], delays: number[], responses: (string | Error)[];
+let readPage: ((args: string[]) => Promise<string>) | undefined;
 mock.module("node:timers/promises", { namedExports: {
   setTimeout: async (ms: number) => { delays.push(ms); },
 } });
 mock.module("../src/sh.ts", { namedExports: {
   sh: async (_cmd: string, args: string[]) => {
     calls.push(args);
+    if (readPage && args[1] === "graphql") return readPage(args);
     const response = responses.shift();
     if (response instanceof Error) throw response;
     assert.ok(response, "unexpected replay");
@@ -16,7 +18,41 @@ mock.module("../src/sh.ts", { namedExports: {
   },
 } });
 const github = await import("../src/github.js");
-beforeEach(() => { calls = []; delays = []; responses = []; });
+beforeEach(() => { calls = []; delays = []; responses = []; readPage = undefined; });
+
+test("Nona overlaps at most three inventories and preserves PR order on an isolated failure", async () => {
+  const { config } = await import("../src/config.js");
+  const repo = config.repo;
+  try {
+    config.repo = "nona-friends/nona";
+    const prs = Array.from({ length: 8 }, (_, index) => ({
+      number: index + 1, state: "OPEN", baseRefName: "main", headRefName: "nona/issue-" + (index + 1),
+      headRefOid: String(index + 1).repeat(40), isCrossRepository: false,
+      headRepository: { nameWithOwner: config.repo }, statusCheckRollup: [{ name: "quick" }],
+    }));
+    responses = [JSON.stringify(prs)];
+    let active = 0, peak = 0;
+    readPage = async args => {
+      const oid = args.find(x => x.startsWith("sha="))!.slice(4);
+      peak = Math.max(peak, ++active);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (oid === prs[0].headRefOid) await new Promise<void>(resolve => setImmediate(resolve));
+      active--;
+      if (oid === prs[1].headRefOid) throw Error("HTTP 403");
+      return JSON.stringify({ data: { repository: { object: { oid, statusCheckRollup: { contexts: {
+        totalCount: 1, pageInfo: { hasNextPage: false },
+        nodes: [{ id: oid, __typename: "CheckRun", name: "quick", status: "QUEUED" }],
+      } } } } } });
+    };
+    const result = await github.listHarnessPRs("main");
+    assert.equal(peak, 3);
+    assert.equal(active, 0);
+    assert.equal(calls.length, 9);
+    assert.deepEqual(result.map(p => p.number), prs.map(p => p.number));
+    assert.deepEqual(result.filter(p => p.incompleteChecks).map(p => p.number), [2]);
+    for (const p of result) if (p.number !== 2) assert.equal(p.statusCheckRollup[0].id, p.headRefOid);
+  } finally { config.repo = repo; }
+});
 
 test("paginated reads retry the same request with bounded backoff", async () => {
   responses = [new Error("Bad Gateway (HTTP 502)"), new Error("HTTP 503"), "[[]]"];

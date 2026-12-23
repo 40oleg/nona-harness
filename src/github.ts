@@ -728,21 +728,24 @@ async function completeRollup(pr: PrInfo) {
 export async function listHarnessPRs(base: string, observeOther?: (pr: PrInfo) => void): Promise<PrInfo[]> {
   const prs: PrInfo[] = JSON.parse(await gh("pr", "list", "-R", config.repo, "--state", "open", "--limit", "1000",
     "--base", base, "--json", prIdentityFields + ",number,body,baseRefOid,headRefOid,isDraft,mergeable,mergeStateStatus,createdAt,statusCheckRollup"));
-  const normalized: PrInfo[] = [];
-  for (const p of prs) {
-    // Dashboard-only branches can have the same large matrices as managed PRs.
-    // The ownership filter below remains independent of check collection.
-    if ((harnessBranch.test(p.headRefName) || (observeOther && isNonaTarget(config.repo))) &&
-        sameRepoPR(p, base, p.headRefName)) {
+  // Overlap only independent reads. Each PR walks its own cursors in order.
+  // Keep the original list order for observation and maintenance decisions.
+  const nona = isNonaTarget(config.repo);
+  const pending = prs.values();
+  async function collect() {
+    for (const p of pending) {
+      if (!(harnessBranch.test(p.headRefName) || (observeOther && nona)) ||
+          !sameRepoPR(p, base, p.headRefName)) continue;
       try { await completeRollup(p); }
       catch {
         p.statusCheckRollup = [{ name: "Incomplete GitHub check inventory", status: "UNKNOWN" }];
         p.incompleteChecks = true;
       }
     }
-    normalized.push({ ...p, evidencePending: p.body?.includes("<!-- nona-hosted-evidence -->"),
-      statusCheckRollup: latestChecks(p.statusCheckRollup ?? []) });
   }
+  await Promise.all(Array.from({ length: nona ? Math.min(3, prs.length) : 1 }, collect));
+  const normalized = prs.map(p => ({ ...p, evidencePending: p.body?.includes("<!-- nona-hosted-evidence -->"),
+    statusCheckRollup: latestChecks(p.statusCheckRollup ?? []) }));
   return normalized.filter(p => {
     if (harnessBranch.test(p.headRefName) && sameRepoPR(p, base, p.headRefName)) return true;
     observeOther?.(p);
