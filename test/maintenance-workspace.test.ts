@@ -49,6 +49,7 @@ mock.module("../src/sh.ts", { namedExports: {
     if (args.includes("--abbrev-ref")) return currentBranch;
     if (args[0] === "rev-parse") return "a".repeat(40);
     if (args[0] === "status") return changed;
+    if (args.join(" ") === "diff --cached --name-only" && changed === "M fix.txt") return "fix.txt";
     return "";
   },
 } });
@@ -220,7 +221,11 @@ test("ordinary unchanged workspace does not create a commit", async () => {
 test("host commit checks ownership after asynchronous staging, before invoking git commit", async () => {
   changed = "M fix.txt";
   await assert.rejects(git.commitAll(ws, "must not commit", async () => {
-    assert.deepEqual(calls.at(-1), ["add", "-A"]);
+    assert.deepEqual(calls.slice(-3), [
+      ["add", "-u"],
+      ["add", "-A", "--", ".", ":(top,icase,exclude).npm-cache/node-compile-cache"],
+      ["diff", "--cached", "--name-only"],
+    ]);
     throw new Error("claim handed off during staging");
   }), /claim handed off/);
   assert.ok(!calls.some(a => a.includes("commit")));
