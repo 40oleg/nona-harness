@@ -708,11 +708,20 @@ const checkQuery = `query($owner:String!, $repo:String!, $sha:GitObjectID!, $cur
 }`;
 
 async function completeRollup(pr: PrInfo) {
-  if (!Array.isArray(pr.statusCheckRollup) || pr.statusCheckRollup.length < 100) return;
+  // A short CLI summary has no totalCount or cursor. For Nona, verify even
+  // small nonempty summaries against the exact commit before trusting them.
+  if (!Array.isArray(pr.statusCheckRollup) || !pr.statusCheckRollup.length) return;
+  const minimum = Math.min(100, pr.statusCheckRollup.length);
+  if (minimum < 100 && !isNonaTarget(config.repo)) return;
   const [owner, repo] = config.repo.split("/");
-  pr.statusCheckRollup = await readChecks(pr.headRefOid, cursor =>
+  const inventory = await readChecks(pr.headRefOid, cursor =>
     maintenanceAPI("graphql", "-f", "query=" + checkQuery, "-f", "owner=" + owner, "-f", "repo=" + repo,
-      "-f", "sha=" + pr.headRefOid, ...(cursor ? ["-f", "cursor=" + cursor] : [])));
+      "-f", "sha=" + pr.headRefOid, ...(cursor ? ["-f", "cursor=" + cursor] : [])), minimum);
+  const identity = (c: any) => c.__typename === "StatusContext" ? "status:" + c.context : "job:" + c.name;
+  const names = new Set(inventory.map(identity));
+  if (pr.statusCheckRollup.some(c => !names.has(identity(c))))
+    throw Error("Pinned check inventory omitted a PR check");
+  pr.statusCheckRollup = inventory;
 }
 
 /** Open PRs the harness opened (branch nona/issue-N). */
@@ -745,7 +754,10 @@ export async function listHarnessPRs(base: string, observeOther?: (pr: PrInfo) =
  * survive in either array order so an earlier success can't mask missing evidence.
  */
 export function latestChecks(checks: any[]): any[] {
-  const key = (c: any) => c.__typename === "StatusContext" ? `status:${c.context}` : `${c.workflowName ?? ""}\u0000${c.name ?? ""}`;
+  // Metadata-only PR events can skip every job while the original run is still
+  // executing. Deduplicate skips separately so they cannot replace real results.
+  const key = (c: any) => c.__typename === "StatusContext" ? `status:${c.context}`
+    : JSON.stringify([c.workflowName ?? "", c.name ?? "", String(c.conclusion).toUpperCase() === "SKIPPED"]);
   const at = (c: any) => Date.parse(c.__typename === "StatusContext" ? c.createdAt : c.startedAt);
   const newest = new Map<string, number>();
   for (const c of checks) {
