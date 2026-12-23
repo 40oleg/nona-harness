@@ -664,8 +664,17 @@ export interface ReleaseWorkflowRun {
 }
 
 /** Require a complete bounded set for this exact commit and workflow; manual dry runs do not count. */
-export async function releaseWorkflowRuns(sha: string): Promise<ReleaseWorkflowRun[]> {
-  const result = JSON.parse(await gh("api", `repos/${config.repo}/actions/workflows/${encodeURIComponent(config.releaseWorkflow)}/runs?head_sha=${encodeURIComponent(sha)}&event=push&per_page=100`));
+export async function releaseWorkflowRuns(sha: string, tag?: string): Promise<ReleaseWorkflowRun[]> {
+  const path = `repos/${config.repo}/actions/workflows/${encodeURIComponent(config.releaseWorkflow)}/runs?head_sha=${encodeURIComponent(sha)}&event=push&per_page=100`;
+  const runs = await readReleaseRuns(path);
+  // A transient empty Actions index can make a published release look unfinished.
+  // Never replace a nonempty result or use an earlier successful observation.
+  if (runs.length || !tag) return runs;
+  return readReleaseRuns(path + "&branch=" + encodeURIComponent(tag));
+}
+
+async function readReleaseRuns(path: string): Promise<ReleaseWorkflowRun[]> {
+  const result = JSON.parse(await gh("api", path));
   if (!Array.isArray(result?.workflow_runs) || !Number.isSafeInteger(result.total_count) ||
     result.total_count < 0 || result.total_count > 100 || result.total_count !== result.workflow_runs.length)
     throw new Error("Incomplete or invalid release workflow metadata");
