@@ -40,13 +40,35 @@ const failingPR = { ...candidate, statusCheckRollup: [
   { status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://github.com/40oleg/github-fixture/actions/runs/99/job/101" },
   { status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://github.com/40oleg/github-fixture/actions/runs/99/job/102" },
 ] };
-const firstRun = { id: 99, head_sha: candidate.headRefOid, run_attempt: 1, status: "completed" };
+const firstRun = { id: 99, head_sha: candidate.headRefOid, run_attempt: 1, status: "completed",
+  workflow_id: 5, run_number: 12, event: "pull_request", head_branch: candidate.headRefName, conclusion: "failure" };
+const inventory = (...runs: typeof firstRun[]) => [{ total_count: runs.length, workflow_runs: runs }];
+const newer = { ...firstRun, id: 100, run_number: 13, status: "queued", conclusion: "" };
 const firstJobs = [{ total_count: 2, jobs: [
   { id: 101, run_id: 99, status: "completed", conclusion: "failure" },
   { id: 102, run_id: 99, status: "completed", conclusion: "success" },
 ] }];
+test("a newer label event blocks stale retries during planning and after claim verification", async () => {
+  responses = [firstRun, firstJobs, inventory(newer, firstRun)];
+  assert.deepEqual(await github.failedJobRetryPlan(failingPR), []);
+  responses = [firstRun, firstJobs, inventory(firstRun), inventory(newer, firstRun)];
+  assert.equal(await github.rerunFailedJobs(failingPR, async () => {}), 0);
+  assert.ok(!requests.some(args => args.includes("POST")));
+});
+test("cancelled workflows are rechecked after ownership verification", async () => {
+  const cancelled = { ...firstRun, conclusion: "cancelled" };
+  const list = [{ databaseId: 99, workflowName: "CI", attempt: 1, conclusion: "cancelled" }];
+  responses = [list, inventory(cancelled, newer)];
+  assert.equal(await github.rerunCancelled(candidate.headRefOid), 0);
+  responses = [list, inventory(cancelled), ""];
+  assert.equal(await github.rerunCancelled(candidate.headRefOid), 1);
+});
+test("truncated run inventory cannot authorize replay", async () => {
+  responses = [firstRun, firstJobs, [{ total_count: 2, workflow_runs: [firstRun] }]];
+  await assert.rejects(github.failedJobRetryPlan(failingPR), /Incomplete workflow/);
+});
 test("a single failed job is retried by exact id without restarting successful jobs", async () => {
-  responses = [firstRun, firstJobs, firstRun, ""];
+  responses = [firstRun, firstJobs, inventory(firstRun), inventory(firstRun, { ...newer, workflow_id: 6 }), ""];
   let guards = 0;
   assert.equal(await github.rerunFailedJobs(failingPR, async () => { guards++; }), 1);
   assert.equal(guards, 1);
@@ -65,7 +87,7 @@ test("an incomplete job inventory cannot dispatch a retry", async () => {
   assert.ok(!requests.some(args => args.includes("POST")));
 });
 test("an independently restarted run cannot be dispatched again", async () => {
-  responses = [firstRun, firstJobs, { ...firstRun, run_attempt: 2 }];
+  responses = [firstRun, firstJobs, inventory(firstRun), inventory({ ...firstRun, run_attempt: 2 })];
   assert.equal(await github.rerunFailedJobs(failingPR, async () => {}), 0);
   assert.ok(!requests.some(args => args.includes("POST")));
 });
