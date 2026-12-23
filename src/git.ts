@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, readlink, realpath } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, readlink, realpath, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { assertWorkDirectory, config } from "./config.js";
@@ -295,15 +295,75 @@ export async function workspaceHead(ws: Workspace): Promise<string> {
   return sha;
 }
 
+const unreleased = "# Changelog\n\n## Unreleased\n\n";
+
+// Both branches must have prepended complete, independently attributed bullets
+// to the exact same history. Never infer a resolution from marker text alone.
+function additions(base: string, side: string): string | undefined {
+  if (!base.startsWith(unreleased) || !side.startsWith(unreleased)) return;
+  const history = base.slice(unreleased.length);
+  if (!history || !side.endsWith(history) || side.length <= base.length) return;
+  const extra = side.slice(unreleased.length, side.length - history.length);
+  if (!extra.endsWith("\n\n")) return;
+  for (const entry of extra.slice(0, -2).split("\n\n")) {
+    const [first, ...rest] = entry.split("\n");
+    if (!first.startsWith("- ") || rest.some(line => !line.startsWith("  ")) || !/#\d+\b/.test(entry)) return;
+  }
+  return extra;
+}
+
+export async function resolveChangelogConflict(ws: Workspace): Promise<boolean> {
+  const name = "CHANGELOG.md";
+  const index = await git(ws.dir, "ls-files", "--unmerged", "-z");
+  const entries = index.split("\0").filter(Boolean);
+  if (entries.length !== 3 || entries.some((line, i) =>
+    !line.startsWith("100644 ") || !line.endsWith(` ${i + 1}\t${name}`))) return false;
+  if (await git(ws.dir, "ls-files", "--others", "--exclude-standard", "-z") ||
+      await git(ws.dir, "diff", "--name-only", "-z", "--", ".", ":(exclude)CHANGELOG.md")) return false;
+  const file = join(ws.dir, name);
+  const stat = await lstat(file);
+  if (!stat.isFile() || stat.nlink !== 1 || relative(file, await realpath(file)) !== "") return false;
+  const blobs = await Promise.all([1, 2, 3].map(async stage => {
+    const { stdout } = await execFileAsync("git", ["show", `:${stage}:${name}`],
+      { cwd: ws.dir, encoding: "utf8", maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+    return stdout;
+  }));
+  if (blobs.some(text => /[\r\0\uFFFD]|^(?:<<<<<<<|=======|>>>>>>>|\|{7})/m.test(text))) return false;
+  const [base, ours, theirs] = blobs;
+  const local = additions(base, ours);
+  const incoming = additions(base, theirs);
+  if (!local || !incoming) return false;
+  const issues = new Set(local.match(/#\d+\b/g));
+  if (incoming.match(/#\d+\b/g)?.some(id => issues.has(id))) return false;
+  const history = base.slice(unreleased.length);
+  const current = await readFile(file, "utf8");
+  const expected = unreleased + "<<<<<<< HEAD\n" + local.slice(0, -1) + "=======\n" +
+    incoming.slice(0, -1) + `>>>>>>> origin/${ws.base}\n\n` + history;
+  const eol = current.includes("\r\n") ? "\r\n" : "\n";
+  if (current !== expected.replaceAll("\n", eol)) return false;
+  await writeFile(file, (unreleased + local + incoming + history).replaceAll("\n", eol));
+  await git(ws.dir, "diff", "--check");
+  await git(ws.dir, "add", "--", name);
+  await git(ws.dir, "diff", "--cached", "--check");
+  if (await hasConflicts(ws)) throw new Error("Changelog merge still has unresolved entries");
+  return true;
+}
+
 /** Merge origin/base into the branch. Returns false (leaving the conflicts in place) on conflict. */
 export async function mergeBaseInto(ws: Workspace): Promise<boolean> {
+  const cleanNona = isNonaRepository(config.repo) &&
+    !(await git(ws.dir, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"));
   await git(ws.dir, "fetch", "origin", ws.base);
   try {
     await git(ws.dir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
       "merge", "--no-commit", "--no-ff", `origin/${ws.base}`);
     return true;
   } catch (error) {
-    if (await hasConflicts(ws)) return false;
+    if (await hasConflicts(ws)) {
+      if (!cleanNona) return false;
+      await checkWorkspacePaths(ws.dir);
+      return resolveChangelogConflict(ws);
+    }
     throw error;
   }
 }
