@@ -535,8 +535,20 @@ test("Nona rechecks the pinned base and integrated gate immediately before merge
     const base = "b".repeat(40);
     const gate = { name: "Integrated " + base, workflowName: "PR validation", status: "COMPLETED", conclusion: "SUCCESS" };
     const pr = { ...livePR, headRepository: { nameWithOwner: config.repo }, baseRefOid: base, statusCheckRollup: [gate] };
+    const inventory = (...checks: typeof gate[]) => ({ data: { repository: { object: {
+      oid: pr.headRefOid, statusCheckRollup: { contexts: {
+        totalCount: checks.length, pageInfo: { hasNextPage: false },
+        nodes: checks.map((c, i) => ({ ...c, id: String(i), __typename: "CheckRun",
+          checkSuite: { workflowRun: { workflow: { name: c.workflowName } } } })),
+      } },
+    } } } });
+    responses = [[], pr, inventory(gate, { ...gate, name: "unlisted", conclusion: "FAILURE" })];
+    await assert.rejects(github.mergePR(pr, "main"), /checks/);
+    responses = [[], { ...pr, statusCheckRollup: [{ ...gate, name: "missing", conclusion: "FAILURE" }] }, inventory(gate)];
+    await assert.rejects(github.mergePR(pr, "main"), /omitted/);
+    assert.ok(!requests.some(args => args[1] === "merge"));
     for (const change of [{baseRefOid: "c".repeat(40)}, {statusCheckRollup: [{...gate, name: "quick"}]}]) {
-      responses = [[], { ...pr, ...change }];
+      responses = [[], { ...pr, ...change }, inventory(...(change.statusCheckRollup ?? [gate]))];
       await assert.rejects(github.mergePR(pr, "main"), /integrated/);
       assert.ok(!requests.some(args => args[1] === "merge"));
     }
@@ -545,11 +557,11 @@ test("Nona rechecks the pinned base and integrated gate immediately before merge
       { ref: "refs/heads/other", object: { type: "commit", sha: base } },
       { ref: "refs/heads/main", object: { type: "tag", sha: base } }, {},
     ]) {
-      responses = [[], pr, ref];
+      responses = [[], pr, inventory(gate), ref];
       await assert.rejects(github.mergePR(pr, "main"), /live base/i);
       assert.ok(!requests.some(args => args[1] === "merge"));
     }
-    responses = [[], pr, { ref: "refs/heads/main", object: { type: "commit", sha: base } }, ""];
+    responses = [[], pr, inventory(gate), { ref: "refs/heads/main", object: { type: "commit", sha: base } }, ""];
     await github.mergePR(pr, "main");
     assert.equal(requests.at(-2)?.[1], "repos/nona-friends/nona/git/ref/heads/main");
     assert.ok(requests.at(-1)?.includes(pr.headRefOid));
@@ -571,6 +583,20 @@ for (const conflict of [
     }
   });
 }
+test("skipped metadata runs cannot erase an executed or queued check", () => {
+  const skip = { ...success, conclusion: "SKIPPED", startedAt: "2026-10-20T02:00:00Z" };
+  const previous = { ...skip, startedAt: success.startedAt };
+  assert.deepEqual(github.latestChecks([previous, skip]), [skip]);
+  for (const actual of [success, { ...success, conclusion: "FAILURE" },
+    { ...success, status: "QUEUED", conclusion: null }]) {
+    for (const input of [[actual, skip], [skip, actual]]) {
+      const checks = github.latestChecks(input);
+      assert.ok(checks.includes(actual));
+      assert.equal(github.checksSucceeded([...checks, { ...success, name: "other" }]), actual === success);
+    }
+  }
+});
+
 test("a clearly later successful rerun still supersedes an old failure", () => {
   const red = { ...success, conclusion: "FAILURE", startedAt: "2026-10-20T00:59:00Z" };
   for (const checks of [[success, red], [red, success]]) assert.deepEqual(github.latestChecks(checks), [success]);

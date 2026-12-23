@@ -1,5 +1,5 @@
 /** Fetch the entire rollup pinned to one commit. Never infer success from a partial page. */
-export async function readChecks(sha: string, fetchPage: (cursor?: string) => Promise<any>): Promise<any[]> {
+export async function readChecks(sha: string, fetchPage: (cursor?: string) => Promise<any>, minimum = 100): Promise<any[]> {
   if (!/^[0-9a-f]{40}$/i.test(sha)) throw Error("Invalid check commit");
   let cursor: string | undefined, total: number | undefined;
   const checks: any[] = [];
@@ -9,7 +9,7 @@ export async function readChecks(sha: string, fetchPage: (cursor?: string) => Pr
     const commit = result?.data?.repository?.object;
     const page = commit?.statusCheckRollup?.contexts;
     if (result?.errors?.length || commit?.oid !== sha || !Array.isArray(page?.nodes) ||
-        !Number.isSafeInteger(page.totalCount) || page.totalCount < 100 || page.totalCount > 10000 ||
+        !Number.isSafeInteger(page.totalCount) || page.totalCount < minimum || page.totalCount > 10000 ||
         (total !== undefined && total !== page.totalCount) || typeof page.pageInfo?.hasNextPage !== "boolean")
       throw Error("Inconsistent check inventory for " + sha);
     total = page.totalCount;
