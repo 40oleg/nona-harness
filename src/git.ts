@@ -240,13 +240,25 @@ export async function reattach(ws: Workspace): Promise<void> {
   await git(ws.dir, "checkout", "--no-overwrite-ignore", ws.branch);
 }
 
+const compileCache = ":(top,icase).npm-cache/node-compile-cache";
+const automaticPaths = ["--", ".", ":(top,icase,exclude).npm-cache/node-compile-cache"];
+
+async function stageWorkspace(dir: string): Promise<void> {
+  // Do not silently unstage someone else's additions. Keep existing tracked
+  // edits and deletions, including cleanups of previously committed caches.
+  if (await git(dir, "diff", "--cached", "--no-renames", "--diff-filter=A", "--name-only", "--", compileCache))
+    throw new Error("New Node compile cache files already staged; workspace retained for review");
+  await git(dir, "add", "-u");
+  await git(dir, "add", "-A", ...automaticPaths);
+}
+
 /** Commit anything the agent left uncommitted. Returns true if something was committed. */
 export async function commitAll(ws: Workspace, message: string, beforeCommit?: () => Promise<void>): Promise<boolean> {
   await reattach(ws);
   const status = await git(ws.dir, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none");
-  const merging = !status && await git(ws.dir, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").then(() => true, () => false);
-  if (!status && !merging) return false;
-  await git(ws.dir, "add", "-A");
+  if (status) await stageWorkspace(ws.dir);
+  const staged = status && await git(ws.dir, "diff", "--cached", "--name-only");
+  if (!staged && !await git(ws.dir, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").then(() => true, () => false)) return false;
   await beforeCommit?.();
   await git(ws.dir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
     "commit", "-m", message);
@@ -376,7 +388,7 @@ export async function stageResolvedConflicts(ws: Workspace): Promise<void> {
   await git(ws.dir, "diff", "--cached", "--check");
   // Neither diff view includes new files. Preflight each before touching the
   // real index; Git recognizes /dev/null on Windows as well as POSIX hosts.
-  const { stdout } = await execFileAsync("git", ["ls-files", "--others", "--exclude-standard", "-z"],
+  const { stdout } = await execFileAsync("git", ["ls-files", "--others", "--exclude-standard", "-z", ...automaticPaths],
     { cwd: ws.dir, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 3 * 60_000, windowsHide: true });
   const untracked = stdout.split("\0").filter(Boolean);
   for (const path of untracked) {
@@ -390,7 +402,7 @@ export async function stageResolvedConflicts(ws: Workspace): Promise<void> {
       }
     }
   }
-  await git(ws.dir, "add", "-A");
+  await stageWorkspace(ws.dir);
 }
 
 export async function hasConflicts(ws: Workspace): Promise<boolean> {
