@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -10,13 +10,16 @@ process.env.NONA_WORK_AHEAD = "0";
 const { commitAll, hasConflicts, resolveChangelogConflict, stageResolvedConflicts } = await import("../src/git.js");
 
 function fixture(notes?: { base: string; local: string; incoming: string; other?: boolean }) {
-  const dir = mkdtempSync(join(tmpdir(), "nona-git-conflicts-"));
+  // Windows runners can expose TEMP via an 8.3 alias. Use the canonical
+  // checkout path so the resolver's realpath safeguard stays enabled.
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "nona-git-conflicts-")));
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   git("init", "-b", "main");
   git("config", "user.name", "fixture");
   git("config", "user.email", "fixture@example.test");
   git("config", "commit.gpgsign", "false");
   git("config", "core.autocrlf", "false");
+  git("config", "merge.conflictStyle", "merge");
   writeFileSync(join(dir, "CHANGELOG.md"), notes?.base ?? "base\n");
   writeFileSync(join(dir, "obsolete.txt"), "remove after resolving\n");
   git("add", "-A");
