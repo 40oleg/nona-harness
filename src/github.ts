@@ -730,7 +730,10 @@ export async function listHarnessPRs(base: string, observeOther?: (pr: PrInfo) =
     "--base", base, "--json", prIdentityFields + ",number,body,baseRefOid,headRefOid,isDraft,mergeable,mergeStateStatus,createdAt,statusCheckRollup"));
   const normalized: PrInfo[] = [];
   for (const p of prs) {
-    if (harnessBranch.test(p.headRefName) && sameRepoPR(p, base, p.headRefName)) {
+    // Dashboard-only branches can have the same large matrices as managed PRs.
+    // The ownership filter below remains independent of check collection.
+    if ((harnessBranch.test(p.headRefName) || (observeOther && isNonaTarget(config.repo))) &&
+        sameRepoPR(p, base, p.headRefName)) {
       try { await completeRollup(p); }
       catch {
         p.statusCheckRollup = [{ name: "Incomplete GitHub check inventory", status: "UNKNOWN" }];

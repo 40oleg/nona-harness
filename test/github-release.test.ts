@@ -527,6 +527,35 @@ test("unavailable open membership response propagates to the completion caller",
   responses = Array(3).fill(new Error("gh api unavailable (HTTP 503)"));
   await assert.rejects(github.milestoneHasNoOpenMembers(28), /503/);
 });
+test("Nona dashboard reads all pages for a manual branch without adopting it", async () => {
+  const { config } = await import("../src/config.js");
+  const repo = config.repo;
+  try {
+    config.repo = "nona-friends/nona";
+    const oid = "d".repeat(40);
+    const manual = { ...livePR, headRefName: "issue-723-native-worker-pool", headRefOid: oid,
+      headRepository: { nameWithOwner: config.repo }, statusCheckRollup: [success] };
+    const nodes = Array.from({ length: 139 }, (_, i) => ({ ...success, __typename: "CheckRun",
+      id: String(i), name: i === 0 ? success.name : "suite " + i,
+      status: i < 96 ? "COMPLETED" : "QUEUED", conclusion: i < 96 ? "SUCCESS" : null }));
+    const page = (start: number) => ({ data: { repository: { object: { oid,
+      statusCheckRollup: { contexts: { totalCount: nodes.length, nodes: nodes.slice(start, start + 100),
+        pageInfo: { hasNextPage: !start, endCursor: start ? null : "next" } } } } } } });
+    responses = [[manual], page(0), page(100)];
+    const observed: number[] = [];
+    assert.deepEqual(await github.listHarnessPRs("main", p =>
+      observed.push(p.statusCheckRollup.filter(github.isPending).length)), []);
+    assert.deepEqual(observed, [43]);
+    assert.ok(requests.at(-1)?.includes("cursor=next"));
+    responses = [[manual], page(0), {}];
+    assert.deepEqual(await github.listHarnessPRs("main", p => {
+      assert.equal(p.incompleteChecks, true);
+      assert.equal(github.checksSucceeded(p.statusCheckRollup), false);
+    }), []);
+    assert.equal(responses.length, 0);
+  } finally { config.repo = repo; }
+});
+
 test("Nona rechecks the pinned base and integrated gate immediately before merge", async () => {
   const { config } = await import("../src/config.js");
   const repo = config.repo;
