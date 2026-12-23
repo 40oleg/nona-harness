@@ -443,6 +443,27 @@ test("complete empty workflow evidence is returned without another API request",
   assert.equal(requests.length, 1);
 });
 
+test("empty release evidence gets one tag-scoped read with the same SHA and push filter", async () => {
+  const run = successfulWorkflowRun;
+  responses = [{ total_count: 0, workflow_runs: [] }, { total_count: 1, workflow_runs: [run] }];
+  assert.deepEqual(await github.releaseWorkflowRuns(run.head_sha, run.head_branch), [run]);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1][1], requests[0][1] + "&branch=v0.34.0");
+});
+test("empty release evidence stays empty after two reads and incomplete retry metadata fails closed", async () => {
+  const empty = { total_count: 0, workflow_runs: [] };
+  responses = [empty, empty, empty, { total_count: 1, workflow_runs: [] }];
+  assert.deepEqual(await github.releaseWorkflowRuns(successfulWorkflowRun.head_sha, "v0.34.0"), []);
+  await assert.rejects(github.releaseWorkflowRuns(successfulWorkflowRun.head_sha, "v0.34.0"), /Incomplete/);
+  assert.equal(requests.length, 4);
+});
+test("nonempty release evidence including a failed attempt is never replaced", async () => {
+  const failed = { ...successfulWorkflowRun, conclusion: "failure" };
+  responses = [{ total_count: 1, workflow_runs: [failed] }];
+  assert.deepEqual(await github.releaseWorkflowRuns(failed.head_sha, failed.head_branch), [failed]);
+  assert.equal(requests.length, 1);
+});
+
 test("a complete workflow page at the 100-run bound is accepted", async () => {
   responses = [{ total_count: 100, workflow_runs: Array.from({ length: 100 }, (_, i) => ({ ...successfulWorkflowRun, id: i + 1 })) }];
   assert.equal((await github.releaseWorkflowRuns("a".repeat(40))).length, 100);

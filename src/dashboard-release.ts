@@ -89,7 +89,7 @@ export async function dashboardReleaseEvidence(scope: ReleaseScope): Promise<Rel
   const empty: ReleaseEvidence = { benchmark, mainChecks, tag: false, workflow: { fraction: 0, detail: "Tag not created" },
     published: false, assets: { uploaded: 0, required: config.releaseRequiredAssets.length }, publicationVerified: false };
   if (!tagSha) return empty;
-  const [release, runs] = await Promise.all([gh.releaseForTag(tag), gh.releaseWorkflowRuns(tagSha)]);
+  const [release, runs] = await Promise.all([gh.releaseForTag(tag), gh.releaseWorkflowRuns(tagSha, tag)]);
   const run = latestTagPush(tag, tagSha, runs);
   const workflow = run ? await runProgress({ ...run, name: config.releaseWorkflow }) : { fraction: 0, detail: "Release workflow unavailable" };
   const { published, assets, error } = releaseMetadata(tag, release, config.releaseRequiredAssets);

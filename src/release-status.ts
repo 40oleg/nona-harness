@@ -55,7 +55,7 @@ async function inspectRelease(tag: string): Promise<ReleaseStatus> {
     const release = await gh.releaseForTag(tag);
     const { error } = releaseMetadata(tag, release, config.releaseRequiredAssets);
     if (error || !release?.published_at) return incomplete(error ?? "GitHub release is missing");
-    const latest = latestTagPush(tag, sha, await gh.releaseWorkflowRuns(sha));
+    const latest = latestTagPush(tag, sha, await gh.releaseWorkflowRuns(sha, tag));
     if (!latest || latest.status !== "completed" || latest.conclusion !== "success")
       return incomplete(`${config.releaseWorkflow} has no successful completed tag-push run on ${sha}`);
     return { complete: true, reason: "published release, exact tag workflow and required uploads verified", publishedAt: Date.parse(release.published_at) };
