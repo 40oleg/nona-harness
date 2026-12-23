@@ -368,6 +368,17 @@
         return card;
       }));
     }
+    function pollSummary(snapshot) {
+      const poll = snapshot.lastPoll.replace(/^version=(\S+) started=(\d+) waiting=(\d+) held=(\d+)$/,
+        "$1 · Issue starts $2 · Waiting for a worker slot $3 · Setup holds $4");
+      if (snapshot.inventoryAt == null || snapshot.inventoryStale || snapshot.maintenanceError)
+        return poll + " · PR checks unavailable";
+      const prs = snapshot.tasks.filter(t => t.kind === "pr");
+      const pending = prs.filter(t => t.checks && t.checks.pending > 0).length;
+      const unknown = prs.filter(t => !t.checks).length;
+      return poll + " · PRs with pending CI " + pending + (unknown ? " · PR status unknown " + unknown : "");
+    }
+
     function render() {
       // Replacing live rows must not drop keyboard focus every three seconds.
       const focused = document.activeElement || document.body;
@@ -394,7 +405,7 @@
       $("blocked").textContent = data.inventoryAt != null ? blocked : "—";
       $("blocked").classList.toggle("clear", !blocked);
       $("results").textContent = data.done+" / "+data.failed;
-      $("lastPoll").textContent = (data.pollAt == null ? "Waiting for first poll" : "Last poll "+clock(data.pollAt)+" · "+data.lastPoll)+
+      $("lastPoll").textContent = (data.pollAt == null ? "Waiting for first poll" : "Last poll "+clock(data.pollAt)+" · "+pollSummary(data))+
         (data.phase === "running" && data.nextPollAt > data.now ? " · Next in "+age(data.now, data.nextPollAt) : "")+
         (data.aheadVersions.length ? " · Advance "+data.aheadVersions.join(", ") : "");
       const m = data.throughput;

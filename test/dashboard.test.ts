@@ -1,11 +1,32 @@
 import assert from "node:assert/strict";
 import { request } from "node:http";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 import { test } from "node:test";
 import { Dashboard, type DashboardOptions, type InventoryTask } from "../src/dashboard.js";
 
 const task = (number: number, labels: string[] = [], kind: InventoryTask["kind"] = "issue"): InventoryTask =>
   ({ number, title: "Task " + number, kind, labels, assignees: [], milestone: "v0.39.0" });
 const now = Date.now();
+
+test("worker slot waits and pending PRs are distinct even for drafts and expired scans", () => {
+  const page = readFileSync(new URL("../src/dashboard.html", import.meta.url), "utf8");
+  const fn = page.match(/function pollSummary\(snapshot\) \{[\s\S]*?\n    \}/)?.[0];
+  assert.ok(fn);
+  const summary = runInNewContext("(" + fn + ")") as (data: object) => string;
+  const data = {
+    inventoryAt: now, lastPoll: "version=v0.40.0 started=2 waiting=0 held=1",
+    tasks: [
+      { kind: "issue", checks: { pending: 1 } },
+      { kind: "pr", checks: { pending: 38, draft: true } },
+      { kind: "pr", checks: { pending: 0 } },
+      { kind: "pr", checks: null, staleChecks: { pending: 5 } },
+    ],
+  };
+  assert.equal(summary(data), "v0.40.0 · Issue starts 2 · Waiting for a worker slot 0 · Setup holds 1 · PRs with pending CI 1 · PR status unknown 1");
+  for (const flags of [{ inventoryStale: true }, { inventoryAt: null }, { maintenanceError: true }])
+    assert.match(summary({ ...data, ...flags }), /PR checks unavailable$/);
+});
 
 const options = (): DashboardOptions => ({
   repo: "owner/repo", label: "queue", claimLabel: "blocked", pollIntervalSec: 60,
