@@ -441,9 +441,11 @@
           snapshot.pollError || snapshot.maintenanceError || snapshot.phase !== "running") return [];
       const groups = new Map();
       for (const task of snapshot.tasks) {
-        if (task.state !== "blocked" && task.state !== "waiting") continue;
-        if (task.kind === "pr" && task.staleChecks) continue;
-        const label = (task.kind === "pr" ? "PRs" : "Issues") + " · " + task.reason;
+        const expired = task.kind === "pr" && task.staleChecks && task.state === "unknown";
+        if (!expired && task.state !== "blocked" && task.state !== "waiting") continue;
+        const label = task.kind === "pr" && task.staleChecks
+          ? "PRs · Awaiting a fresh scan"
+          : (task.kind === "pr" ? "PRs" : "Issues") + " · " + task.reason;
         if (!groups.has(label)) groups.set(label, []);
         groups.get(label).push(task.number);
       }

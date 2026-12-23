@@ -20,7 +20,12 @@ test("worker panel groups holds by reason and kind without claiming stale or act
     { ...hold, number: 3, state: "waiting" }, { ...hold, number: 4, state: "running" },
     { ...hold, number: 5, kind: "pr", staleChecks: {} }, { ...hold, number: 6, state: "queued" },
   ] };
-  assert.deepEqual(JSON.parse(JSON.stringify(reasons(snapshot))), [["Issues · Review", [2, 3]], ["PRs · Review", [1]]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(reasons(snapshot))), [
+    ["Issues · Review", [2, 3]], ["PRs · Review", [1]], ["PRs · Awaiting a fresh scan", [5]],
+  ]);
+  const expired = { ...hold, kind: "pr", staleChecks: { failed: 2 }, reason: "Old failure" };
+  const tasks = ["unknown", "running", "queued"].map((state, number) => ({ ...expired, state, number: number + 7 }));
+  assert.deepEqual(JSON.parse(JSON.stringify(reasons({ ...snapshot, tasks }))), [["PRs · Awaiting a fresh scan", [7]]]);
   for (const status of [{ inventoryStale: true }, { inventoryAt: null }, { inventoryError: "offline" },
     { pollError: "offline" }, { maintenanceError: "offline" }, { phase: "paused" }])
     assert.equal(JSON.stringify(reasons({ ...snapshot, ...status })), "[]");
