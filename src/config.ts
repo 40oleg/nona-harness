@@ -43,12 +43,11 @@ const repository = env("NONA_REPO");
 if (!repoEnv) throw new Error("NONA_REPO must be owner/name");
 export const isNona = isNonaTarget(repository);
 const nonaProfile = "repos/40oleg__nona.env";
-// Both names refer to the same release process. Personal settings and credentials
-// are scoped to the selected profile and never copied to the organization.
+// Both Nona names share commit identity and release policy. Never copy credentials.
 const sharedProfile = isNona && repoEnv !== nonaProfile && existsSync(nonaProfile);
 if (sharedProfile) {
   const defaults = parseEnv(readFileSync(nonaProfile, "utf8"));
-  for (const key of ["NONA_CLAIM_LABEL", "NONA_RELEASE_ENFORCEMENT_FLOOR", "NONA_RELEASE_WORKFLOW",
+  for (const key of ["NONA_GIT_AUTHOR", "NONA_CLAIM_LABEL", "NONA_RELEASE_ENFORCEMENT_FLOOR", "NONA_RELEASE_WORKFLOW",
     "NONA_RELEASE_REQUIRED_ASSETS", "NONA_RELEASE_ISSUE_LABELS"]) {
     if (defaults[key] !== undefined) process.env[key] ??= defaults[key];
   }
@@ -184,7 +183,7 @@ export const config = {
    */
   claimLabel: process.env.NONA_CLAIM_LABEL ?? "",
   /** Commit author/committer for every commit (harness and agents): "Name <email>". */
-  gitAuthor: process.env.NONA_GIT_AUTHOR ?? "",
+  gitAuthor: process.env.NONA_GIT_AUTHOR?.trim() || (isNona ? "helgus <oleg.merkulov701@gmail.com>" : "nona <nona@localhost.invalid>"),
   /** Let agents add their Co-Authored-By / session trailers to commits and PRs. */
   agentAttribution: flag("NONA_AGENT_ATTRIBUTION", false),
   /**
@@ -262,8 +261,10 @@ export function assertNoOperatorHold(): void {
 // Commit identity for everything we spawn (git, agents): env vars beat any git config.
 {
   const m = /^\s*(.+?)\s*<([^>]+)>\s*$/.exec(config.gitAuthor);
-  if (config.gitAuthor && !m) throw new Error(`NONA_GIT_AUTHOR must look like "Name <email>", got "${config.gitAuthor}"`);
-  const [name, email] = m ? [m[1], m[2]] : ["nona", "nona@users.noreply.github.com"];
+  if (!m) throw new Error(`NONA_GIT_AUTHOR must look like "Name <email>", got "${config.gitAuthor}"`);
+  const [, name, email] = m;
+  if (email.trim().toLowerCase() === "nona@users.noreply.github.com")
+    throw new Error("NONA_GIT_AUTHOR must not attribute commits to the unrelated GitHub account @nona");
   process.env.GIT_AUTHOR_NAME = name;
   process.env.GIT_AUTHOR_EMAIL = email;
   process.env.GIT_COMMITTER_NAME = name;

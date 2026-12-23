@@ -140,7 +140,7 @@ NONA_CLAIM_LABEL=blocked
 NONA_GIT_AUTHOR=helgus <oleg.merkulov701@gmail.com>
 ```
 
-Both `40oleg/nona` and `nona-friends/nona` require `NONA_ADOPT_VERSION_ISSUES=false`. The organization profile inherits the claim label and release requirements from `repos/40oleg__nona.env` unless overridden. Set `NONA_GIT_AUTHOR` explicitly for the organization if needed. Personal settings stay with their own profile.
+Both `40oleg/nona` and `nona-friends/nona` require `NONA_ADOPT_VERSION_ISSUES=false`. The organization profile inherits the Git author, claim label and release requirements from `repos/40oleg__nona.env` unless overridden. Set `NONA_GIT_AUTHOR` explicitly for the organization if needed. Credentials stay with their own profile.
 
 The owner applies `nona-agent` to authorize ready tasks; keep umbrellas and tasks waiting on unmerged dependencies out of the queue. Use `blocked` only for an actual worker claim. Before starting or restarting an older installation, update its per-repository settings or put `NONA_ADOPT_VERSION_ISSUES=false` in its existing `.env`. Process environment overrides `.env`, which overrides per-repository settings, so any existing `true` override must also be changed to `false` for Nona. The generic adoption default for other repositories remains `true`.
 
@@ -333,7 +333,7 @@ Use lowercase `true` and `false` for switches. Counts must be integers. Timers a
 | `NONA_VERSION_SIZE`     | `6`            | max issues per version (release issue not counted) |
 | `NONA_AUTO_RELEASE`     | `true`         | current issues closed → release PR → tag → verify publication/workflow/assets → close milestone |
 | `NONA_CLAIM_LABEL`      | —              | the repo's own "taken" label (e.g. `blocked`), set on claim, respected when picking |
-| `NONA_GIT_AUTHOR`       | `nona <…>`     | author/committer of every commit, `Name <email>` |
+| `NONA_GIT_AUTHOR`       | Nona owner or `nona <nona@localhost.invalid>`     | author/committer of every commit, `Name <email>` |
 | `NONA_AGENT_ATTRIBUTION`| `false`        | let agents add Co-Authored-By / session trailers |
 | `NONA_MODEL_*`          | aliases        | model id per tier: `HAIKU`, `SONNET`, `OPUS`, `FABLE` |
 | `NONA_PREVENT_SLEEP`    | `true`         | Windows: keep the computer from sleeping on idle while the harness runs (lid close / Sleep still work) |
