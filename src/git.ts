@@ -260,7 +260,7 @@ export async function commitAll(ws: Workspace, message: string, beforeCommit?: (
   const staged = status && await git(ws.dir, "diff", "--cached", "--name-only");
   if (!staged && !await git(ws.dir, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").then(() => true, () => false)) return false;
   await beforeCommit?.();
-  await git(ws.dir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
+  await git(ws.dir,
     "commit", "-m", message);
   return true;
 }
@@ -367,7 +367,7 @@ export async function mergeBaseInto(ws: Workspace): Promise<boolean> {
     !(await git(ws.dir, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"));
   await git(ws.dir, "fetch", "origin", ws.base);
   try {
-    await git(ws.dir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
+    await git(ws.dir,
       "merge", "--no-commit", "--no-ff", `origin/${ws.base}`);
     return true;
   } catch (error) {
@@ -426,7 +426,7 @@ export function tagAndPush(tag: string, sha: string, message: string, base: stri
       if (await git(repoDir, "cat-file", "-t", ref) !== "tag" || await git(repoDir, "rev-parse", `${ref}^{commit}`) !== sha)
         throw new Error(`Existing local release tag ${tag} does not match the verified annotated tag target ${sha}`);
     } else {
-      await git(repoDir, "-c", "user.name=nona", "-c", "user.email=nona@users.noreply.github.com",
+      await git(repoDir,
         "tag", "-a", tag, sha, "-m", message);
     }
     await git(repoDir, "push", "origin", `refs/tags/${tag}`);

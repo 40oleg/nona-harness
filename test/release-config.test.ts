@@ -112,7 +112,7 @@ for (const repo of ["40oleg/nona", "nona-friends/Nona"]) {
   });
 }
 
-test("the Nona organization name inherits release requirements and blocked claims without copying personal identity", () => {
+test("the Nona organization name inherits release requirements and blocked claims and the configured commit identity", () => {
   mkdirSync(join(directory, "repos"), { recursive: true });
   cpSync(new URL("../repos/40oleg__nona.env", import.meta.url), join(directory, "repos", "40oleg__nona.env"));
   const old = JSON.parse(load({ NONA_REPO: "40oleg/nona"}).stdout);
@@ -121,7 +121,11 @@ test("the Nona organization name inherits release requirements and blocked claim
   assert.deepEqual(current.releaseRequiredAssets, old.releaseRequiredAssets);
   assert.deepEqual(current.releaseIssueLabels, old.releaseIssueLabels);
   assert.equal(current.releaseEnforcementFloor, "v0.34.0");
-  assert.equal(current.gitAuthor, "");
+  assert.equal(current.gitAuthor, "helgus <oleg.merkulov701@gmail.com>");
+  assert.equal(current.gitAuthor, old.gitAuthor);
+  const bad = load({ NONA_REPO: "nona-friends/nona", NONA_GIT_AUTHOR: "nona <nona@users.noreply.github.com>" });
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /NONA_GIT_AUTHOR/);
   const custom = JSON.parse(load({ NONA_REPO: "nona-friends/Nona", NONA_CLAIM_LABEL: "taken",
     NONA_RELEASE_ENFORCEMENT_FLOOR: "v0.40.0", NONA_RELEASE_REQUIRED_ASSETS: '["native"]'}).stdout);
   assert.equal(custom.claimLabel, "taken");
