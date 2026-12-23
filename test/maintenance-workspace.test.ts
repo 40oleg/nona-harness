@@ -8,6 +8,7 @@ const work = resolve("work");
 mkdirSync(work, { recursive: true });
 const directory = mkdtempSync(join(work, "maintenance63-git-"));
 process.env.NONA_REPO = "40oleg/workspace-fixture";
+process.env.NONA_WORK_AHEAD = "0";
 process.env.NONA_PROVIDER = "codex";
 process.env.NONA_WORKDIR = directory;
 const wtRoot = join(directory, "repos", "40oleg__workspace-fixture", "worktrees");
@@ -22,6 +23,8 @@ let directoriesRead: string[];
 // unselected paths (including the real-symlink regression) use the actual filesystem.
 mock.module("node:fs/promises", { namedExports: {
   mkdir: filesystem.mkdir,
+  readFile: filesystem.readFile,
+  writeFile: filesystem.writeFile,
   realpath: async (path: string) => path === redirectedDestination
     ? join(directory, "preserve-outside.txt") : filesystem.realpath(path),
   readdir: async (path: string, options: { withFileTypes: true }) => {

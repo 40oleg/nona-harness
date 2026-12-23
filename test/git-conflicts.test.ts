@@ -1,37 +1,85 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 process.env.NONA_REPO = "40oleg/conflict-fixture";
-const { commitAll, hasConflicts, stageResolvedConflicts } = await import("../src/git.js");
+process.env.NONA_WORK_AHEAD = "0";
+const { commitAll, hasConflicts, resolveChangelogConflict, stageResolvedConflicts } = await import("../src/git.js");
 
-function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), "nona-git-conflicts-"));
+function fixture(notes?: { base: string; local: string; incoming: string; other?: boolean }) {
+  // Windows runners can expose TEMP via an 8.3 alias. Use the canonical
+  // checkout path so the resolver's realpath safeguard stays enabled.
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "nona-git-conflicts-")));
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   git("init", "-b", "main");
   git("config", "user.name", "fixture");
   git("config", "user.email", "fixture@example.test");
   git("config", "commit.gpgsign", "false");
   git("config", "core.autocrlf", "false");
-  writeFileSync(join(dir, "CHANGELOG.md"), "base\n");
+  git("config", "merge.conflictStyle", "merge");
+  writeFileSync(join(dir, "CHANGELOG.md"), notes?.base ?? "base\n");
   writeFileSync(join(dir, "obsolete.txt"), "remove after resolving\n");
   git("add", "-A");
   git("commit", "-m", "base");
   git("switch", "-c", "nona/issue-1");
-  writeFileSync(join(dir, "CHANGELOG.md"), "branch entry\n");
+  writeFileSync(join(dir, "CHANGELOG.md"), notes?.local ?? "branch entry\n");
+  if (notes?.other) writeFileSync(join(dir, "obsolete.txt"), "local\n");
   git("commit", "-am", "branch entry");
   git("switch", "main");
-  writeFileSync(join(dir, "CHANGELOG.md"), "release entry\n");
+  writeFileSync(join(dir, "CHANGELOG.md"), notes?.incoming ?? "release entry\n");
+  if (notes?.other) writeFileSync(join(dir, "obsolete.txt"), "incoming\n");
   git("commit", "-am", "release entry");
   git("switch", "nona/issue-1");
-  assert.throws(() => git("merge", "main"));
+  git("update-ref", "refs/remotes/origin/main", "main");
+  assert.throws(() => git("merge", "origin/main"));
   assert.match(git("status", "--short"), /UU CHANGELOG.md/);
   const ws = { dir, branch: "nona/issue-1", base: "main", resumed: true };
   return { dir, git, ws, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
+
+const header = "# Changelog\n\n## Unreleased\n\n";
+const history = "- Existing (#12).\n\n## v0.39.0\n\n- Previous.\n";
+const local = "- Local contribution\n  ([#777](https://github.com/nona-friends/nona/issues/777)).\n\n- Tests (#777).\n\n";
+const incoming = "- Scheduling (#807).\n\n";
+const notes = { base: header + history, local: header + local + history, incoming: header + incoming + history };
+
+test("independent Unreleased bullets keep both contributions and all history", async () => {
+  const f = fixture(notes);
+  try {
+    assert.equal(await resolveChangelogConflict(f.ws), true);
+    assert.equal(await hasConflicts(f.ws), false);
+    assert.equal(f.git("show", ":CHANGELOG.md"), (header + local + incoming + history).trim());
+    assert.equal(f.git("rev-parse", "MERGE_HEAD"), f.git("rev-parse", "main"));
+  } finally { f.cleanup(); }
+});
+
+test("ambiguous changelogs and mixed conflicts stay untouched for agent review", async () => {
+  for (const change of [
+    { other: true },
+    { incoming: notes.incoming.replace("#807", "#777") },
+    { local: notes.local.replace("Previous.", "Edited.") },
+    { incoming: notes.incoming.replace("- Scheduling", "## Scheduling") },
+    { incoming: notes.incoming.replace(" (#807)", "") },
+    { edited: true },
+    { untracked: true },
+    { unrelated: true },
+  ]) {
+    const f = fixture({ ...notes, ...change });
+    try {
+      const file = join(f.dir, "CHANGELOG.md");
+      if ("edited" in change) writeFileSync(file, readFileSync(file, "utf8") + "local work\n");
+      if ("untracked" in change) writeFileSync(join(f.dir, "extra.txt"), "local work\n");
+      if ("unrelated" in change) writeFileSync(join(f.dir, "obsolete.txt"), "local work\n");
+      const before = readFileSync(file);
+      assert.equal(await resolveChangelogConflict(f.ws), false);
+      assert.deepEqual(readFileSync(file), before);
+      assert.equal(await hasConflicts(f.ws), true);
+    } finally { f.cleanup(); }
+  }
+});
 
 test("host stages marker-free merge resolutions and deletions left unindexed by the agent", async () => {
   const f = fixture();
