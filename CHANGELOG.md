@@ -21,6 +21,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Fixed
 
+- Recognize a recovered Codex connection when the same turn returns a fresh answer, completes and exits successfully. Preserve terminal errors and reject stale output.
+
 - Start eligible work before scanning the rest of the queue. Keep retained maintenance worktrees from consuming worker slots and pause dispatch on transient GitHub errors.
 - Validate startup settings and share claim and release requirements across both Nona repository names. Keep status and stop available when startup settings are invalid.
 - Recheck external approvals, stop workers on lost ownership and serialize maintenance publication with heartbeats. A repair that cannot trigger CI reports failure.

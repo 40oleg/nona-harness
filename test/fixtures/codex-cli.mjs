@@ -11,7 +11,11 @@ const outputAt = args.indexOf("--output-last-message");
 const output = outputAt < 0 ? null : args[outputAt + 1];
 emit({ type: "thread.started", thread_id: "fixture-thread" });
 if (request.scenario !== "missing-start") emit({ type: "turn.started" });
-if (request.scenario === "wait") {
+if (request.scenario === "reconnect") {
+  for (const event of request.events) emit(event);
+  if (output && request.text !== undefined) writeFileSync(output, request.text);
+  process.exitCode = request.exitCode ?? 0;
+} else if (request.scenario === "wait") {
   if (request.descendant) {
     const descendant = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore", windowsHide: true });
     const ready = request.descendant + ".tmp";
