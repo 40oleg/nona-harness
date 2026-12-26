@@ -73,6 +73,8 @@
     .model-route { border-left: 2px solid #44628a; padding-left: 10px; min-width: 0; }
     .model-route strong { display: block; margin: 4px 0; overflow-wrap: anywhere; font-size: 13px; }
     .model-catalog { margin: 0; padding: 0 18px 10px; }
+    #queueReasons { padding: 12px 18px 0; overflow-wrap: anywhere; }
+    #queueGroups > div { margin-top: 6px; }
     #throughput { margin-top: 4px; padding: 12px 18px; background: #131923; border-top: 1px solid #293140; }
     .toolbar { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
     input, select, button { background: #10141c; border: 1px solid #46556c; color: inherit; border-radius: 6px; padding: 8px 10px; font: inherit; min-width: 0; max-width: 100%; }
@@ -165,6 +167,7 @@
     </section>
     <section class="panel" id="localWorkers" aria-label="Local worker slots">
       <div class="panel-head"><h2>Local workers</h2><span class="muted" id="lastPoll"></span></div>
+      <details id="queueReasons" hidden><summary id="queueSummary"></summary><div class="muted" id="queueGroups"></div></details>
       <div id="workers" class="worker-list"><span class="muted">Waiting for the controller</span></div>
       <div class="model-routing" id="modelRouting"></div>
       <details class="model-catalog" id="routingHelp"><summary>How model routing works</summary>
@@ -433,7 +436,29 @@
       $("banner").classList.toggle("offline", offline);
       $("banner").hidden = !message;
     }
+    function queueReasons(snapshot) {
+      if (snapshot.inventoryAt == null || snapshot.inventoryStale || snapshot.inventoryError ||
+          snapshot.pollError || snapshot.maintenanceError || snapshot.phase !== "running") return [];
+      const groups = new Map();
+      for (const task of snapshot.tasks) {
+        const expired = task.kind === "pr" && task.staleChecks && task.state === "unknown";
+        if (!expired && task.state !== "blocked" && task.state !== "waiting") continue;
+        const label = task.kind === "pr" && task.staleChecks
+          ? "PRs · Awaiting a fresh scan"
+          : (task.kind === "pr" ? "PRs" : "Issues") + " · " + task.reason;
+        if (!groups.has(label)) groups.set(label, []);
+        groups.get(label).push(task.number);
+      }
+      return [...groups].sort((a,b) => b[1].length - a[1].length);
+    }
     function renderWorkers() {
+      const groups = queueReasons(data);
+      $("queueReasons").hidden = !groups.length;
+      $("queueSummary").textContent = groups.length
+        ? "Waiting and blocked · " + groups[0][0] + " (" + groups[0][1].length + ")" +
+          (groups.length > 1 ? " · Show all reasons" : "") : "";
+      $("queueGroups").replaceChildren(...groups.map(([reason, ids]) =>
+        text("div", reason + " (" + ids.length + ") · " + ids.map(id => "#" + id).join(", "))));
       const active = new Map(data.workers.map(worker => [worker.issue, worker]));
       const count = Math.max(data.maxParallel, active.size);
       for (const [issue, slot] of slotAssignments) {
