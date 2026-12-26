@@ -82,6 +82,58 @@ test("Codex nonzero process exit cannot be hidden by successful JSON events", as
   assert.equal(result.ok, false);
   assert.match(result.text, /9/);
 });
+const reconnect = { type: "error", message: "Reconnecting... 2/5 (unexpected status 403 Forbidden: <html>\n  <head>\n</head>)" };
+const answer = { type: "item.completed", item: { type: "agent_message", text: "Recovered answer" } };
+const completed = { type: "turn.completed", usage: { output_tokens: 17 } };
+
+test("Codex accepts a completed turn with a fresh answer after reconnect notices", async () => {
+  const result = await run("reconnect", {
+    events: [reconnect, { type: "error", message: "Reconnecting... 3/5" }, answer, completed],
+    text: answer.item.text,
+  });
+  assert.equal(result.ok, true, result.text);
+  assert.equal(result.text, answer.item.text);
+  assert.equal(result.turns, 1);
+  assert.deepEqual(result.usage, { output_tokens: 17 });
+});
+
+test("Codex reconnect cannot reuse a partial answer or another turn", async () => {
+  const stale = await run("reconnect", { events: [reconnect, answer, completed], text: "Earlier output" });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.error, "protocol_error");
+  for (const events of [
+    [answer, reconnect, completed],
+    [reconnect, answer],
+    [reconnect, completed, { type: "turn.started" }, answer, completed],
+    [answer, completed, reconnect],
+  ]) {
+    const result = await run("reconnect", { events, text: answer.item.text });
+    assert.equal(result.ok, false, JSON.stringify(events));
+  }
+});
+
+test("Codex reconnect never clears a terminal failure, unrelated error or nonzero exit", async () => {
+  const fatal = { type: "error", message: "Model requested is not supported." };
+  for (const events of [
+    [fatal, reconnect, answer, completed],
+    [reconnect, fatal, answer, completed],
+    [reconnect, { type: "turn.failed", error: { message: "Usage limit reached" } }, answer, completed],
+    [{ ...reconnect, type: "turn.failed" }, answer, completed],
+    [{ type: "error", message: "Reconnecting... 7/5" }, answer, completed],
+    [{ type: "error", message: "Reconnecting... 1/3 failed" }, answer, completed],
+  ]) {
+    assert.equal((await run("reconnect", { events })).ok, false, JSON.stringify(events));
+  }
+  const result = await run("reconnect", { events: [reconnect, answer, completed], exitCode: 9 });
+  assert.equal(result.ok, false);
+  assert.match(result.text, /code 9/);
+  const limit = await run("reconnect", {
+    events: [reconnect, { type: "turn.failed", error: { message: "Usage limit reached" } }],
+  });
+  assert.equal(limit.ok, false);
+  assert.equal(limit.stop, "rate_limit");
+});
+
 for (const scenario of ["empty-error", "empty-turn-failure"]) {
   test("Codex " + scenario + " remains a failure after a completed turn", async () => {
     const result = await run(scenario);

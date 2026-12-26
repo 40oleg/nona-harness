@@ -20,6 +20,13 @@ function classify(result: AgentResult, message: string): void {
   }
 }
 
+// The CLI emits numbered retry notices as error events, including multi-line
+// transport details. A failed turn or any other error remains terminal.
+function reconnectNotice(text: string): boolean {
+  const match = /^Reconnecting\.\.\. ([1-9]\d*)\/([1-9]\d*)(?: \([\s\S]*\))?$/.exec(text);
+  return !!match && Number.isSafeInteger(Number(match[2])) && Number(match[1]) <= Number(match[2]);
+}
+
 /** Codex JSONL differs from Claude stream-json; only a completed successful turn is accepted. */
 export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<AgentResult> {
   const result: AgentResult = { ok: false, text: "", costUsd: 0, costKnown: false, turns: 0 };
@@ -40,6 +47,7 @@ export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<Agen
       windowsHide: true, detached: process.platform !== "win32",
     });
     let inTurn = false, protocolError = "", failure = "", stderr = "", lastMessage = "";
+    let reconnect = "", recovered = false;
     let spawnError: Error | undefined;
     child.stderr.on("data", (data) => { stderr = (stderr + data).slice(-2000); });
     child.stdin.on("error", (error: NodeJS.ErrnoException) => {
@@ -58,9 +66,15 @@ export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<Agen
         if (inTurn) protocolError ||= "Invalid Codex protocol: overlapping turns";
         inTurn = true;
         lastMessage = "";
+        recovered = false;
         result.turns++;
       } else if (message.type === "turn.completed") {
         if (!inTurn) protocolError ||= "Invalid Codex protocol: completion without a turn";
+        if (reconnect) {
+          if (!lastMessage.trim()) failure ||= reconnect;
+          else recovered = true;
+          reconnect = "";
+        }
         inTurn = false;
         if (message.usage && typeof message.usage === "object")
           result.usage = Object.fromEntries(Object.entries(message.usage)
@@ -69,7 +83,13 @@ export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<Agen
       } else if (message.type === "turn.failed" || message.type === "error") {
         const text = typeof message.error?.message === "string" ? message.error.message
           : typeof message.message === "string" ? message.message : "";
-        failure ||= text.trim() || "Codex turn failed";
+        if (inTurn && message.type === "error" && reconnectNotice(text.trim())) {
+          // Neither a pre-disconnect progress message nor a stale output file
+          // can confirm recovery. Require fresh text in this same turn.
+          reconnect = text.trim();
+          lastMessage = "";
+          o.log.info(o.label + " · reconnecting, waiting for a fresh answer");
+        } else failure ||= text.trim() || "Codex turn failed";
       } else if (message.type === "item.completed" && message.item?.type === "agent_message") {
         if (!inTurn || typeof message.item.text !== "string") protocolError ||= "Invalid Codex protocol: unexpected agent message";
         else lastMessage = message.item.text;
@@ -101,13 +121,16 @@ export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<Agen
     } else if (spawnError) {
       result.text = spawnError.message;
       result.error = "spawn_error";
-    } else if (failure) {
-      result.text = failure;
-      classify(result, failure);
+    } else if (failure || reconnect) {
+      result.text = failure || reconnect;
+      classify(result, result.text);
     } else if (code !== 0) {
       result.text = "Codex exited with code " + code + (exitSignal ? " (" + exitSignal + ")" : "")
         + (stderr.trim() ? ": " + stderr.trim() : "");
       classify(result, result.text);
+    } else if (recovered && finalMessage.trim() !== lastMessage.trim()) {
+      result.text = "Invalid Codex protocol: final answer differs after reconnect";
+      result.error = "protocol_error";
     } else if (protocolError || !result.turns || inTurn || !finalMessage.trim()) {
       result.text = protocolError || "Incomplete Codex protocol: missing completed turn or final answer";
       result.error = "protocol_error";
