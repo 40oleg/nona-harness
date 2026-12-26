@@ -838,7 +838,11 @@ export async function mergePR(pr: PrInfo, base?: string, beforeMerge?: () => Pro
     if (ref?.ref !== `refs/heads/${expectedBase}` || ref.object?.type !== "commit" || ref.object.sha !== live.baseRefOid)
       throw new Error("Live base is unavailable or differs from the integrated commit");
   }
-  await gh("pr", "merge", String(pr.number), "-R", config.repo, `--${method}`, "--match-head-commit", pr.headRefOid);
+  // Nona forbids trailers. GitHub otherwise derives co-authors from legacy branch commits.
+  // Keep the PR description and its closing references intact on GitHub.
+  const body = isNonaTarget(config.repo) && method === "squash"
+    ? ["--body", `See #${pr.number} for implementation and validation details.`] : [];
+  await gh("pr", "merge", String(pr.number), "-R", config.repo, `--${method}`, "--match-head-commit", pr.headRefOid, ...body);
 }
 
 /** Compare the complete REST file inventory to the pinned PR's changed_files count.

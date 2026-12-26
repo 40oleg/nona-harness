@@ -615,6 +615,9 @@ test("Nona rechecks the pinned base and integrated gate immediately before merge
     await github.mergePR(pr, "main");
     assert.equal(requests.at(-2)?.[1], "repos/nona-friends/nona/git/ref/heads/main");
     assert.ok(requests.at(-1)?.includes(pr.headRefOid));
+    assert.deepEqual(requests.at(-1)?.slice(-4), [
+      "--match-head-commit", pr.headRefOid, "--body", `See #${pr.number} for implementation and validation details.`,
+    ]);
   } finally { config.repo = repo; }
 });
 
