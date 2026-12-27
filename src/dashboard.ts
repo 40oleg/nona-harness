@@ -12,6 +12,7 @@ export interface InventoryTask {
   milestone: string | null;
   labels: string[];
   assignees: string[];
+  dependencies?: number[];
 }
 
 interface Decision {
@@ -64,14 +65,18 @@ const key = (kind: InventoryTask["kind"], number: number) => kind + ":" + number
 function inventoryRows(tasks: InventoryTask[]): InventoryTask[] {
   const seen = new Set<number>();
   const strings = (values: string[]) => Array.isArray(values) && values.every(v => typeof v === "string");
-  return tasks.map(({ number, kind, title, milestone, labels, assignees }) => {
+  const open = new Set(tasks.map(task => task.number));
+  return tasks.map(({ number, kind, title, milestone, labels, assignees, dependencies }) => {
     if (!Number.isSafeInteger(number) || number <= 0 || seen.has(number) ||
         !["pr", "issue"].includes(kind) || typeof title !== "string" ||
         (milestone !== null && typeof milestone !== "string") || !strings(labels) || !strings(assignees))
       throw new Error("Invalid dashboard inventory");
     seen.add(number);
     // Do not forward raw GitHub objects (including issue bodies) to the browser.
-    return { number, kind, title, milestone, labels, assignees };
+    const row = { number, kind, title, milestone, labels, assignees };
+    if (kind !== "issue" || !Array.isArray(dependencies)) return row;
+    const refs = [...new Set(dependencies.filter(n => Number.isSafeInteger(n) && n !== number && open.has(n)))];
+    return refs.length ? { ...row, dependencies: refs } : row;
   });
 }
 
@@ -216,9 +221,12 @@ export class Dashboard {
       if (task.assignees.length) return decision("blocked", "Assigned to " + task.assignees.join(", "));
       if ((claimLabel && task.labels.includes(claimLabel)) || task.labels.includes(label + ":wip"))
         return decision("blocked", "Existing worker claim; ownership must be verified");
-      if (task.labels.includes(label + ":failed")) return decision("blocked", "Previous worker attempt failed");
+      const refs = task.dependencies?.map(n => "#" + n).join(", ");
+      const wait = refs ? "Open dependencies · " + refs : "";
+      if (task.labels.includes(label + ":failed"))
+        return decision("blocked", "Previous worker attempt failed" + (wait ? " · " + wait : ""));
       if (task.labels.includes(label + ":done")) return decision("waiting", "Implementation reported done; awaiting PR or issue closure");
-      if (!task.labels.includes(label)) return decision("waiting", "Outside the harness queue");
+      if (!task.labels.includes(label)) return decision("waiting", wait || "Outside the harness queue");
       if (observed && observed.state !== "running") return observed;
       return decision("unknown", "Waiting for the controller to evaluate eligibility");
     }

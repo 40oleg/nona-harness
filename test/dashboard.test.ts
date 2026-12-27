@@ -59,6 +59,41 @@ const options = (): DashboardOptions => ({
   }),
 });
 
+test("queue and table links distinguish issue and PR numbers, leaving unknown references as text", () => {
+  const page = readFileSync(new URL("../src/dashboard.html", import.meta.url), "utf8");
+  const fn = page.match(/function appendTaskRefs\(container, message, inventory\) \{[\s\S]*?\n    \}/)?.[0];
+  assert.ok(fn);
+  const render = runInNewContext("(" + fn + ")", {
+    taskLink: (n: number, kind: string, text: string) => "[" + kind + n + " " + text + "]",
+  });
+  const parts: string[] = [];
+  const inventory = new Map([[887, task(887)], [815, task(815, [], "pr")]]);
+  render({ append: (s: string) => parts.push(s) }, "Open dependencies · #887, #815. #999 <test>", inventory);
+  assert.equal(parts.join(""), "Open dependencies · [issue887 #887], [pr815 #815]. #999 <test>");
+});
+
+test("unlabelled tasks show open prerequisites from the same inventory without changing claims or eligibility", async () => {
+  const rows = [
+    { ...task(829), dependencies: [820, 782, 888, 829, 820] },
+    { ...task(830, ["blocked"]), dependencies: [820] },
+    { ...task(831, ["queue"]), dependencies: [820] },
+    task(820), task(782, [], "pr"),
+  ];
+  const dashboard = new Dashboard({ ...options(), inventory: async () => rows });
+  await dashboard.refresh();
+  const [waiting, claimed, queued] = dashboard.snapshot().tasks;
+  assert.equal(waiting.state, "waiting");
+  assert.equal(waiting.reason, "Open dependencies · #820, #782");
+  assert.deepEqual(waiting.dependencies, [820, 782]);
+  assert.equal(claimed.state, "blocked");
+  assert.match(claimed.reason, /worker claim/);
+  assert.equal(queued.state, "unknown");
+  rows.splice(3);
+  await dashboard.refresh();
+  assert.equal(dashboard.snapshot().tasks[0].reason, "Outside the harness queue");
+  assert.doesNotMatch(JSON.stringify(dashboard.snapshot()), /#820/);
+});
+
 test("invalid GitHub inventory retains the last valid rows without exposing extra fields", async () => {
   let rows = [{ ...task(1), body: "private issue body" }];
   const dashboard = new Dashboard({ ...options(), inventory: async () => rows });
