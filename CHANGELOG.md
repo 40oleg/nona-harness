@@ -7,6 +7,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+- Allow up to 20 local workers for Nona under both repository names. Targeted tests still run one at a time.
 - Exclude new npm package cache entries under `.npm-cache/_cacache` and Node cache files under `.npm-cache/node-cache` and `.nona-tmp/node-cache` from automatic commits and conflict resolution. Preserve tracked edits and stop for review if a new cache entry is already staged.
 
 - Show open prerequisites declared with `Depends on #…` for issues outside the queue. Link to the corresponding issues and PRs in the dashboard.

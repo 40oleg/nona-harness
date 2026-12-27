@@ -227,8 +227,8 @@ if (!Number.isInteger(config.dashboardPort) || config.dashboardPort < 0 || confi
 
 if (isNona) {
   if (config.adoptVersionIssues) throw new Error("NONA_ADOPT_VERSION_ISSUES must be false for Nona");
-  if (!Number.isInteger(config.maxParallel) || config.maxParallel < 1 || config.maxParallel > 10)
-    throw new Error("NONA_MAX_PARALLEL must be an integer from 1 to 10 for Nona");
+  if (!Number.isInteger(config.maxParallel) || config.maxParallel < 1 || config.maxParallel > 20)
+    throw new Error("NONA_MAX_PARALLEL must be an integer from 1 to 20 for Nona");
   if (config.testPolicy !== "targeted") throw new Error("NONA_TEST_POLICY must be targeted for Nona");
   if (config.testConcurrency !== 1) throw new Error("NONA_TEST_CONCURRENCY must be 1 for Nona");
   if (config.priority !== "below_normal") throw new Error("NONA_PRIORITY must be below_normal for Nona");

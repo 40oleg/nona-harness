@@ -82,17 +82,19 @@ test("Nona startup defaults to targeted concurrency one and rejects invalid loca
   const expression = `const {config} = await import(${JSON.stringify(config)}); console.log(config.testConcurrency)`;
   try {
     assert.equal(execute(cwd, expression).stdout.trim(), "1");
-    const atLimit = execute(cwd, expression, { NONA_REPO: "nona-friends/nona", NONA_MAX_PARALLEL: "10" });
+    const atLimit = execute(cwd, expression, { NONA_REPO: "nona-friends/nona", NONA_MAX_PARALLEL: "20" });
     assert.equal(atLimit.status, 0, atLimit.stderr);
     assert.equal(atLimit.stdout.trim(), "1");
     for (const repo of ["40oleg/nona", "nona-friends/nona"]) {
-      const ten = execute(cwd, expression.replace("config.testConcurrency", "config.maxParallel"),
-        { NONA_REPO: repo, NONA_MAX_PARALLEL: "10" });
-      assert.equal(ten.status, 0, ten.stderr);
-      assert.equal(ten.stdout.trim(), "10");
-      assert.notEqual(execute(cwd, expression, { NONA_REPO: repo, NONA_MAX_PARALLEL: "11" }).status, 0);
+      for (const slots of ["10", "11", "20"]) {
+        const result = execute(cwd, expression.replace("config.testConcurrency", "config.maxParallel"),
+          { NONA_REPO: repo, NONA_MAX_PARALLEL: slots });
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout.trim(), slots);
+      }
+      assert.notEqual(execute(cwd, expression, { NONA_REPO: repo, NONA_MAX_PARALLEL: "21" }).status, 0);
     }
-    for (const [key, value] of Object.entries({ NONA_MAX_PARALLEL: "11", NONA_TEST_POLICY: "full",
+    for (const [key, value] of Object.entries({ NONA_MAX_PARALLEL: "21", NONA_TEST_POLICY: "full",
       NONA_TEST_CONCURRENCY: "2", NONA_PRIORITY: "normal" })) {
       const result = execute(cwd, expression, { [key]: value });
       assert.notEqual(result.status, 0, key);
