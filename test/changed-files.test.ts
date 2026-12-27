@@ -8,7 +8,10 @@ import { test } from "node:test";
 process.env.NONA_REPO = "40oleg/paths-fixture";
 process.env.NONA_WORK_AHEAD = "0";
 const { changedFiles, commitAll, stageResolvedConflicts } = await import("../src/git.js");
-for (const cache of [".npm-cache/node-compile-cache", ".npm-cache/node-compile"]) {
+for (const cache of [
+  ".npm-cache/node-compile-cache", ".npm-cache/node-compile", ".npm-cache/_cacache",
+  ".npm-cache/node-cache", ".nona-tmp/node-cache",
+]) {
   test(`automatic staging skips new files under ${cache} and preserves tracked changes`, () => checkCacheStaging(cache));
 }
 
@@ -35,14 +38,16 @@ async function checkCacheStaging(cache: string) {
     const sibling = cache + "-fixture";
     mkdirSync(join(dir, sibling));
     writeFileSync(join(dir, sibling, "input"), "fixture\n");
+    mkdirSync(join(dir, "fixtures", cache), { recursive: true });
+    writeFileSync(join(dir, "fixtures", cache, "input"), "nested\n");
     writeFileSync(join(dir, "source.ts"), "export {};\n");
     await stageResolvedConflicts(ws);
     assert.deepEqual(git("diff", "--cached", "--name-only").trim().split("\n"),
-      [sibling + "/input", cache + "/existing", cache + "/obsolete", "source.ts"].sort());
+      [sibling + "/input", cache + "/existing", cache + "/obsolete", "fixtures/" + cache + "/input", "source.ts"].sort());
     assert.equal(await commitAll(ws, "source"), true);
     assert.equal(git("ls-files", "--others").trim(), generated);
     git("add", "--", generated);
-    await assert.rejects(commitAll(ws, "staged cache"), /compile cache/);
+    await assert.rejects(commitAll(ws, "staged cache"), /compile cache files already staged/);
     assert.equal(git("diff", "--cached", "--name-only").trim(), generated);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
