@@ -7,6 +7,7 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+- Keep generated files in both `.npm-cache/node-compile` and `.npm-cache/node-compile-cache` out of automatic commits. Preserve tracked changes and flag any new cache files already staged.
 - Allow up to ten local Nona workers with a configurable shared Windows CPU mask, BelowNormal priority and serial targeted tests.
 
 - Pace automatic Nona base refreshes and preserve integration checks under the canonical repository name ([#79](https://github.com/40oleg/nona-harness/issues/79)).

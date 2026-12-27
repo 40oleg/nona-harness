@@ -223,7 +223,7 @@ test("host commit checks ownership after asynchronous staging, before invoking g
   await assert.rejects(git.commitAll(ws, "must not commit", async () => {
     assert.deepEqual(calls.slice(-3), [
       ["add", "-u"],
-      ["add", "-A", "--", ".", ":(top,icase,exclude).npm-cache/node-compile-cache"],
+      ["add", "-A", "--", ".", ":(top,icase,exclude).npm-cache/node-compile-cache", ":(top,icase,exclude).npm-cache/node-compile"],
       ["diff", "--cached", "--name-only"],
     ]);
     throw new Error("claim handed off during staging");
