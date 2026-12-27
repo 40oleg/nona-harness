@@ -8,7 +8,8 @@ import { log } from "./log.js";
 export function lowerPriority(): void {
   if (isNona && process.platform === "win32") {
     execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
-      fileURLToPath(new URL("../scripts/limit-process.ps1", import.meta.url)), String(process.pid)], { windowsHide: true });
+      fileURLToPath(new URL("../scripts/limit-process.ps1", import.meta.url)), String(process.pid),
+      String(config.cpuAffinityMask)], { windowsHide: true });
     return;
   }
   if (config.priority === "normal") return;

@@ -87,16 +87,17 @@ function Stop-Harness {
 function Start-Harness {
   $live = Get-OwnedProcess
   if ($live) { "Controller already running (PID $($live.Id))"; return }
-  if ($settings.isNona) { & (Join-Path $PSScriptRoot "limit-process.ps1") -ProcessId $PID }
+  if ($settings.isNona) { & (Join-Path $PSScriptRoot "limit-process.ps1") -ProcessId $PID -AffinityMask $settings.cpuAffinityMask }
   $null = [IO.Directory]::CreateDirectory($logDirectory)
   $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $recordPath))
   $runner = Start-Process -FilePath $node -WindowStyle Hidden -WorkingDirectory $root -ArgumentList @('--import', 'tsx', ('"' + $main + '"')) -PassThru `
     -RedirectStandardOutput (Join-Path $logDirectory 'bg-stdout.log') -RedirectStandardError $err
   try {
     $null = $runner.Handle
-    if ($settings.isNona) { & (Join-Path $PSScriptRoot "limit-process.ps1") -ProcessId $runner.Id }
+    if ($settings.isNona) { & (Join-Path $PSScriptRoot "limit-process.ps1") -ProcessId $runner.Id -AffinityMask $settings.cpuAffinityMask }
     $record = [ordered]@{ pid = $runner.Id; startedUtc = $runner.StartTime.ToUniversalTime().ToString("o");
       executable = $node; checkout = $root; parallel = $settings.parallel; provider = $settings.provider }
+    if ($settings.isNona) { $record.processorAffinity = $settings.cpuAffinityMask }
     Save-Record $record
   } catch {
     if (-not $runner.HasExited) { & taskkill.exe /T /F /PID $runner.Id | Out-Null }

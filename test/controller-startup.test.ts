@@ -82,23 +82,29 @@ test("Nona startup defaults to targeted concurrency one and rejects invalid loca
   const expression = `const {config} = await import(${JSON.stringify(config)}); console.log(config.testConcurrency)`;
   try {
     assert.equal(execute(cwd, expression).stdout.trim(), "1");
-    assert.equal(execute(cwd, expression, { NONA_REPO: "nona-friends/nona", NONA_MAX_PARALLEL: "7" }).stdout.trim(), "1");
+    const atLimit = execute(cwd, expression, { NONA_REPO: "nona-friends/nona", NONA_MAX_PARALLEL: "10" });
+    assert.equal(atLimit.status, 0, atLimit.stderr);
+    assert.equal(atLimit.stdout.trim(), "1");
     for (const repo of ["40oleg/nona", "nona-friends/nona"]) {
-      const seven = execute(cwd, expression.replace("config.testConcurrency", "config.maxParallel"),
-        { NONA_REPO: repo, NONA_MAX_PARALLEL: "7" });
-      assert.equal(seven.status, 0, seven.stderr);
-      assert.equal(seven.stdout.trim(), "7");
-      assert.notEqual(execute(cwd, expression, { NONA_REPO: repo, NONA_MAX_PARALLEL: "8" }).status, 0);
+      const ten = execute(cwd, expression.replace("config.testConcurrency", "config.maxParallel"),
+        { NONA_REPO: repo, NONA_MAX_PARALLEL: "10" });
+      assert.equal(ten.status, 0, ten.stderr);
+      assert.equal(ten.stdout.trim(), "10");
+      assert.notEqual(execute(cwd, expression, { NONA_REPO: repo, NONA_MAX_PARALLEL: "11" }).status, 0);
     }
-    for (const [key, value] of Object.entries({ NONA_MAX_PARALLEL: "8", NONA_TEST_POLICY: "full",
+    for (const [key, value] of Object.entries({ NONA_MAX_PARALLEL: "11", NONA_TEST_POLICY: "full",
       NONA_TEST_CONCURRENCY: "2", NONA_PRIORITY: "normal" })) {
       const result = execute(cwd, expression, { [key]: value });
       assert.notEqual(result.status, 0, key);
       assert.match(result.stderr, new RegExp(key));
       assert.equal(execute(cwd, expression, { [key]: value, NONA_REPO: "owner/other" }).status, 0);
     }
+    const mask = expression.replace("config.testConcurrency", "config.cpuAffinityMask");
+    assert.equal(execute(cwd, mask).stdout.trim(), "3");
+    assert.equal(execute(cwd, mask, { NONA_CPU_AFFINITY_MASK: "1073741823" }).stdout.trim(), "1073741823");
     for (const value of ["0", "-1", "0.5", "NaN", "3.1"]) {
       assert.notEqual(execute(cwd, expression, { NONA_MAX_PARALLEL: value }).status, 0);
+      assert.notEqual(execute(cwd, mask, { NONA_CPU_AFFINITY_MASK: value }).status, 0);
     }
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
