@@ -97,7 +97,7 @@ test("background start, held restart and verified tree stop operate only on the 
   const recordPath = join(root, ".nona/harness-process.json");
   let original = "";
   try {
-    const start = bg(root, "start", "-Parallel", "10");
+    const start = bg(root, "start", "-Parallel", "20");
     assert.equal(start.status, 0, start.stderr);
     assert.ok(existsSync(join(root, "operator-data/logs/bg-stderr.log")));
     original = readFileSync(recordPath, "utf8");
@@ -108,7 +108,7 @@ test("background start, held restart and verified tree stop operate only on the 
     assert.ok(process.kill(childPid, 0));
     assert.equal(record.checkout, root);
     assert.match(bg(root, "status").stdout, new RegExp(`running .*\\b${record.pid}\\b`, "i"));
-    assert.equal(record.parallel, 10);
+    assert.equal(record.parallel, 20);
     assert.equal(record.processorAffinity, 1);
     const policy = spawnSync("powershell", ["-NoProfile", "-Command",
       `Get-Process -Id ${record.pid},${childPid} | ForEach-Object { "$($_.ProcessorAffinity.ToInt64()) $($_.PriorityClass)" }`], { encoding: "utf8" });
@@ -124,7 +124,12 @@ test("background start, held restart and verified tree stop operate only on the 
       assert.ok(process.kill(record.pid, 0));
       rmSync(hold);
     }
-    assert.notEqual(bg(root, "restart", "-Parallel", "11").status, 0);
+    const overLimit = bg(root, "restart", "-Parallel", "21");
+    assert.notEqual(overLimit.status, 0);
+    assert.match(overLimit.stderr, /NONA_MAX_PARALLEL/);
+    assert.equal(readFileSync(recordPath, "utf8"), original);
+    assert.ok(process.kill(record.pid, 0));
+    assert.ok(process.kill(childPid, 0));
     for (const change of [{ startedUtc: "2000-01-01T00:00:00Z" }, { executable: process.execPath + "-wrong" },
       { checkout: root + "-other" }]) {
       writeFileSync(recordPath, JSON.stringify({ ...record, ...change }));
