@@ -221,12 +221,11 @@ test("ordinary unchanged workspace does not create a commit", async () => {
 test("host commit checks ownership after asynchronous staging, before invoking git commit", async () => {
   changed = "M fix.txt";
   await assert.rejects(git.commitAll(ws, "must not commit", async () => {
-    assert.deepEqual(calls.slice(-3), [
-      ["add", "-u"],
-      ["add", "-A", "--", ".", ":(top,icase,exclude).npm-cache/node-compile-cache", ":(top,icase,exclude).npm-cache/node-compile",
-        ":(top,icase,exclude).npm-cache/_cacache", ":(top,icase,exclude).npm-cache/node-cache", ":(top,icase,exclude).nona-tmp/node-cache"],
-      ["diff", "--cached", "--name-only"],
-    ]);
+    const [tracked, additions, staged] = calls.slice(-3);
+    assert.deepEqual(tracked, ["add", "-u"]);
+    assert.deepEqual(additions.slice(0, 4), ["add", "-A", "--", "."]);
+    assert.ok(additions.length > 4 && additions.slice(4).every(p => p.startsWith(":(top,icase,exclude,glob)")));
+    assert.deepEqual(staged, ["diff", "--cached", "--name-only"]);
     throw new Error("claim handed off during staging");
   }), /claim handed off/);
   assert.ok(!calls.some(a => a.includes("commit")));

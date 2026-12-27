@@ -247,7 +247,13 @@ const generatedCaches = [
   ".npm-cache/node-cache", ".nona-tmp/node-cache",
 ];
 const cachePaths = generatedCaches.map(path => `:(top,icase)${path}`);
-const automaticPaths = ["--", ".", ...generatedCaches.map(path => `:(top,icase,exclude)${path}`)];
+// Even a negative pathspec with a literal prefix can make git add reject
+// an ignored directory (or its parent). Match the leading dot as a glob
+// so Git never treats those paths as explicitly requested additions.
+const automaticPaths = ["--", ".", ...generatedCaches.flatMap(path => {
+  const root = `:(top,icase,exclude,glob)${path.replace(/^\./, "[.]")}`;
+  return [root, `${root}/**`];
+})];
 
 async function stageWorkspace(dir: string): Promise<void> {
   // Do not silently unstage someone else's additions. Keep existing tracked
