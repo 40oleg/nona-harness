@@ -118,6 +118,8 @@ export const config = {
   pollIntervalSec: duration("NONA_POLL_INTERVAL", 60, 1000),
   /** How many agents may run at the same time. */
   maxParallel: count("NONA_MAX_PARALLEL", 1),
+  /** One shared Windows affinity mask for the Nona controller and its descendants. */
+  cpuAffinityMask: isNona ? count("NONA_CPU_AFFINITY_MASK", 3) : undefined,
   /** Hard cap on agent turns per issue. */
   maxTurns: count("NONA_MAX_TURNS", 200),
   /** Max subtasks the planner may split an issue into. */
@@ -225,8 +227,8 @@ if (!Number.isInteger(config.dashboardPort) || config.dashboardPort < 0 || confi
 
 if (isNona) {
   if (config.adoptVersionIssues) throw new Error("NONA_ADOPT_VERSION_ISSUES must be false for Nona");
-  if (!Number.isInteger(config.maxParallel) || config.maxParallel < 1 || config.maxParallel > 7)
-    throw new Error("NONA_MAX_PARALLEL must be an integer from 1 to 7 for Nona");
+  if (!Number.isInteger(config.maxParallel) || config.maxParallel < 1 || config.maxParallel > 10)
+    throw new Error("NONA_MAX_PARALLEL must be an integer from 1 to 10 for Nona");
   if (config.testPolicy !== "targeted") throw new Error("NONA_TEST_POLICY must be targeted for Nona");
   if (config.testConcurrency !== 1) throw new Error("NONA_TEST_CONCURRENCY must be 1 for Nona");
   if (config.priority !== "below_normal") throw new Error("NONA_PRIORITY must be below_normal for Nona");

@@ -93,10 +93,11 @@ test("matching executable, PID and timestamp cannot authorize stopping a lookali
 });
 test("background start, held restart and verified tree stop operate only on the recorded controller", { skip: process.platform !== "win32" }, () => {
   const root = checkout();
+  writeFileSync(join(root, ".env"), "NONA_CPU_AFFINITY_MASK=1\n", { flag: "a" });
   const recordPath = join(root, ".nona/harness-process.json");
   let original = "";
   try {
-    const start = bg(root, "start");
+    const start = bg(root, "start", "-Parallel", "10");
     assert.equal(start.status, 0, start.stderr);
     assert.ok(existsSync(join(root, "operator-data/logs/bg-stderr.log")));
     original = readFileSync(recordPath, "utf8");
@@ -107,9 +108,11 @@ test("background start, held restart and verified tree stop operate only on the 
     assert.ok(process.kill(childPid, 0));
     assert.equal(record.checkout, root);
     assert.match(bg(root, "status").stdout, new RegExp(`running .*\\b${record.pid}\\b`, "i"));
+    assert.equal(record.parallel, 10);
+    assert.equal(record.processorAffinity, 1);
     const policy = spawnSync("powershell", ["-NoProfile", "-Command",
-      `$p=Get-Process -Id ${record.pid}; "$($p.ProcessorAffinity.ToInt64()) $($p.PriorityClass)"`], { encoding: "utf8" });
-    assert.equal(policy.stdout.trim(), "3 BelowNormal", policy.stderr);
+      `Get-Process -Id ${record.pid},${childPid} | ForEach-Object { "$($_.ProcessorAffinity.ToInt64()) $($_.PriorityClass)" }`], { encoding: "utf8" });
+    assert.deepEqual(policy.stdout.trim().split(/\r?\n/), ["1 BelowNormal", "1 BelowNormal"], policy.stderr);
     assert.equal(bg(root, "start").status, 0);
     assert.equal(readFileSync(recordPath, "utf8"), original);
     for (const dir of [".nona", "operator-data"]) {
@@ -121,7 +124,7 @@ test("background start, held restart and verified tree stop operate only on the 
       assert.ok(process.kill(record.pid, 0));
       rmSync(hold);
     }
-    assert.notEqual(bg(root, "restart", "-Parallel", "8").status, 0);
+    assert.notEqual(bg(root, "restart", "-Parallel", "11").status, 0);
     for (const change of [{ startedUtc: "2000-01-01T00:00:00Z" }, { executable: process.execPath + "-wrong" },
       { checkout: root + "-other" }]) {
       writeFileSync(recordPath, JSON.stringify({ ...record, ...change }));

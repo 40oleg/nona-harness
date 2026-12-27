@@ -173,7 +173,7 @@ Set `NONA_PROVIDER=codex` to run the same issue/worktree/planning/review/PR pipe
 ~~~env
 NONA_REPO=nona-friends/nona
 NONA_PROVIDER=codex
-NONA_MAX_PARALLEL=7
+NONA_MAX_PARALLEL=10
 NONA_TEST_POLICY=targeted
 NONA_TEST_CONCURRENCY=1
 NONA_AUTO_MERGE=false
@@ -223,8 +223,11 @@ Logs use `NONA_WORKDIR/logs`, including when `NONA_WORKDIR` comes from `.env`.
 
 An `operator-hold.json` in the checkout's `.nona` directory or configured work directory
 holds controller startup. Resolve the recorded conditions before starting again.
-The Nona profile accepts one to seven workers and requires serial targeted tests. On Windows,
-all workers share logical processors 0 and 1 with BelowNormal priority.
+The Nona profile accepts one to ten workers and requires serial targeted tests. On Windows,
+all workers share a single processor affinity mask and run at BelowNormal priority.
+`NONA_CPU_AFFINITY_MASK` defaults to 3 (logical processors 0 and 1). To reserve a
+physical core, exclude every logical processor that belongs to it. Check the
+machine's processor topology before choosing a mask.
 
 Then put the `nona-agent` label on an issue. Labels are created automatically on start. Variables already set in the environment override `.env`, e.g. in PowerShell: `$env:NONA_LABEL="test"; npm start`.
 
@@ -316,6 +319,7 @@ Use lowercase `true` and `false` for switches. Counts must be integers. Timers a
 | `NONA_TEST_POLICY`      | `targeted`     | `targeted`: agents run only tests related to the change, CI runs the full suite · `full` |
 | `NONA_TEST_CONCURRENCY` | Nona: `1`, otherwise `2` | max parallel test/build workers agents may use |
 | `NONA_PRIORITY`         | `below_normal` | OS priority of the harness and everything it spawns: `low` \| `below_normal` \| `normal` |
+| `NONA_CPU_AFFINITY_MASK` | `3` | Windows Nona controller and worker affinity, as a positive safe integer |
 | `NONA_GH_HEARTBEAT`     | `30`           | minutes between status-comment updates on GitHub |
 | `NONA_STALE_AFTER`      | `75`           | legacy setting. Recovery of existing claims requires operator verification |
 | `NONA_AUTO_MERGE`       | `true`         | permit current-version merges when CI is green; CI repair/branch maintenance also run when false |
