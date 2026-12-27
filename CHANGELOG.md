@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+- Show open prerequisites declared with `Depends on #…` for issues outside the queue. Link to the corresponding issues and PRs in the dashboard.
+- Read CI label requests from affirmative instructions. A warning about whole-suite stress no longer overrides the normal marked test selection. Required file-based checks still apply.
 - Keep generated files in both `.npm-cache/node-compile` and `.npm-cache/node-compile-cache` out of automatic commits. Preserve tracked changes and flag any new cache files already staged.
 - Allow up to ten local Nona workers with a configurable shared Windows CPU mask, BelowNormal priority and serial targeted tests.
 

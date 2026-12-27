@@ -14,6 +14,9 @@ for (const body of [
   "APPLY REQUIRED FULL-CI AND GC-STRESS PR LABELS before pushing.",
   "Use `full-ci` and `gc-stress` for this change.",
   "Apply the full-ci label and the gc-stress label.",
+  "Put applicable `full-ci` and `gc-stress` labels on the PR before its CI-triggering push.",
+  "The PR requires `full-ci` and `gc-stress`.",
+  "CI labels: `full-ci`, `gc-stress`.",
 ]) {
   test(`explicit CI label requirement: ${body}`, () => {
     assert.deepEqual(classify(body, ["scripts/diagnostic.mjs"]), ["full-ci", "gc-stress"]);
@@ -27,12 +30,24 @@ for (const body of [
   "Example wording: Required PR labels full-ci and gc-stress.",
   "Required PR labels do not include full-ci and gc-stress.",
   "Required PR labels full-ci and gc-stress are optional for this task.",
+  "A blanket gc-stress label on this test-selection-only PR would mask the original routing defect.",
+  "The previous run used `gc-stress` and `full-ci`.",
+  "Do not add the `gc-stress` label.",
+  "Validate without the gc-stress label.",
+  "Use `gc-stress.json` to select the small subset.",
+  "Use full-ci/report in the example.",
+  "Optional PR labels: `gc-stress`, `full-ci`.",
 ]) {
   test(`incidental or non-required mentions: ${body}`, () => {
     assert.deepEqual(classify(body, ["scripts/diagnostic.mjs"]), []);
   });
 }
 test("a declaration requests only the named CI label", () => {
+  assert.deepEqual(classify("Use `full-ci` without the gc-stress label."), ["full-ci"]);
+  assert.deepEqual(classify("Do not use `full-ci`. Add the `gc-stress` label."), ["gc-stress"]);
+  assert.deepEqual(classify("Required PR labels: `bug`, `full-ci` and `gc-stress`."), ["full-ci", "gc-stress"]);
+  assert.deepEqual(classify("The `gc-stress` label is required."), ["gc-stress"]);
+  assert.deepEqual(classify("No `gc-stress` label.", ["src/lib/runtime/gc.js"]), ["full-ci", "gc-stress"]);
   assert.deepEqual(classify("Required CI labels: full-ci."), ["full-ci"]);
   assert.deepEqual(classify("Apply required gc-stress PR labels."), ["gc-stress"]);
   assert.deepEqual(classify("Required PR labels: full-ci. Notes mention gc-stress."), ["full-ci"]);

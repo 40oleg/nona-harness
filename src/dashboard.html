@@ -232,6 +232,12 @@
       link.target = "_blank"; link.rel = "noopener noreferrer";
       return link;
     }
+    function appendTaskRefs(container, message, inventory) {
+      for (const part of message.split(/(#\d+\b)/g)) {
+        const task = part.startsWith("#") && inventory.get(Number(part.slice(1)));
+        container.append(task ? taskLink(task.number, task.kind, part) : part);
+      }
+    }
     function updateMilestones() {
       const select = $("versionFilter"), selected = select.value;
       const versions = Array.from(new Set(data.tasks.map(t => t.milestone || "(none)"))).sort((a,b) => a.localeCompare(b, undefined, {numeric:true}));
@@ -246,6 +252,7 @@
       $("resetFilters").disabled = !($("search").value || filter || version);
       if (!data) return;
       const expanded = new Set([...$("tasks").querySelectorAll("details[open]")].map(item => item.dataset.pr));
+      const inventory = new Map(data.tasks.map(t => [t.number, t]));
       const ranks = {running:0, blocked:1, queued:2, ready:3, waiting:4, unknown:5};
       const tasks = data.tasks.filter(t => (!filter || t.state === filter) &&
         (!version || (t.milestone || "(none)") === version) &&
@@ -258,7 +265,8 @@
         title.append(taskLink(task.number, task.kind, kind + "#" + task.number + " · " + task.title));
         if (task.labels.length) title.append(text("small", task.labels.join(" · "), "muted"));
         const state = text("td", ""); state.append(text("span", task.state, "status "+task.state));
-        const reason = text("td", task.reason, "reason");
+        const reason = text("td", "", "reason");
+        appendTaskRefs(reason, task.reason, inventory);
         reason.append(text("div", "Observed " + age(task.observedAt, data.now) + " ago", "muted"));
         const ci = text("td", "—", "checks");
         const c = task.checks ?? task.staleChecks;
@@ -457,8 +465,12 @@
       $("queueSummary").textContent = groups.length
         ? "Waiting and blocked · " + groups[0][0] + " (" + groups[0][1].length + ")" +
           (groups.length > 1 ? " · Show all reasons" : "") : "";
-      $("queueGroups").replaceChildren(...groups.map(([reason, ids]) =>
-        text("div", reason + " (" + ids.length + ") · " + ids.map(id => "#" + id).join(", "))));
+      const inventory = new Map(data.tasks.map(t => [t.number, t]));
+      $("queueGroups").replaceChildren(...groups.map(([reason, ids]) => {
+        const row = text("div", "");
+        appendTaskRefs(row, reason + " (" + ids.length + ") · " + ids.map(id => "#" + id).join(", "), inventory);
+        return row;
+      }));
       const active = new Map(data.workers.map(worker => [worker.issue, worker]));
       const count = Math.max(data.maxParallel, active.size);
       for (const [issue, slot] of slotAssignments) {

@@ -105,11 +105,39 @@ export async function listWip(): Promise<Issue[]> {
   return JSON.parse(out || "[]") as Issue[];
 }
 
+// Only the leading local references in a dependency declaration are relevant.
+// A later sentence can mention the roadmap, unrelated PRs or examples.
+function declaredDependencies(body: string): number[] {
+  const ids = new Set<number>();
+  let fence = "";
+  for (const line of body.split("\n")) {
+    const marker = /^\s*(```|~~~)/.exec(line)?.[1];
+    if (marker) {
+      if (!fence) fence = marker;
+      else if (marker === fence) fence = "";
+      continue;
+    }
+    if (fence) continue;
+    const clause = /^\s*(?:[-*]\s+)?depends on\s+([^.!?;]+)/i.exec(line)?.[1];
+    if (!clause) continue;
+    const list = /^(?:[^#]{1,160}\s(?:in|from)\s+)?(#\d+\b(?:(?:,\s*(?:and\s+)?|\s+and\s+)#\d+\b)*)/i.exec(clause)?.[1];
+    for (const match of list?.matchAll(/#(\d+)/g) ?? []) {
+      const id = Number(match[1]);
+      if (Number.isSafeInteger(id) && id > 0) ids.add(id);
+    }
+  }
+  return [...ids];
+}
+
 /** One paginated read of open issues and PRs for the read-only dashboard. */
 export async function dashboardInventory(): Promise<InventoryTask[]> {
   const out = await gh("api", "--paginate", `repos/${config.repo}/issues?state=open&per_page=100`, "--jq",
-    '.[] | {number,kind:(if .pull_request then "pr" else "issue" end),title,milestone:(.milestone.title // null),labels:[.labels[].name],assignees:[.assignees[].login]}');
-  return out.split("\n").filter(line => line.trim()).map(line => JSON.parse(line) as InventoryTask);
+    '.[] | {number,kind:(if .pull_request then "pr" else "issue" end),title,milestone:(.milestone.title // null),labels:[.labels[].name],assignees:[.assignees[].login],body:(if .pull_request then null else .body end)}');
+  return out.split("\n").filter(line => line.trim()).map(line => {
+    const { body, ...task } = JSON.parse(line) as InventoryTask & { body?: string | null };
+    const dependencies = task.kind === "issue" ? declaredDependencies(body ?? "") : [];
+    return dependencies.length ? { ...task, dependencies } : task;
+  });
 }
 
 /** Make sure the state labels exist so `--add-label` doesn't fail. */
@@ -215,18 +243,23 @@ export function ciLabels(issue: Issue, files: string[]): string[] {
   const requested = new Set<string>();
   const name = "[a-z][a-z0-9_:-]*";
   const list = `${name}(?:\\s*(?:,\\s*(?:and\\s+)?|and\\s+|&\\s*)${name})*`;
-  const declaration = new RegExp(`^(?:required\\s+(?:(?:pr|ci)\\s+)?labels?\\s*(?::|=|are\\b)?\\s*(${list})|(?:apply|add|include|use)\\s+required\\s+(${list})\\s+(?:(?:pr|ci)\\s+)?labels?\\b)`, "i");
-  // Recognize affirmative declarations at a clause/bullet boundary, not arbitrary
-  // mentions elsewhere in prose. Limit each parse to a short requirement clause.
-  for (const statement of text.split(/[\r\n.!?;]/)) {
-    const clause = statement.trim().replace(/^[-*]\s+/, "").slice(0, 240);
+  const declaration = new RegExp("^(?:required\\s+(?:(?:pr|ci)\\s+)?labels?\\b\\s*(?::|=|are\\b)?|(?:pr|ci)\\s+labels?\\s*:)\\s*(" + list + ")", "i");
+  const directive = /^(?:please\s+)?(?:apply|add|include|use|put|require|(?:the\s+)?pr\s+(?:requires|needs|must\s+(?:have|carry|include)))\s+(?:(?:required|applicable)\s+)?/i;
+  const assignment = new RegExp("^(" + list + ")\\s+(?:is|are)\\s+required\\b", "i");
+  const names = new RegExp("^(" + list + ")(?=\\s|$|,)", "i");
+  // Markdown quoting identifies a label, not a request. Require an affirmative
+  // declaration even when the issue mentions the literal label or its purpose.
+  for (const statement of text.split(/[\r\n!?;]|\.(?=\s|$)/)) {
+    const clause = statement.trim().replace(/^[-*]\s+/, "").slice(0, 240)
+      .replace(/[`*]/g, "").split(/\bwithout\b/i, 1)[0].trim();
     if (/\b(?:optional|not required|not needed|do not|don't)\b/i.test(clause)) continue;
-    const match = declaration.exec(clause);
-    for (const label of (match?.[1] ?? match?.[2] ?? "").toLowerCase().match(/[a-z][a-z0-9_:-]*/g) ?? [])
+    const normalized = clause.replace(/\b(?:the\s+)?(full-ci|gc-stress)\b(?:\s+(?:(?:pr|ci)\s+)?labels?\b)?/gi, "$1");
+    const match = declaration.exec(clause) ?? (directive.test(normalized)
+      ? names.exec(normalized.replace(directive, "")) : assignment.exec(normalized));
+    for (const label of match?.[1].toLowerCase().match(/[a-z][a-z0-9_:-]*/g) ?? [])
       requested.add(label);
   }
-  const asks = (label: string) => issue.labels?.some(l => l.name === label) ||
-    requested.has(label) || new RegExp("`" + label + "`|\\b" + label + " label", "i").test(text);
+  const asks = (label: string) => issue.labels?.some(l => l.name === label) || requested.has(label);
   const fullCi = /^(src\/backend\/(arm64|bsd|darwin|macho)\/|src\/.*loader|scripts\/(bootstrap-selfhost|verify-selfhost|native-cli-smoke|package-native-cli)|tests\/selfhost-|\.github\/workflows\/(self-hosting|native-platforms|release)\.yml|package(-lock)?\.json$)/;
   const gcStress = /^src\/runtime\/(gc|memory|heap-layout|roots?|alloc[a-z-]*)\.ts$/;
   const sharedRuntime = files.some((f) => /^src\/(lib\/(runtime|modules)|runtime)\//.test(f));
