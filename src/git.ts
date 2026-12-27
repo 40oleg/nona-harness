@@ -240,15 +240,20 @@ export async function reattach(ws: Workspace): Promise<void> {
   await git(ws.dir, "checkout", "--no-overwrite-ignore", ws.branch);
 }
 
-const compileCaches = [".npm-cache/node-compile-cache", ".npm-cache/node-compile"];
-const cachePaths = compileCaches.map(path => `:(top,icase)${path}`);
-const automaticPaths = ["--", ".", ...compileCaches.map(path => `:(top,icase,exclude)${path}`)];
+// Match only the worker's repository-root caches. Nested fixtures and tracked
+// files (including deletions of historical cache entries) must remain visible.
+const generatedCaches = [
+  ".npm-cache/node-compile-cache", ".npm-cache/node-compile", ".npm-cache/_cacache",
+  ".npm-cache/node-cache", ".nona-tmp/node-cache",
+];
+const cachePaths = generatedCaches.map(path => `:(top,icase)${path}`);
+const automaticPaths = ["--", ".", ...generatedCaches.map(path => `:(top,icase,exclude)${path}`)];
 
 async function stageWorkspace(dir: string): Promise<void> {
   // Do not silently unstage someone else's additions. Keep existing tracked
   // edits and deletions, including cleanups of previously committed caches.
   if (await git(dir, "diff", "--cached", "--no-renames", "--diff-filter=A", "--name-only", "--", ...cachePaths))
-    throw new Error("New Node compile cache files already staged; workspace retained for review");
+    throw new Error("New npm or Node compile cache files already staged. Workspace retained for review.");
   await git(dir, "add", "-u");
   await git(dir, "add", "-A", ...automaticPaths);
 }

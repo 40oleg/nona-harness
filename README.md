@@ -173,7 +173,7 @@ Set `NONA_PROVIDER=codex` to run the same issue/worktree/planning/review/PR pipe
 ~~~env
 NONA_REPO=nona-friends/nona
 NONA_PROVIDER=codex
-NONA_MAX_PARALLEL=10
+NONA_MAX_PARALLEL=20
 NONA_TEST_POLICY=targeted
 NONA_TEST_CONCURRENCY=1
 NONA_AUTO_MERGE=false
@@ -223,7 +223,9 @@ Logs use `NONA_WORKDIR/logs`, including when `NONA_WORKDIR` comes from `.env`.
 
 An `operator-hold.json` in the checkout's `.nona` directory or configured work directory
 holds controller startup. Resolve the recorded conditions before starting again.
-The Nona profile accepts one to ten workers and requires serial targeted tests. On Windows,
+The Nona profile accepts one to twenty workers and requires serial targeted tests.
+Set `NONA_MAX_PARALLEL` before starting the controller. This is a shared limit for
+issue work and PR maintenance. Slots stay idle while prerequisites are open. On Windows,
 all workers share a single processor affinity mask and run at BelowNormal priority.
 `NONA_CPU_AFFINITY_MASK` defaults to 3 (logical processors 0 and 1). To reserve a
 physical core, exclude every logical processor that belongs to it. Check the
