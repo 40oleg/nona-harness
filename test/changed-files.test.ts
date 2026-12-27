@@ -15,6 +15,33 @@ for (const cache of [
   test(`automatic staging skips new files under ${cache} and preserves tracked changes`, () => checkCacheStaging(cache));
 }
 
+test("automatic staging tolerates ignored cache directories and ignored parents", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nona-ignored-cache-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", encoding: "utf8" });
+  const ws = { dir, base: "main", branch: "main", resumed: false };
+  try {
+    git("init", "-b", "main");
+    git("config", "user.name", "fixture");
+    git("config", "user.email", "fixture@example.test");
+    git("config", "commit.gpgsign", "false");
+    git("config", "core.autocrlf", "false");
+    writeFileSync(join(dir, ".gitignore"), "/.nona-tmp/\n");
+    git("add", ".gitignore");
+    git("commit", "-m", "base");
+    writeFileSync(join(dir, ".git", "info", "exclude"), "/.npm-cache/_cacache/\n");
+    for (const cache of [".npm-cache/_cacache", ".nona-tmp/node-cache", ".NPM-CACHE/NODE-COMPILE"]) {
+      mkdirSync(join(dir, cache), { recursive: true });
+      writeFileSync(join(dir, cache, "generated"), "<<<<<<< cache\n");
+    }
+    writeFileSync(join(dir, "source.ts"), "export {};\n");
+    await stageResolvedConflicts(ws);
+    assert.equal(git("diff", "--cached", "--name-only").trim(), "source.ts");
+    writeFileSync(join(dir, "second.ts"), "export {};\n");
+    assert.equal(await commitAll(ws, "source"), true);
+    assert.equal(git("ls-files").trim(), ".gitignore\nsecond.ts\nsource.ts");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 async function checkCacheStaging(cache: string) {
   const dir = mkdtempSync(join(tmpdir(), "nona-cache-"));
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", encoding: "utf8" });
