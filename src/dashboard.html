@@ -57,7 +57,7 @@
     summary { cursor: pointer; padding: 5px 0; }
     .issue-progress { display: grid; grid-template-columns: minmax(0,1fr) 84px; gap: 5px 10px; padding: 8px 0; border-bottom: 1px solid #283240; }
     .issue-progress .muted { grid-column: 1/-1; }
-    #slotSummary { padding: 12px 18px; background: #131923; border-bottom: 1px solid #293140; white-space: pre-line; line-height: 1.65; }
+    #slotSummary, #otherClaims { padding: 12px 18px; background: #131923; border-bottom: 1px solid #293140; white-space: pre-line; line-height: 1.65; }
     .worker-list { padding: 14px 18px; display: grid; gap: 10px; grid-template-columns: repeat(auto-fit,minmax(min(100%, 245px),1fr)); }
     .worker { background: #19212d; border: 1px solid #313c4d; border-radius: 7px; padding: 13px; display: grid; align-content: start; gap: 9px; min-width: 0; }
     .worker.free { background: transparent; color: #99a7b9; border-style: dashed; }
@@ -169,6 +169,7 @@
     <section class="panel" id="localWorkers" aria-label="Local worker slots">
       <div class="panel-head"><h2>Local workers</h2><span class="muted" id="lastPoll"></span></div>
       <div id="slotSummary" hidden></div>
+      <div id="otherClaims" class="muted" hidden></div>
       <details id="queueReasons" hidden><summary id="queueSummary"></summary><div class="muted" id="queueGroups"></div></details>
       <div id="workers" class="worker-list"><span class="muted">Waiting for the controller</span></div>
       <div class="model-routing" id="modelRouting"></div>
@@ -411,7 +412,10 @@
       setBanner(notes.join(" "));
       $("slots").textContent = data.running+" / "+data.maxParallel;
       $("usage").style.width = Math.min(100, 100*data.running/Math.max(1,data.maxParallel))+"%";
-      $("version").textContent = data.currentVersion || "—"; $("mode").textContent = "Mode · "+data.mode;
+      $("version").textContent = data.currentVersion || "—";
+      const managed = data.controllerRunning;
+      $("mode").textContent = managed == null ? "Controller only · "+data.mode :
+        managed+" controller · "+(data.running-managed)+" standalone · "+data.mode;
       $("releaseReason").textContent = data.releaseReason || "";
       $("queued").textContent = data.inventoryAt != null ? data.tasks.filter(t => t.state === "queued").length : "—";
       const blocked = data.tasks.filter(t => t.state === "blocked").length;
@@ -484,6 +488,14 @@
       return summary + "\nMost common dependencies · " +
         top.map(([number, n]) => "#" + number + " (" + count(n, "issue") + ")").join(" · ");
     }
+    function otherClaims(snapshot) {
+      if (snapshot.inventoryAt == null || snapshot.inventoryStale || snapshot.inventoryError) return "";
+      const claims = snapshot.tasks.filter(task => task.kind === "issue" && task.state === "blocked" &&
+        task.reason === "Existing worker claim; ownership must be verified");
+      if (!claims.length) return "";
+      return "Claims without confirmed local activity (" + claims.length + ") · " +
+        claims.map(task => "#" + task.number).join(", ");
+    }
     function renderWorkers() {
       const groups = queueReasons(data);
       $("queueReasons").hidden = !groups.length;
@@ -496,6 +508,11 @@
       status.hidden = !summary;
       status.replaceChildren();
       appendTaskRefs(status, summary, inventory);
+      const claims = otherClaims(data);
+      const other = $("otherClaims");
+      other.hidden = !claims;
+      other.replaceChildren();
+      if (claims) appendTaskRefs(other, claims, inventory);
       $("queueGroups").replaceChildren(...groups.map(([reason, ids]) => {
         const row = text("div", "");
         appendTaskRefs(row, reason + " (" + ids.length + ") · " + ids.map(id => "#" + id).join(", "), inventory);
@@ -530,9 +547,9 @@
           link.className = "worker-task";
           card.append(link, text("div", worker.milestone || task?.milestone || "Milestone pending", "muted"),
             text("div", worker.model && worker.model !== "-" ? worker.model : "Model pending", "worker-model"),
-            text("div", worker.phase || "Starting", "stage"));
+            text("div", (worker.standalone ? "Standalone · " : "") + (worker.phase || "Starting"), "stage"));
           const facts = text("div", "", "worker-facts");
-          facts.append(fact("Task elapsed", age(worker.startedAt,data.now)),
+          facts.append(fact(worker.standalone ? "Turn elapsed" : "Task elapsed", age(worker.startedAt,data.now)),
             fact("Phase elapsed", age(worker.phaseStartedAt,data.now)),
             fact("Last activity", worker.lastEventAt == null ? "—" : age(worker.lastEventAt,data.now)+" ago"),
             fact("Activity", worker.activityKind || "—"));

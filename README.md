@@ -54,6 +54,14 @@ is running. The startup log prints the actual address (including an alternate
 port if the default is occupied). Set `NONA_DASHBOARD_PORT` to change the
 port, or `NONA_DASHBOARD=false` to disable the monitor.
 
+The slot total includes standalone Codex turns for claimed issues in the
+same repository and work directory. Both processes must have the dashboard
+enabled. A turn appears after Codex starts it and the claim is visible in
+the inventory. The monitor checks both processes and expires a missing
+heartbeat after 15 seconds. Standalone elapsed time covers the current turn.
+An issue appears once even if both sources report it. Only the controller
+manages scheduling, attempt counters, claims and release decisions.
+
 The page displays occupied and available worker slots, issue numbers, phase,
 model, elapsed and last activity times, current release, open issues and PRs,
 queue eligibility, claims, merge conflicts, CI counts, and the controller's

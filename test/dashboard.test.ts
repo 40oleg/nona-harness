@@ -85,6 +85,41 @@ const options = (): DashboardOptions => ({
   }),
 });
 
+test("unconfirmed claims are separate from live workers and hidden when inventory expires", () => {
+  const page = readFileSync(new URL("../src/dashboard.html", import.meta.url), "utf8");
+  const source = page.match(/function otherClaims\(snapshot\) \{[\s\S]*?\n    \}/)?.[0];
+  assert.ok(source);
+  const claims = runInNewContext("(" + source + ")");
+  const row = { ...task(1), state: "blocked", reason: "Existing worker claim; ownership must be verified" };
+  const data = { inventoryAt: now, tasks: [row, { ...row, number: 2, state: "running" }, { ...row, number: 3, kind: "pr" }] };
+  assert.equal(claims(data), "Claims without confirmed local activity (1) · #1");
+  assert.equal(claims({ ...data, inventoryStale: true }), "");
+});
+
+test("standalone activity counts once, only on claimed issues, and never changes controller state", async () => {
+  const runtime = options().runtime();
+  runtime.running = [1];
+  const entry = { issue: 2, phase: "review", model: "Codex", startedAt: now, phaseStartedAt: now,
+    lastEventAt: now, lastEvent: "command_execution", costUsd: 0 };
+  const rows = [task(1, ["blocked"]), task(2, ["blocked"]), task(3), task(4, ["blocked"], "pr"), task(5, ["blocked"])];
+  let live = true;
+  const dashboard = new Dashboard({ ...options(), inventory: async () => rows, runtime: () => runtime,
+    standalone: () => live ? [1, 2, 2, 3, 4, 9].map(issue => ({ ...entry, issue })) : [] });
+  await dashboard.refresh();
+  const snap = dashboard.snapshot();
+  assert.equal(snap.running, 2);
+  assert.equal(snap.controllerRunning, 1);
+  assert.deepEqual(snap.workers.map(w => w.issue), [1, 2]);
+  assert.equal(snap.workers[1].standalone, true);
+  assert.equal(snap.tasks[1].state, "running");
+  assert.equal(snap.tasks[4].state, "blocked");
+  assert.deepEqual(runtime.running, [1]);
+  assert.deepEqual(runtime.workers, []);
+  live = false;
+  assert.equal(dashboard.snapshot().tasks[1].state, "blocked");
+  assert.equal(dashboard.snapshot().running, 1);
+});
+
 test("queue and table links distinguish issue and PR numbers, leaving unknown references as text", () => {
   const page = readFileSync(new URL("../src/dashboard.html", import.meta.url), "utf8");
   const fn = page.match(/function appendTaskRefs\(container, message, inventory\) \{[\s\S]*?\n    \}/)?.[0];

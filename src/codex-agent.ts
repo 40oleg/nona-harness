@@ -7,6 +7,7 @@ import type { AgentResult, RunOptions } from "./agent.js";
 import { AgentCleanupError, waitForAgentExit } from "./agent-process.js";
 import { config } from "./config.js";
 import { touch } from "./log.js";
+import { reportTurn } from "./local-activity.js";
 
 function classify(result: AgentResult, message: string): void {
   if (/rate[_ -]?limit|usage limit|quota exceeded|too many requests|\b429\b/i.test(message)) {
@@ -54,6 +55,7 @@ export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<Agen
       if (error.code !== "EPIPE") spawnError ??= error;
     });
     const lines = createInterface({ input: child.stdout });
+    let report: ReturnType<typeof reportTurn> | undefined;
     lines.on("line", (line) => {
       if (!line.trim()) return;
       let message: any;
@@ -63,6 +65,8 @@ export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<Agen
         return;
       }
       if (message.type === "turn.started") {
+        if (config.dashboard && child.pid && !report && !protocolError)
+          report = reportTurn(o.issue, child.pid, o.label, !!o.readOnly);
         if (inTurn) protocolError ||= "Invalid Codex protocol: overlapping turns";
         inTurn = true;
         lastMessage = "";
@@ -95,6 +99,10 @@ export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<Agen
         else lastMessage = message.item.text;
       }
       const event = String(message.item?.type ?? message.type ?? "event");
+      if (message.type === "turn.completed" || message.type === "turn.failed") {
+        report?.close();
+        report = undefined;
+      } else report?.touch(event);
       touch(o.issue, o.label + ": " + event);
       if (message.type === "item.started") o.log.info(o.label + " · " + event);
     });
@@ -110,6 +118,7 @@ export async function runCodex(o: RunOptions, signal: AbortSignal): Promise<Agen
       result.text = error.message;
       return result;
     } finally {
+      report?.close();
       lines.close();
     }
     const { code, exitSignal } = outcome;
