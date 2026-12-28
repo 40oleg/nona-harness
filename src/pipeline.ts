@@ -384,6 +384,25 @@ function reviewBlock(rv: Review, rounds: number): string {
   return `${head}\n\n${rv.summary}${findings}`;
 }
 
+// Agent reports may link to the absolute checkout on the worker's machine.
+// Only rewrite references rooted in this workspace, never arbitrary URLs.
+function reportPaths(text: string, dir: string): string {
+  const windows = /^[a-z]:[\\/]/i.test(dir);
+  if (!windows && !dir.startsWith("/")) return text;
+  const root = dir.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!root || /^[a-z]:$/i.test(root)) return text;
+  const escape = (path: string) => path.replace(/[.*+?^$|{}()[\]\\]/g, "\\$&").replaceAll("/", "[\\\\/]");
+  const roots = [...new Set([root, encodeURI(root)])].map(escape).join("|");
+  const prefix = "(?<![\\w./:\\\\-])(?:file://)?" + (windows ? "/?" : "") + "(?:" + roots + ")";
+  const flags = windows ? "gi" : "g";
+  const link = new RegExp("\\]\\(" + prefix + "[\\\\/]([^\\s)]+)\\)", flags);
+  const absolute = new RegExp(prefix + "(?=[\\\\/\\s)`'\"]|$)", flags);
+  return text.replace(link, (_, path: string) => {
+    const relative = path.replaceAll("\\", "/").replace(/:(\d+)(?::\d+)?$/, "#L$1");
+    return "](./" + relative + ")";
+  }).replace(absolute, ".");
+}
+
 // ---- whole pipeline -------------------------------------------------------------------------
 
 export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode, signal: AbortSignal, log: IssueLog,
@@ -402,7 +421,7 @@ export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode
   }
   log.info(`plan · ${p.complexity}, ${p.subtasks.length} step(s): ${p.subtasks.map((s) => `${s.difficulty}→${IMPLEMENTER[s.difficulty]}`).join(", ") || "nothing left to do"}`);
   await beforeWrite?.();
-  await gh.comment(issue, `🤖 nona plan\n\n${resumeNote ? resumeNote + "\n\n" : ""}${planTable(p)}`).catch(() => {});
+  await gh.comment(issue, reportPaths(`🤖 nona plan\n\n${resumeNote ? resumeNote + "\n\n" : ""}${planTable(p)}`, ws.dir)).catch(() => {});
 
   // A resumed plan can have no local steps when only a hosted run remains.
   // Always review the retained diff before publishing it in that case.
@@ -444,11 +463,11 @@ export async function runPipeline(issue: gh.Issue, ws: Workspace, mode: AuthMode
   ].join("\n\n");
   const noChangesNeeded = (!rv || rv.approved) && reportedNoChange;
   // A hosted handoff cannot turn an incomplete implementation into a ready PR.
-  const hostedEvidence = incomplete.length ? undefined : rv?.hostedEvidence;
-  const report = body.replaceAll(NO_CHANGES, "").replaceAll(HOSTED_REQUIRED, "").trim();
+  const hostedEvidence = !incomplete.length && rv?.hostedEvidence ? reportPaths(rv.hostedEvidence, ws.dir) : undefined;
+  const report = reportPaths(body.replaceAll(NO_CHANGES, "").replaceAll(HOSTED_REQUIRED, "").trim(), ws.dir);
   const reasons = [...incomplete];
   if (rv && !rv.approved && !hostedEvidence) reasons.push(reviewBlock(rv, rounds));
   return { body: hostedEvidence ? "<!-- nona-hosted-evidence -->\n" + report : report,
     hostedEvidence, draft: incomplete.length > 0 || (!!rv && !rv.approved), reviewedHead: rv?.reviewedHead,
-    reviewFailure: reasons.join("\n\n") || undefined, noChangesNeeded };
+    reviewFailure: reportPaths(reasons.join("\n\n"), ws.dir) || undefined, noChangesNeeded };
 }
