@@ -10,6 +10,16 @@ const issue = () => ({ number: 42, title: "task", body: "", url: "fixture", stat
   labels: ["nona-agent", "bug", "keep"].map(name => ({ name })), milestone: { number: 8, title: "v0.2.0" } });
 let live: ReturnType<typeof issue>, f: OrdinaryFixture, writes: string[][];
 let before: ((args: string[]) => void) | undefined;
+let onWait: (() => void) | undefined;
+let waits = 0;
+mock.module("node:timers/promises", { namedExports: {
+  setTimeout: async (ms: number, _: unknown, options: { signal: AbortSignal }) => {
+    assert.ok(ms > 0 && ms < 65_000);
+    waits++;
+    onWait?.();
+    options.signal.throwIfAborted();
+  },
+} });
 mock.module("../src/sh.ts", { namedExports: { sh: async (command: string, args: string[]) => {
   assert.equal(command, "gh");
   before?.(args);
@@ -26,6 +36,58 @@ const make = (selected = structuredClone(live)) => new OrdinaryClaim(selected, a
 beforeEach(() => {
   live = issue(); f = { issue: live, comments: structuredClone(history), events: [], actor: "owner" };
   writes = []; before = undefined; config.claimLabel = "blocked";
+  onWait = undefined; waits = 0;
+});
+
+function exhausted() {
+  return Object.assign(new Error("API rate limit exceeded (HTTP 403)"), { githubResetAt: Date.now() + 60_000 });
+}
+
+test("after a primary limit the active claim verifies ownership again without replaying any write", async () => {
+  const claim = make();
+  await claim.acquire(signal);
+  const count = writes.length;
+  let probes = 0;
+  before = args => { if (args[1] === "user" && ++probes === 1) throw exhausted(); };
+  await claim.assertOwned();
+  assert.equal(waits, 1);
+  assert.equal(probes, 2);
+  assert.equal(writes.length, count);
+  await claim.finish("done", "PR");
+  await claim.assertReleased();
+});
+
+test("a handoff while waiting prevents terminal mutation and rechecks the publication guard", async () => {
+  const claim = make();
+  await claim.acquire(signal);
+  const count = writes.length;
+  let guards = 0;
+  before = args => { if (args[1] === "user") throw exhausted(); };
+  onWait = () => { before = undefined; f.events[0].id += 100; };
+  await assert.rejects(claim.finish("done", "PR", async () => { guards++; }), /history changed/);
+  assert.equal(guards, 2);
+  assert.equal(writes.length, count);
+});
+
+test("a second limit, cancellation or ambiguous write retains the claim", async () => {
+  for (const mode of ["repeat", "abort", "write"]) {
+    const ctrl = new AbortController();
+    const claim = make();
+    await claim.acquire(ctrl.signal);
+    const count = writes.length;
+    let attempts = 0;
+    before = args => {
+      if (mode === "write" ? args.includes("-X") : args[1] === "user") { attempts++; throw exhausted(); }
+    };
+    if (mode === "abort") onWait = () => ctrl.abort();
+    await assert.rejects(claim.heartbeat("review"), mode === "abort" ? /abort/i : /limit/);
+    assert.equal(waits, mode === "write" ? 0 : 1);
+    assert.equal(attempts, mode === "repeat" ? 2 : 1);
+    assert.equal(writes.length, count);
+    assert.ok(live.labels.some(l => l.name === "blocked"));
+    before = undefined; onWait = undefined; waits = 0;
+    live = issue(); f = { issue: live, comments: structuredClone(history), events: [], actor: "owner" };
+  }
 });
 
 test("a freshly assigned milestone is pinned from the server and the verified receipt records its closure", async () => {

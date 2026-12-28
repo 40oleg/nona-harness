@@ -121,7 +121,8 @@ function fixture(body?: string, owned = false, outcome = "success") {
   });
   api = runInNewContext(`(() => { ${mainSource}; return {
     recoverStale, tick, handle, githubHeartbeat, main, running, setupHolds, shutdown, onNetwork,
-    resume: () => { pausedUntil = 0; }
+    onGitHubLimit, dispatchAfter, onRateLimit,
+    resume: () => { pausedUntil = 0; githubUntil = 0; }
   }; })()`, { ...context, gh, OrdinaryClaim, assertNoOperatorHold: () => {} });
   return { api, issue, comments, writes, messages, probes, gh,
     counts: () => ({ pipelineRuns, removed, queueScans, wipScans }) };
@@ -175,7 +176,7 @@ test("startup reports observation and completes its first recovery scan without 
     config: { ghHeartbeatMin: 30, maxParallel: 1 }, process: { env: {}, once: () => {} },
     assertNoOperatorHold: () => {}, lowerPriority: () => {}, preventSleep: () => {}, mode: "codex", MODEL: {}, logDir: "fixture",
     log: (_l: string, _s: string, text: string) => f.messages.push(text),
-    dashboard: undefined, pausedUntil: 0, pauseForTransport: () => false,
+    dashboard: undefined, dispatchAfter: () => 0, pauseForTransport: () => false,
     gh: { verifyTargetRepository: async () => {}, trustedUsers: async () => new Set(), ensureLabels: async () => {}, defaultBranch: async () => "main" },
     ensureClone: async () => {}, setInterval: () => 1, clearInterval: () => {},
     heartbeat: () => {}, githubHeartbeat: () => {}, shutdown: new AbortController(),
@@ -304,6 +305,17 @@ for (const reason of ["network error", "gh: HTTP 503", "gh: API rate limit excee
     assert.deepEqual(f.writes, []);
   });
 }
+test("a confirmed GitHub reset replaces estimates and preserves independent pauses", () => {
+  const { api } = fixture(undefined, true);
+  api.onGitHubLimit();
+  assert.equal(api.dispatchAfter(), now + 30 * 60_000);
+  api.onGitHubLimit(now + 61_000);
+  api.onGitHubLimit();
+  assert.equal(api.dispatchAfter(), now + 61_000);
+  api.onRateLimit(now + 120_000);
+  api.onGitHubLimit(now + 90_000);
+  assert.equal(api.dispatchAfter(), now + 120_000);
+});
 test("isolated authorization errors still let the controller consider other work", async () => {
   const f = fixture(undefined, true);
   f.gh.listFreeIssues = async () => [{...f.issue, number: 72}, f.issue];

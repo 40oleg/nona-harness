@@ -45,6 +45,9 @@ let mode: AuthMode =
     : "api";
 /** No new agents are started before this time (ms since epoch). */
 let pausedUntil = 0;
+let githubUntil = 0;
+let githubEstimate = false;
+const dispatchAfter = () => Math.max(pausedUntil, githubUntil);
 let nextPollAt = 0;
 let lastPoll = "not yet";
 let totalCost = 0;
@@ -72,7 +75,8 @@ function onNetwork(): void {
 function pauseForTransport(e: any): boolean {
   const message = String(e?.message ?? e);
   if (e instanceof StopError && e.stop === "rate_limit") onRateLimit(e.resetsAt);
-  else if (/\bHTTP 429\b|(?:API rate limit exceeded|secondary rate limit)/i.test(message)) onRateLimit();
+  else if (/API rate limit exceeded/i.test(message) && !/secondary rate limit/i.test(message)) onGitHubLimit(e?.githubResetAt);
+  else if (/\bHTTP 429\b|secondary rate limit/i.test(message)) onRateLimit();
   else if ((e instanceof StopError && e.stop === "network") || NETWORK_TEXT.test(message) || /\bHTTP 5\d\d\b/i.test(message)) onNetwork();
   else return false;
   return true;
@@ -82,6 +86,20 @@ function pollFailure(scope: string, action: string, error: any, issue?: number):
   pollFailed = true;
   log("warn", scope, `${action}: ${error.message}`, issue);
   pauseForTransport(error);
+}
+
+// A later identity read can replace an estimated primary reset, but never
+// shorten a separate provider, network or secondary rate-limit hold.
+function onGitHubLimit(reset?: number): void {
+  const now = Date.now();
+  const exact = typeof reset === "number" && reset > now && reset <= now + 3_601_000;
+  if (!exact && githubUntil > now) return;
+  const until = exact ? reset : now + config.rateLimitPauseMin * 60_000;
+  if (githubEstimate || until > githubUntil) {
+    githubUntil = until;
+    githubEstimate = !exact;
+    log("warn", "nona", `GitHub API limit → dispatch paused until ${new Date(until).toLocaleString()}`);
+  }
 }
 
 function onRateLimit(resetsAt?: number): void {
@@ -117,7 +135,10 @@ async function handle(issue: gh.Issue, base: string, approval?: gh.Approval, ahe
     if (!closing && ahead && requested && !isReleaseIssue(issue) && (await workAheadVersions(live)).includes(requested))
       return requested;
     return undefined;
-  }, approval);
+  }, approval, until => {
+    onGitHubLimit(until);
+    ilog.warn(`GitHub API limit. Will recheck ownership at ${new Date(until).toISOString()}`);
+  });
   const worker = new AbortController();
   const stop = () => worker.abort(shutdown.signal.reason);
   shutdown.signal.addEventListener("abort", stop, { once: true });
@@ -307,7 +328,7 @@ async function authorize(i: gh.Issue) {
 }
 
 async function tick(base: string): Promise<void> {
-  const stopped = () => shutdown.signal.aborted || Date.now() < pausedUntil;
+  const stopped = () => shutdown.signal.aborted || Date.now() < dispatchAfter();
   const observeCurrent = () => currentVersion((version, reason, scope) => dashboard?.current(version, reason, scope));
   let current = await observeCurrent();
   if (stopped()) return;
@@ -424,7 +445,7 @@ function heartbeat(): void {
   const head =
     `♥ mode=${mode} running=${running.size}/${config.maxParallel} done=${doneCount} failed=${failedCount} ` +
     `${mode === "codex" ? "cost=unreported" : "spent=$" + totalCost.toFixed(2)} | last poll: ${lastPoll}` +
-    (now < pausedUntil ? `, dispatch paused until ${new Date(pausedUntil).toLocaleTimeString()}` : "") +
+    (now < dispatchAfter() ? `, dispatch paused until ${new Date(dispatchAfter()).toLocaleTimeString()}` : "") +
     (running.size < config.maxParallel && nextPollAt > now ? `, next in ${fmtDuration(nextPollAt - now)}` : "");
   log("info", "status", head);
   for (const a of activity.values()) {
@@ -485,8 +506,9 @@ async function main(): Promise<void> {
         done: doneCount, failed: failedCount,
         throughput: { ...throughput.snapshot(), lastPollMs },
         phase: shutdown.signal.aborted ? "stopping" : !initialized ? "starting" :
-          Date.now() < pausedUntil ? "paused" : "running",
-        pausedUntil, nextPollAt, lastPoll,
+          Date.now() < dispatchAfter() ? "paused" : "running",
+        pausedUntil: dispatchAfter(), nextPollAt,
+        lastPoll: Date.now() < githubUntil ? lastPoll + " · GitHub API rate limit" : lastPoll,
       }),
     });
     try {
@@ -531,7 +553,7 @@ async function main(): Promise<void> {
     const pollStart = Date.now();
     // Sleeping through a transport pause is not a successful GitHub poll.
     // Preserve the last real result, its timestamp and its duration.
-    if (pollStart >= pausedUntil) {
+    if (pollStart >= dispatchAfter()) {
       try {
         pollFailed = false;
         await tick(base);

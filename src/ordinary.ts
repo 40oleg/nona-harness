@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
+import { setTimeout as pause } from "node:timers/promises";
 import { claimHistory, positiveId, type ClaimEvent } from "./claim-history.js";
 import { config, labels } from "./config.js";
 import { getIssue, maintenanceAPI as api, type Approval, type Issue } from "./github.js";
@@ -37,7 +38,10 @@ export class OrdinaryClaim {
   private readonly selected: Issue;
   private readonly current: () => Promise<string | undefined>;
   private readonly approval?: Approval;
-  constructor(selected: Issue, current: () => Promise<string | undefined>, approval?: Approval) {
+  private readonly onQuotaWait?: (until: number) => void;
+  constructor(selected: Issue, current: () => Promise<string | undefined>, approval?: Approval,
+    onQuotaWait?: (until: number) => void) {
+    this.onQuotaWait = onQuotaWait;
     this.approval = approval;
     this.selected = selected;
     this.revision = workRevision(selected);
@@ -58,7 +62,24 @@ export class OrdinaryClaim {
     return next;
   }
 
-  private async snapshot() {
+  // Only an already identified attempt may wait. Repeat the remote guard and
+  // the entire snapshot once, never any of the writes surrounding the read.
+  private async snapshot(guard?: Guard) {
+    await guard?.();
+    try { return await this.readSnapshot(); }
+    catch (error) {
+      const until = Number((error as { githubResetAt?: number })?.githubResetAt);
+      const delay = until - Date.now();
+      if (!this.id || !this.signal || !(delay > 0 && delay <= 3_601_000)) throw error;
+      this.onQuotaWait?.(until);
+      await pause(delay, undefined, { signal: this.signal });
+      this.signal.throwIfAborted();
+      await guard?.();
+      return this.readSnapshot();
+    }
+  }
+
+  private async readSnapshot() {
     if ((await api("user"))?.login !== this.actor) fail("authenticated worker identity changed");
     const current = await this.current();
     const issue = await getIssue(this.selected.number);
@@ -91,15 +112,14 @@ export class OrdinaryClaim {
     return { issue, events, comments };
   }
 
-  private async check() {
-    const s = await this.snapshot();
+  private async check(guard?: Guard) {
+    const s = await this.snapshot(guard);
     if (JSON.stringify(s.events) !== JSON.stringify(this.events)) fail("claim label history changed or handed off");
     return s;
   }
 
   private async beforeMutation(guard?: Guard) {
-    await guard?.();
-    await this.check(); // any handoff during the asynchronous publication check must still stop this write
+    await this.check(guard); // a handoff during the publication check must still stop this write
     if (guard) this.signal?.throwIfAborted();
   }
 
