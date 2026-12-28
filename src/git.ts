@@ -392,19 +392,37 @@ export async function mergeBaseInto(ws: Workspace): Promise<boolean> {
   }
 }
 
-// A merge imports the base's original files, including verbatim CI evidence.
-// Check what the PR contributes on top of that exact base. Outside a merge
-// retain Git's ordinary HEAD comparison, even if a remote branch exists.
+// Either parent may contain verbatim CI logs or patch context with trailing
+// spaces. Check resolutions that differ from both parents, without exempting
+// any path just because it looks like evidence.
 async function checkStagedResolution(ws: Workspace): Promise<void> {
   const marker = await git(ws.dir, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD");
-  const revisions: string[] = [];
-  if (existsSync(marker)) {
-    const incoming = await git(ws.dir, "rev-parse", "--verify", "MERGE_HEAD^{commit}");
-    const base = await git(ws.dir, "rev-parse", "--verify", `refs/remotes/origin/${ws.base}^{commit}`);
-    if (incoming !== base) throw new Error("Merge source differs from the expected origin base");
-    revisions.push(incoming);
+  if (!existsSync(marker)) {
+    await git(ws.dir, "diff", "--cached", "--check");
+    return;
   }
-  await git(ws.dir, "diff", "--cached", "--check", ...revisions, "--");
+  const incoming = await git(ws.dir, "rev-parse", "--verify", "MERGE_HEAD^{commit}");
+  const base = await git(ws.dir, "rev-parse", "--verify", `refs/remotes/origin/${ws.base}^{commit}`);
+  if (incoming !== base) throw new Error("Merge source differs from the expected origin base");
+
+  // NUL delimiters and literal pathspecs keep spaces and glob characters intact.
+  // Avoid the Windows command line limit on merges with many changed paths.
+  const { stdout } = await execFileAsync("git", ["diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD", "--"],
+    { cwd: ws.dir, encoding: "buffer", maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+  const names = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(stdout).split("\0");
+  const check = (paths: string[]) => git(ws.dir, "--literal-pathspecs", "diff", "--cached", "--no-renames", "--check", incoming, "--", ...paths);
+  let batch: string[] = [], size = 0;
+  for (const name of names) {
+    if (!name) continue;
+    if (batch.length && size + name.length > 12_000) {
+      await check(batch);
+      batch = [];
+      size = 0;
+    }
+    batch.push(name);
+    size += name.length + 3;
+  }
+  if (batch.length) await check(batch);
 }
 
 /** Agents resolve file contents; the host owns the linked worktree's Git index. */

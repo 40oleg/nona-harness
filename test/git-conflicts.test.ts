@@ -27,6 +27,10 @@ function fixture(notes?: { base: string; local: string; incoming: string; other?
   git("switch", "-c", "nona/issue-1");
   writeFileSync(join(dir, "CHANGELOG.md"), notes?.local ?? "branch entry\n");
   if (notes?.other) writeFileSync(join(dir, "obsolete.txt"), "local\n");
+  if (notes?.evidence) {
+    writeFileSync(join(dir, "original[1].patch"), "local patch context \n");
+    git("add", "--", "original[1].patch");
+  }
   git("commit", "-am", "branch entry");
   git("switch", "main");
   if (notes?.evidence) {
@@ -63,7 +67,8 @@ for (const mode of ["automatic", "manual"]) {
       }
       assert.equal(await hasConflicts(f.ws), false);
       assert.equal(f.git("rev-parse", ":hosted log.txt"), f.git("rev-parse", "main:hosted log.txt"));
-      assert.equal(f.git("diff", "--cached", "--name-only", "main"), "CHANGELOG.md");
+      assert.equal(f.git("rev-parse", ":original[1].patch"), f.git("rev-parse", "HEAD:original[1].patch"));
+      assert.equal(f.git("diff", "--cached", "--name-only", "main"), "CHANGELOG.md\noriginal[1].patch");
     } finally { f.cleanup(); }
   });
 }
@@ -79,6 +84,17 @@ test("staged edits to incoming logs must still pass whitespace and conflict chec
       await assert.rejects(stageResolvedConflicts(f.ws), problem);
       assert.equal(f.git("ls-files", "--stage"), before);
     }
+  } finally { f.cleanup(); }
+});
+
+test("a new staged error in a PR archive remains visible alongside unchanged base evidence", async () => {
+  const f = fixture({ ...notes, evidence });
+  try {
+    writeFileSync(join(f.dir, "CHANGELOG.md"), header + local + incoming + history);
+    writeFileSync(join(f.dir, "original[1].patch"), "local patch context \n<<<<<<< accidental\n");
+    f.git("--literal-pathspecs", "add", "--", "original[1].patch");
+    await assert.rejects(stageResolvedConflicts(f.ws), /leftover conflict marker/);
+    assert.equal(await hasConflicts(f.ws), true);
   } finally { f.cleanup(); }
 });
 
