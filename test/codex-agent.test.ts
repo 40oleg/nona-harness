@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { after, before, mock, test } from "node:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 
-const directory = mkdtempSync(join(tmpdir(), "nona-codex-provider-"));
+// Windows runners may expose the temporary directory through its short path.
+const directory = mkdtempSync(join(realpathSync.native(tmpdir()), "nona-codex-provider-"));
 process.env.NONA_REPO = "40oleg/provider-fixture";
 process.env.NONA_PROVIDER = "codex";
 process.env.NONA_CODEX_BIN = process.execPath;
@@ -45,6 +46,8 @@ test("a separate process sees only a live local turn, never its raw label or sta
   const { standaloneWorkers } = await import("../src/local-activity.js");
   const ctl = new AbortController();
   const dir = join(config.workDir, "local-activity");
+  const { assertWorkDirectory } = await import("../src/config.js");
+  assertWorkDirectory(dir);
   const previous = config.dashboard;
   config.dashboard = true;
   const pending = run("wait", {}, { signal: ctl.signal, label: "review private-label" });
