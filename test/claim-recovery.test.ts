@@ -14,7 +14,7 @@ function source(name: string): string {
     .replace(/^import .*;\r?$/gm, ""), { mode: "strip" });
 }
 const mainSource = source("main").split("// Anything that escapes the normal flow")[0];
-const githubSource = source("github").replace(/^export /gm, "");
+const githubSource = ["read-retry", "github"].map(n => source(n).replace(/^export /gm, "")).join("\n");
 const claimSource = ["claim-history", "ordinary"].map(n => source(n).replace(/^export /gm, "")).join("\n");
 const now = Date.parse("2026-11-03T20:14:00Z");
 const fresh = "2026-11-03T20:13:00Z";
@@ -72,6 +72,7 @@ function fixture(body?: string, owned = false, outcome = "success") {
   }
   const context = {
     Date: FixedDate, AbortController, isNona: false, advanceCapacity, metrics, releaseMemo, config, labels, sh, hostname: () => "this-host",
+    pause: async () => {},
     process: { pid: 7300, argv: ["--once"], env: {}, platform: "fixture",
       kill: (pid: number) => { probes.push(pid); throw Object.assign(new Error("dead"), { code: "ESRCH" }); },
       once: () => { throw new Error("real signal handlers forbidden in this fixture"); } },

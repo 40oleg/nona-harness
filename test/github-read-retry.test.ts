@@ -106,3 +106,46 @@ test("permanent read failures and ambiguous writes are never replayed by the tra
   await assert.rejects(github.maintenanceAPI(path), /403/);
   assert.deepEqual(delays, []);
 });
+
+test("maintenance snapshots recover from gh connection drops on Windows", async () => {
+  const path = "repos/owner/repo/issues/1";
+  responses = [
+    new Error("error connecting to api.github.com"),
+    new Error("read tcp 127.0.0.1:443: wsarecv: An existing connection was forcibly closed by the remote host."),
+    '{"number":1}',
+  ];
+  assert.deepEqual(await github.maintenanceAPI(path), { number: 1 });
+  assert.deepEqual(calls, Array(3).fill(["api", path]));
+  assert.deepEqual(delays, [250, 600]);
+});
+
+test("base head retries only the remote read and still validates its exact response", async () => {
+  const { baseHead } = await import("../src/git.js");
+  const sha = "a".repeat(40);
+  responses = [
+    new Error("fatal: unable to access 'https://github.com/owner/repo': Recv failure: Connection was reset"),
+    sha + "\trefs/heads/main",
+  ];
+  assert.equal(await baseHead("main"), sha);
+  assert.deepEqual(calls, Array(2).fill(["ls-remote", "origin", "refs/heads/main"]));
+  assert.deepEqual(delays, [250]);
+  for (const response of [
+    new Error("fatal: Authentication failed"),
+    new Error("HTTP 403"),
+    new Error("fatal: Operation was canceled"),
+    sha + "\trefs/heads/another",
+  ]) {
+    calls = [];
+    responses = [response];
+    await assert.rejects(baseHead("main"), /Authentication failed|HTTP 403|canceled|head is unavailable/);
+    assert.equal(calls.length, 1);
+  }
+  assert.deepEqual(delays, [250]);
+});
+
+test("a stale claim cannot turn a connection error into a repeated write", async () => {
+  responses = [new Error("error connecting to api.github.com")];
+  await assert.rejects(github.maintenanceAPI("-X", "DELETE", "repos/owner/repo/issues/1/labels/blocked"), /connecting/);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(delays, []);
+});

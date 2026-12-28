@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { assertWorkDirectory, config } from "./config.js";
 import { isNonaRepository, repositoryStorageKey } from "../scripts/repository-target.mjs";
 import { sh } from "./sh.js";
+import { retryRead } from "./read-retry.js";
 
 // One clone per target repository; a rename keeps its existing checkout and worktrees.
 const repoRoot = join(config.workDir, "repos", repositoryStorageKey(config.repo));
@@ -480,7 +481,8 @@ export function tagAndPush(tag: string, sha: string, message: string, base: stri
 
 /** Current commit of origin/<base>. */
 export async function baseHead(base: string): Promise<string> {
-  const out = await sh("git", ["ls-remote", "origin", `refs/heads/${base}`], repoDir, 3 * 60_000);
+  const out = await retryRead(() =>
+    sh("git", ["ls-remote", "origin", `refs/heads/${base}`], repoDir, 3 * 60_000));
   const [sha, ref, ...extra] = out.split("\t");
   if (!/^[a-f\d]{40}$/i.test(sha) || ref !== `refs/heads/${base}` || extra.length)
     throw new Error(`Remote branch ${base} is missing or its head is unavailable`);
