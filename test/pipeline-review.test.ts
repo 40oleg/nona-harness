@@ -67,6 +67,31 @@ for (const [name, response] of [
     assert.ok(!events.includes("push"), "unreviewed progress must stay local");
   });
 }
+test("reports use relative file references for Windows worktrees and keep unrelated links intact", async () => {
+  const dir = "C:\\Dev A\\repo.test\\issue-2";
+  summary = "[code](c:/Dev A/repo.test/issue-2/src/a.ts:55) and " +
+    "[tests](file:///C:/Dev%20A/repo.test/issue-2/tests/check.ts:21:4)\n" +
+    "https://example.test/Dev%20A/repo.test/issue-2/src/a.ts:55";
+  verdict.text = JSON.stringify({ ...approved, summary: "Checked " + dir + "\\src\\a.ts:55" });
+  const out = await runPipeline(issue, { ...ws, dir }, "codex", new AbortController().signal, logs);
+  assert.ok(out.body.includes("[code](./src/a.ts#L55) and [tests](./tests/check.ts#L21)"));
+  assert.ok(out.body.includes("https://example.test/Dev%20A/repo.test/issue-2/src/a.ts:55"));
+  assert.ok(out.body.includes("Checked .\\src\\a.ts:55"));
+  assert.doesNotMatch(out.body, /[Cc]:[\\/]|file:\/\//);
+});
+test("review holds keep the finding but omit the checkout path", async () => {
+  const dir = "/work/a[b]/issue-2";
+  summary = "See " + dir + "/src/a.ts and /work/a[b]/issue-20/src/b.ts\n" +
+    "[tests](file:///work/a[b]/issue-2/tests/a.ts:9) https://example.test/work/a[b]/issue-2/src/a.ts";
+  verdict.text = JSON.stringify({ verdict: "request_changes", summary: "Review " + dir + "/file.ts",
+    findings: [{ severity: "blocking", comment: "Check " + dir + "/src/x.ts" }] });
+  const out = await runPipeline(issue, { ...ws, dir }, "codex", new AbortController().signal, logs);
+  assert.equal(out.draft, true);
+  assert.ok(out.body.includes("See ./src/a.ts and /work/a[b]/issue-20/src/b.ts"));
+  assert.ok(out.body.includes("[tests](./tests/a.ts#L9) https://example.test/work/a[b]/issue-2/src/a.ts"));
+  assert.ok(out.reviewFailure?.includes("Check ./src/x.ts"));
+  assert.equal(out.reviewFailure?.includes(dir), false);
+});
 test("a complete affirmative review permits verification from the final marker line", async () => {
   verdict.text = "\x60\x60\x60json\n" + JSON.stringify(approved) + "\n\x60\x60\x60";
   const out = await run();
