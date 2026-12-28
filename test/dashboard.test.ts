@@ -31,6 +31,32 @@ test("worker panel groups holds by reason and kind without claiming stale or act
     assert.equal(JSON.stringify(reasons({ ...snapshot, ...status })), "[]");
 });
 
+test("free slots show the queue and the most common open dependencies in the current release", () => {
+  const page = readFileSync(new URL("../src/dashboard.html", import.meta.url), "utf8");
+  const fn = page.match(/function slotSummary\(snapshot\) \{[\s\S]*?\n    \}/)?.[0];
+  assert.ok(fn);
+  const summary = runInNewContext("(" + fn + ")") as (snapshot: object) => string;
+  const wait = { kind: "issue", state: "waiting", milestone: "v0.40.0" };
+  const pr = { ...wait, kind: "pr", checks: { pending: 25 } };
+  const data = {
+    inventoryAt: now, pollAt: now, phase: "running", running: 6, maxParallel: 20,
+    currentVersion: wait.milestone, tasks: [
+      { ...wait, dependencies: [820, 864, 864] }, { ...wait, dependencies: [820] },
+      { ...wait, state: "blocked", dependencies: [784] }, { ...wait, state: "running", dependencies: [864] },
+      { ...wait, milestone: "v0.41.0", dependencies: [900] }, { ...wait, state: "unknown" },
+      pr, { ...pr, checks: null, staleChecks: { pending: 5 } }, { ...pr, milestone: "v0.41.0" },
+    ],
+  };
+  assert.equal(summary(data), "14 free slots · No tasks queued · v0.40.0 · 3 issues with open dependencies · 1 PR with pending CI\n" +
+    "Most common dependencies · #820 (2 issues) · #784 (1 issue) · #864 (1 issue)");
+  assert.equal(summary({ ...data, running: 19, tasks: [{ ...wait, state: "queued", milestone: "v0.41.0" }] }),
+    "1 free slot · 1 task queued");
+  assert.equal(summary({ ...data, currentVersion: null }), "14 free slots · No tasks queued");
+  for (const flags of [{ running: 20 }, { running: 21 }, { pollAt: null }, { phase: "paused" },
+    { inventoryAt: null }, { inventoryStale: true }, { inventoryError: true }, { pollError: true }, { maintenanceError: true }])
+    assert.equal(summary({ ...data, ...flags }), "");
+});
+
 test("worker slot waits and pending PRs are distinct even for drafts and expired scans", () => {
   const page = readFileSync(new URL("../src/dashboard.html", import.meta.url), "utf8");
   const fn = page.match(/function pollSummary\(snapshot\) \{[\s\S]*?\n    \}/)?.[0];
