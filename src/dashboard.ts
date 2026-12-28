@@ -55,6 +55,7 @@ export interface DashboardOptions {
   claimLabel: string;
   pollIntervalSec: number;
   runtime: () => RuntimeState;
+  standalone?: () => Activity[];
   inventory: () => Promise<InventoryTask[]>;
   releaseEvidence?: (scope: ReleaseScope) => Promise<ReleaseEvidence>;
   advanceScopes?: (versions: string[]) => Promise<ReleaseScope[]>;
@@ -235,11 +236,19 @@ export class Dashboard {
   }
 
   snapshot() {
-    const runtime = this.options.runtime();
+    const controller = this.options.runtime();
+    const peers = new Map<number, Activity>();
+    for (const worker of this.options.standalone?.() ?? []) {
+      const { issue } = worker;
+      if (controller.running.includes(issue) || !this.tasks.some(t => t.kind === "issue" &&
+        t.number === issue && t.labels.includes(this.options.claimLabel))) continue;
+      if ((peers.get(issue)?.lastEventAt ?? 0) < worker.lastEventAt) peers.set(issue, worker);
+    }
+    const runtime = { ...controller, running: [...controller.running, ...peers.keys()] };
     const now = Date.now();
     // Expose structured phase/timing only. Agent event text can contain private command arguments.
     const workers = runtime.running.map(issue => {
-      const a = runtime.workers.find(worker => worker.issue === issue);
+      const a = peers.get(issue) ?? controller.workers.find(worker => worker.issue === issue);
       const task = this.tasks.find(task => task.kind === "issue" && task.number === issue);
       const eventKind = a?.lastEvent?.split(": ").at(-1) ?? "";
       const knownActivities: Record<string, string> = {
@@ -253,6 +262,7 @@ export class Dashboard {
       const activityKind = Object.hasOwn(knownActivities, eventKind) ? knownActivities[eventKind] : "—";
       return {
         issue, title: task?.title ?? "Issue #" + issue, milestone: task?.milestone ?? null,
+        standalone: peers.has(issue),
         phase: a?.phase ?? "starting", model: a?.model ?? "-", activityKind,
         startedAt: a?.startedAt ?? null, phaseStartedAt: a?.phaseStartedAt ?? null, lastEventAt: a?.lastEventAt ?? null,
       };
@@ -279,7 +289,8 @@ export class Dashboard {
     });
     const evidence = this.evidence?.version === this.currentVersion ? this.evidence : undefined;
     const checks = tasks.flatMap(task => task.checks ? [task.checks] : []);
-    const activeWorkers = runtime.workers.filter(a => runtime.running.includes(a.issue));
+    // Independent reviews have no authority over the controller's release estimate.
+    const activeWorkers = controller.workers.filter(a => controller.running.includes(a.issue));
     const readiness = this.releaseScope ? releaseProgress(this.releaseScope, checks, activeWorkers, this.options.label, evidence?.data) : null;
     const releases = [
       ...(this.currentVersion ? [{ version: this.currentVersion, current: true, readiness,
@@ -304,7 +315,7 @@ export class Dashboard {
         now - this.inventoryAt > Math.max(120_000, this.options.pollIntervalSec * 2_000),
       pollAt: this.pollAt, pollError: this.pollError, maintenanceError: this.maintenanceError,
       mode: runtime.mode, phase: runtime.phase, maxParallel: runtime.maxParallel,
-      running: runtime.running.length, done: runtime.done, failed: runtime.failed,
+      running: runtime.running.length, controllerRunning: controller.running.length, done: runtime.done, failed: runtime.failed,
       pausedUntil: runtime.pausedUntil, nextPollAt: runtime.nextPollAt, lastPoll: runtime.lastPoll,
       workers, tasks, throughput: runtime.throughput, modelRouting: runtime.modelRouting ?? [],
     };

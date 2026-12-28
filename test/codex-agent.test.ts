@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { after, before, mock, test } from "node:test";
-import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 
-const directory = mkdtempSync(join(tmpdir(), "nona-codex-provider-"));
+// Windows runners may expose the temporary directory through its short path.
+const directory = mkdtempSync(join(realpathSync.native(tmpdir()), "nona-codex-provider-"));
 process.env.NONA_REPO = "40oleg/provider-fixture";
 process.env.NONA_PROVIDER = "codex";
 process.env.NONA_CODEX_BIN = process.execPath;
@@ -39,6 +41,41 @@ function signalDescendant(pid: number, signal?: NodeJS.Signals | number): boolea
   assert.ok(isSafeDescendantPid(pid), "refusing to signal an invalid or self PID");
   return process.kill(pid, signal);
 }
+
+test("a separate process sees only a live local turn, never its raw label or stale heartbeat", async () => {
+  const { standaloneWorkers } = await import("../src/local-activity.js");
+  const ctl = new AbortController();
+  const dir = join(config.workDir, "local-activity");
+  const { assertWorkDirectory } = await import("../src/config.js");
+  assertWorkDirectory(dir);
+  const previous = config.dashboard;
+  config.dashboard = true;
+  const pending = run("wait", {}, { signal: ctl.signal, label: "review private-label" });
+  try {
+    const records = () => existsSync(dir) ? readdirSync(dir).filter(x => x.endsWith(".json")) : [];
+    for (let i = 0; i < 200 && !records().length; i++) await pause(25);
+    assert.equal(records().length, 1);
+    assert.doesNotMatch(readFileSync(join(dir, records()[0]), "utf8"), /private-label|fixture-only/);
+    assert.deepEqual(standaloneWorkers(), []);
+    const output = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
+      `import { standaloneWorkers as read } from "./src/local-activity.ts";
+       import { config } from "./src/config.ts";
+       const current = read(), expired = read(Date.now() + 20000);
+       config.repo = "owner/other";
+       console.log(JSON.stringify([current, expired, read()]));`], { encoding: "utf8", timeout: 10000 });
+    const [active, expired, foreign] = JSON.parse(output);
+    assert.equal(active.length, 1);
+    assert.equal(active[0].issue, 1);
+    assert.equal(active[0].phase, "review");
+    assert.deepEqual(expired, []);
+    assert.deepEqual(foreign, []);
+  } finally {
+    ctl.abort();
+    await pending;
+    config.dashboard = previous;
+  }
+  assert.deepEqual(readdirSync(dir), []);
+});
 
 test("Codex provider returns final text and real token usage without a fabricated dollar cost", async () => {
   const result = await run("success", { text: '{"subtasks":[{"title":"fixture"}]}' });

@@ -4,6 +4,7 @@ import { NETWORK_TEXT, type AuthMode } from "./agent.js";
 import { AgentCleanupError } from "./agent-process.js";
 import { assertNoOperatorHold, config, isNona } from "./config.js";
 import { Dashboard } from "./dashboard.js";
+import { standaloneWorkers } from "./local-activity.js";
 import { advanceCapacity, metrics, releaseMemo } from "./throughput.js";
 import { dashboardReleaseEvidence } from "./dashboard-release.js";
 import { baseHead, commitsAhead, createWorkspace, diffStat, ensureClone, removeWorkspace, workspaceClean, workspaceHead, type Workspace } from "./git.js";
@@ -493,6 +494,7 @@ async function main(): Promise<void> {
       repo: config.repo, label: config.label, claimLabel: config.claimLabel,
       pollIntervalSec: config.pollIntervalSec,
       inventory: gh.dashboardInventory,
+      standalone: standaloneWorkers,
       releaseEvidence: dashboardReleaseEvidence,
       advanceScopes: dashboardReleaseScopes,
       runtime: () => ({
