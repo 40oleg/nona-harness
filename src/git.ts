@@ -368,7 +368,7 @@ export async function resolveChangelogConflict(ws: Workspace): Promise<boolean> 
   await writeFile(file, (unreleased + local + incoming + history).replaceAll("\n", eol));
   await git(ws.dir, "diff", "--check");
   await git(ws.dir, "add", "--", name);
-  await git(ws.dir, "diff", "--cached", "--check");
+  await checkStagedResolution(ws);
   if (await hasConflicts(ws)) throw new Error("Changelog merge still has unresolved entries");
   return true;
 }
@@ -392,12 +392,27 @@ export async function mergeBaseInto(ws: Workspace): Promise<boolean> {
   }
 }
 
+// A merge imports the base's original files, including verbatim CI evidence.
+// Check what the PR contributes on top of that exact base. Outside a merge
+// retain Git's ordinary HEAD comparison, even if a remote branch exists.
+async function checkStagedResolution(ws: Workspace): Promise<void> {
+  const marker = await git(ws.dir, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD");
+  const revisions: string[] = [];
+  if (existsSync(marker)) {
+    const incoming = await git(ws.dir, "rev-parse", "--verify", "MERGE_HEAD^{commit}");
+    const base = await git(ws.dir, "rev-parse", "--verify", `refs/remotes/origin/${ws.base}^{commit}`);
+    if (incoming !== base) throw new Error("Merge source differs from the expected origin base");
+    revisions.push(incoming);
+  }
+  await git(ws.dir, "diff", "--cached", "--check", ...revisions, "--");
+}
+
 /** Agents resolve file contents; the host owns the linked worktree's Git index. */
 export async function stageResolvedConflicts(ws: Workspace): Promise<void> {
   // Never turn leftover conflict markers into ordinary staged content. Check both
   // views in case the agent could stage some files but not the complete merge.
   await git(ws.dir, "diff", "--check");
-  await git(ws.dir, "diff", "--cached", "--check");
+  await checkStagedResolution(ws);
   // Neither diff view includes new files. Preflight each before touching the
   // real index; Git recognizes /dev/null on Windows as well as POSIX hosts.
   const { stdout } = await execFileAsync("git", ["ls-files", "--others", "--exclude-standard", "-z", ...automaticPaths],

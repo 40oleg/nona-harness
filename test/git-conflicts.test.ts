@@ -9,7 +9,7 @@ process.env.NONA_REPO = "40oleg/conflict-fixture";
 process.env.NONA_WORK_AHEAD = "0";
 const { commitAll, hasConflicts, resolveChangelogConflict, stageResolvedConflicts } = await import("../src/git.js");
 
-function fixture(notes?: { base: string; local: string; incoming: string; other?: boolean }) {
+function fixture(notes?: { base: string; local: string; incoming: string; other?: boolean; evidence?: string }) {
   // Windows runners can expose TEMP via an 8.3 alias. Use the canonical
   // checkout path so the resolver's realpath safeguard stays enabled.
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "nona-git-conflicts-")));
@@ -29,6 +29,10 @@ function fixture(notes?: { base: string; local: string; incoming: string; other?
   if (notes?.other) writeFileSync(join(dir, "obsolete.txt"), "local\n");
   git("commit", "-am", "branch entry");
   git("switch", "main");
+  if (notes?.evidence) {
+    writeFileSync(join(dir, "hosted log.txt"), notes.evidence);
+    git("add", "hosted log.txt");
+  }
   writeFileSync(join(dir, "CHANGELOG.md"), notes?.incoming ?? "release entry\n");
   if (notes?.other) writeFileSync(join(dir, "obsolete.txt"), "incoming\n");
   git("commit", "-am", "release entry");
@@ -45,6 +49,57 @@ const history = "- Existing (#12).\n\n## v0.39.0\n\n- Previous.\n";
 const local = "- Local contribution\n  ([#777](https://github.com/nona-friends/nona/issues/777)).\n\n- Tests (#777).\n\n";
 const incoming = "- Scheduling (#807).\n\n";
 const notes = { base: header + history, local: header + local + history, incoming: header + incoming + history };
+
+const evidence = "retained output   \n";
+for (const mode of ["automatic", "manual"]) {
+  test(`${mode} resolution preserves an unchanged incoming log with trailing spaces`, async () => {
+    const f = fixture({ ...notes, evidence });
+    try {
+      assert.throws(() => f.git("diff", "--cached", "--check"), { stdout: /hosted log\.txt:1: trailing whitespace/ });
+      if (mode === "automatic") assert.equal(await resolveChangelogConflict(f.ws), true);
+      else {
+        writeFileSync(join(f.dir, "CHANGELOG.md"), header + local + incoming + history);
+        await stageResolvedConflicts(f.ws);
+      }
+      assert.equal(await hasConflicts(f.ws), false);
+      assert.equal(f.git("rev-parse", ":hosted log.txt"), f.git("rev-parse", "main:hosted log.txt"));
+      assert.equal(f.git("diff", "--cached", "--name-only", "main"), "CHANGELOG.md");
+    } finally { f.cleanup(); }
+  });
+}
+
+test("staged edits to incoming logs must still pass whitespace and conflict checks", async () => {
+  const f = fixture({ ...notes, evidence });
+  try {
+    writeFileSync(join(f.dir, "CHANGELOG.md"), header + local + incoming + history);
+    for (const [line, problem] of [["bad  ", /trailing whitespace/], ["<<<<<<< unresolved", /leftover conflict marker/]] as const) {
+      writeFileSync(join(f.dir, "hosted log.txt"), evidence + line + "\n");
+      f.git("add", "hosted log.txt");
+      const before = f.git("ls-files", "--stage");
+      await assert.rejects(stageResolvedConflicts(f.ws), problem);
+      assert.equal(f.git("ls-files", "--stage"), before);
+    }
+  } finally { f.cleanup(); }
+});
+
+test("a different merge source cannot exempt staged changes", async () => {
+  const f = fixture({ ...notes, evidence });
+  try {
+    writeFileSync(join(f.dir, "CHANGELOG.md"), header + local + incoming + history);
+    f.git("update-ref", "refs/remotes/origin/main", "HEAD");
+    await assert.rejects(stageResolvedConflicts(f.ws), /Merge source differs/);
+    assert.equal(await hasConflicts(f.ws), true);
+  } finally { f.cleanup(); }
+});
+
+test("without a pending merge staged files are checked against HEAD", async () => {
+  const f = fixture({ ...notes, evidence });
+  try {
+    f.git("merge", "--abort");
+    f.git("checkout", "main", "--", "hosted log.txt");
+    await assert.rejects(stageResolvedConflicts(f.ws), /trailing whitespace/);
+  } finally { f.cleanup(); }
+});
 
 test("independent Unreleased bullets keep both contributions and all history", async () => {
   const f = fixture(notes);
