@@ -3,6 +3,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { nonaRepository, nonaRepositoryId } from "../scripts/repository-target.mjs";
 import { config, labels } from "./config.js";
 import { sh } from "./sh.js";
+import { retryRead } from "./read-retry.js";
 import { readChecks } from "./throughput.js";
 import type { InventoryTask } from "./dashboard.js";
 
@@ -41,16 +42,8 @@ function retryableRead(args: string[]): boolean {
 }
 
 async function gh(...args: string[]): Promise<string> {
-  const retries = retryableRead(args) ? 2 : 0;
-  for (let attempt = 0; ; attempt++) {
-    try { return await sh("gh", args, undefined, 3 * 60_000); }
-    catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (attempt >= retries || !/\bHTTP (?:502|503|504)\b|\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED)\b|timed out|connection reset|TLS handshake timeout|i\/o timeout|unexpected EOF/i.test(message))
-        throw error;
-      await pause(attempt === 0 ? 250 : 600);
-    }
-  }
+  const request = () => sh("gh", args, undefined, 3 * 60_000);
+  return retryableRead(args) ? retryRead(request) : request();
 }
 
 /** Bounded REST boundary for the maintenance protocol; never uses the status ID cache. */
