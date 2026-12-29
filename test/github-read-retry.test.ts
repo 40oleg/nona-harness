@@ -68,6 +68,28 @@ test("issue view stops after three transient transport failures", async () => {
   assert.deepEqual(delays, [250, 600]);
 });
 
+test("a transient Windows gh launch failure does not interrupt issue polling", async () => {
+  const failure = new Error("gh issue view 875 -R owner/repo --json number,title failed: spawn UNKNOWN");
+  responses = [failure, JSON.stringify({ number: 875 })];
+  assert.equal((await github.getIssue(875)).number, 875);
+  assert.deepEqual(calls[0], calls[1]);
+  assert.deepEqual(delays, [250]);
+
+  responses = [failure, failure, failure];
+  await assert.rejects(github.getIssue(875), /spawn UNKNOWN/);
+  assert.equal(calls.length, 5);
+  assert.deepEqual(delays, [250, 250, 600]);
+});
+
+test("a startup failure may not replay writes or mask a missing gh executable", async () => {
+  responses = [new Error("gh issue edit 875 --add-label blocked failed: spawn UNKNOWN")];
+  await assert.rejects(github.addLabel(875, "blocked"), /spawn UNKNOWN/);
+  responses = [new Error("gh issue view 875 failed: spawn gh ENOENT")];
+  await assert.rejects(github.getIssue(875), /ENOENT/);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(delays, []);
+});
+
 test("the pinned check inventory GraphQL query survives a dropped connection", async () => {
   const oid = "a".repeat(40);
   const nodes = Array.from({ length: 100 }, (_, n) =>
