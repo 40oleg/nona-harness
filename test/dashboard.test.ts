@@ -52,6 +52,8 @@ test("free slots show the queue and the most common open dependencies in the cur
   assert.equal(summary({ ...data, running: 19, tasks: [{ ...wait, state: "queued", milestone: "v0.41.0" }] }),
     "1 free slot · 1 task queued");
   assert.equal(summary({ ...data, currentVersion: null }), "14 free slots · No tasks queued");
+  assert.equal(summary({ ...data, currentVersion: null, activeSlots: 8 }), "12 free slots · No tasks queued");
+  assert.equal(summary({ ...data, activeSlots: 20 }), "");
   for (const flags of [{ running: 20 }, { running: 21 }, { pollAt: null }, { phase: "paused" },
     { inventoryAt: null }, { inventoryStale: true }, { inventoryError: true }, { pollError: true }, { maintenanceError: true }])
     assert.equal(summary({ ...data, ...flags }), "");
@@ -118,6 +120,45 @@ test("standalone activity counts once, only on claimed issues, and never changes
   live = false;
   assert.equal(dashboard.snapshot().tasks[1].state, "blocked");
   assert.equal(dashboard.snapshot().running, 1);
+});
+
+test("live standalone PR work uses a display slot without taking a claim or changing CI", async () => {
+  const runtime = options().runtime();
+  runtime.running = [1];
+  const entry = { issue: 815, phase: "review", model: "Codex", startedAt: now, phaseStartedAt: now,
+    lastEventAt: now, lastEvent: "command_execution", costUsd: 0 };
+  let live = true;
+  const dashboard = new Dashboard({ ...options(), runtime: () => runtime,
+    inventory: async () => [task(1, ["blocked"]), task(777), task(815, [], "pr"), task(802, [], "pr")],
+    standalone: () => live ? [entry, { ...entry, lastEventAt: now - 1, phase: "fix" },
+      { ...entry, issue: 802, phase: "fix", lastEvent: "secret command" },
+      { ...entry, issue: 777 }, { ...entry, issue: 999 }, { ...entry, issue: 1 }] : [] });
+  await dashboard.refresh();
+  const snap = dashboard.snapshot();
+  assert.equal(snap.activeSlots, 3);
+  assert.equal(snap.running, 1);
+  assert.deepEqual(snap.workers.map(w => w.issue), [1]);
+  assert.deepEqual(snap.prWorkers.map(w => [w.issue, w.kind, w.phase, w.title, w.activityKind]),
+    [[815, "pr", "review", "Task 815", "Command"], [802, "pr", "fix", "Task 802", "—"]]);
+  assert.equal(JSON.stringify(snap).includes("secret command"), false);
+  assert.deepEqual(runtime.running, [1]);
+  const page = readFileSync(new URL("../src/dashboard.html", import.meta.url), "utf8");
+  const render = page.match(/function renderWorkers\(\) \{[\s\S]*?\n    \}/)?.[0];
+  assert.ok(render);
+  const links: string[] = [];
+  const element = () => ({ append() {}, replaceChildren() {} });
+  const view = runInNewContext("(" + render + ")", {
+    data: snap, $: element, text: element, document: { createElement: element }, slotAssignments: new Map(),
+    queueReasons: () => [], slotSummary: () => "", otherClaims: () => "", appendTaskRefs() {}, age: () => "",
+    taskLink(number: number, kind: string) { links.push(kind + "/" + number); return element(); },
+  });
+  view();
+  assert.deepEqual(links, ["issue/1", "pr/815", "pr/802"]);
+  live = false;
+  const finished = dashboard.snapshot();
+  assert.equal(finished.activeSlots, 1);
+  assert.deepEqual(finished.prWorkers, []);
+  assert.deepEqual(finished.tasks.map(t => [t.state, t.reason]), snap.tasks.map(t => [t.state, t.reason]));
 });
 
 test("queue and table links distinguish issue and PR numbers, leaving unknown references as text", () => {

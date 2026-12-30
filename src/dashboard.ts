@@ -238,18 +238,26 @@ export class Dashboard {
   snapshot() {
     const controller = this.options.runtime();
     const peers = new Map<number, Activity>();
+    // A standalone PR review or fix occupies a local slot without claiming
+    // its underlying issue. Keep it out of scheduling and release evidence.
+    const prPeers = new Map<number, Activity>();
     for (const worker of this.options.standalone?.() ?? []) {
       const { issue } = worker;
-      if (controller.running.includes(issue) || !this.tasks.some(t => t.kind === "issue" &&
-        t.number === issue && t.labels.includes(this.options.claimLabel))) continue;
-      if ((peers.get(issue)?.lastEventAt ?? 0) < worker.lastEventAt) peers.set(issue, worker);
+      if (controller.running.includes(issue)) continue;
+      const task = this.tasks.find(t => t.number === issue);
+      if (!task) continue;
+      if (task.kind === "issue" && !task.labels.includes(this.options.claimLabel)) continue;
+      if (task.kind === "pr" && worker.phase !== "review" && worker.phase !== "fix") continue;
+      const target = task.kind === "pr" ? prPeers : peers;
+      if ((target.get(issue)?.lastEventAt ?? 0) < worker.lastEventAt) target.set(issue, worker);
     }
     const runtime = { ...controller, running: [...controller.running, ...peers.keys()] };
     const now = Date.now();
     // Expose structured phase/timing only. Agent event text can contain private command arguments.
-    const workers = runtime.running.map(issue => {
-      const a = peers.get(issue) ?? controller.workers.find(worker => worker.issue === issue);
-      const task = this.tasks.find(task => task.kind === "issue" && task.number === issue);
+    const workerCard = (issue: number, kind: InventoryTask["kind"]) => {
+      const peer = kind === "pr" ? prPeers.get(issue) : peers.get(issue);
+      const a = peer ?? controller.workers.find(worker => worker.issue === issue);
+      const task = this.tasks.find(task => task.kind === kind && task.number === issue);
       const eventKind = a?.lastEvent?.split(": ").at(-1) ?? "";
       const knownActivities: Record<string, string> = {
         command_execution: "Command",
@@ -262,11 +270,13 @@ export class Dashboard {
       const activityKind = Object.hasOwn(knownActivities, eventKind) ? knownActivities[eventKind] : "—";
       return {
         issue, title: task?.title ?? "Issue #" + issue, milestone: task?.milestone ?? null,
-        standalone: peers.has(issue),
+        kind, standalone: !!peer,
         phase: a?.phase ?? "starting", model: a?.model ?? "-", activityKind,
         startedAt: a?.startedAt ?? null, phaseStartedAt: a?.phaseStartedAt ?? null, lastEventAt: a?.lastEventAt ?? null,
       };
-    });
+    };
+    const workers = runtime.running.map(issue => workerCard(issue, "issue"));
+    const prWorkers = [...prPeers.keys()].map(number => workerCard(number, "pr"));
     const scopeStale = (at: number | null) => at === null || now - at > Math.max(120_000, this.options.pollIntervalSec * 3_000);
     const tasks = this.tasks.map(task => {
       const decision = this.decisions.get(key(task.kind, task.number));
@@ -317,7 +327,8 @@ export class Dashboard {
       mode: runtime.mode, phase: runtime.phase, maxParallel: runtime.maxParallel,
       running: runtime.running.length, controllerRunning: controller.running.length, done: runtime.done, failed: runtime.failed,
       pausedUntil: runtime.pausedUntil, nextPollAt: runtime.nextPollAt, lastPoll: runtime.lastPoll,
-      workers, tasks, throughput: runtime.throughput, modelRouting: runtime.modelRouting ?? [],
+      workers, prWorkers, activeSlots: workers.length + prWorkers.length,
+      tasks, throughput: runtime.throughput, modelRouting: runtime.modelRouting ?? [],
     };
   }
 

@@ -410,12 +410,13 @@
       if (data.maintenanceError) notes.push("Last PR maintenance scan failed. CI results may be outdated.");
       if (data.phase === "paused") notes.push("Dispatch paused until "+clock(data.pausedUntil)+".");
       setBanner(notes.join(" "));
-      $("slots").textContent = data.running+" / "+data.maxParallel;
-      $("usage").style.width = Math.min(100, 100*data.running/Math.max(1,data.maxParallel))+"%";
+      const occupied = data.activeSlots ?? data.running;
+      $("slots").textContent = occupied+" / "+data.maxParallel;
+      $("usage").style.width = Math.min(100, 100*occupied/Math.max(1,data.maxParallel))+"%";
       $("version").textContent = data.currentVersion || "—";
       const managed = data.controllerRunning;
       $("mode").textContent = managed == null ? "Controller only · "+data.mode :
-        managed+" controller · "+(data.running-managed)+" standalone · "+data.mode;
+        managed+" controller · "+(occupied-managed)+" standalone · "+data.mode;
       $("releaseReason").textContent = data.releaseReason || "";
       $("queued").textContent = data.inventoryAt != null ? data.tasks.filter(t => t.state === "queued").length : "—";
       const blocked = data.tasks.filter(t => t.state === "blocked").length;
@@ -466,7 +467,7 @@
       return [...groups].sort((a,b) => b[1].length - a[1].length);
     }
     function slotSummary(snapshot) {
-      const free = snapshot.maxParallel - snapshot.running;
+      const free = snapshot.maxParallel - (snapshot.activeSlots ?? snapshot.running);
       if (free <= 0 || snapshot.phase !== "running" || snapshot.pollAt == null ||
           snapshot.inventoryAt == null || snapshot.inventoryStale || snapshot.inventoryError ||
           snapshot.pollError || snapshot.maintenanceError) return "";
@@ -518,7 +519,7 @@
         appendTaskRefs(row, reason + " (" + ids.length + ") · " + ids.map(id => "#" + id).join(", "), inventory);
         return row;
       }));
-      const active = new Map(data.workers.map(worker => [worker.issue, worker]));
+      const active = new Map([...data.workers, ...(data.prWorkers ?? [])].map(worker => [worker.issue, worker]));
       const count = Math.max(data.maxParallel, active.size);
       for (const [issue, slot] of slotAssignments) {
         if (!active.has(issue) || slot >= count) slotAssignments.delete(issue);
@@ -542,8 +543,9 @@
         top.append(text("strong", "Worker "+(slot+1)), text("span", worker ? "Active" : "Idle", "status "+(worker ? "running" : "unknown")));
         card.append(top);
         if (worker) {
-          const task = data.tasks.find(item => item.kind === "issue" && item.number === worker.issue);
-          const link = taskLink(worker.issue, "issue", "#"+worker.issue+" · "+worker.title);
+          const kind = worker.kind === "pr" ? "pr" : "issue";
+          const task = data.tasks.find(item => item.kind === kind && item.number === worker.issue);
+          const link = taskLink(worker.issue, kind, (kind === "pr" ? "PR #" : "#")+worker.issue+" · "+worker.title);
           link.className = "worker-task";
           card.append(link, text("div", worker.milestone || task?.milestone || "Milestone pending", "muted"),
             text("div", worker.model && worker.model !== "-" ? worker.model : "Model pending", "worker-model"),
