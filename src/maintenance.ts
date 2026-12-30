@@ -6,6 +6,7 @@ import { claimHistory, positiveId as id, type ClaimComment as Comment, type Clai
 import { addPRLabels, getIssue, maintenanceAPI as api, pullRequestCILabels, updateBranch, type Approval, type Issue, type PrInfo } from "./github.js";
 
 const MARK = "<!-- nona-maintenance ";
+const observeUpdate = Symbol("observe accepted branch update");
 const EVIDENCE = "<!-- nona-hosted-evidence -->";
 const sha = (s: unknown): s is string => typeof s === "string" && /^[a-f\d]{40}$/i.test(s);
 const fail = (why: string): never => { throw new Error(`PR maintenance held: ${why}`); };
@@ -53,7 +54,7 @@ export class MaintenanceClaim {
     return next;
   }
 
-  private async snapshot(expectedHead = this.head || this.pr.headRefOid, previousHead?: string) {
+  private async snapshot(expectedHead: string | typeof observeUpdate = this.head || this.pr.headRefOid, previousHead?: string) {
     const version = await this.current();
     const pr = await api(`repos/${config.repo}/pulls/${this.pr.number}`);
     // The PR base SHA is a comparison snapshot, not the live target branch tip.
@@ -74,9 +75,10 @@ export class MaintenanceClaim {
       pr.head?.ref !== this.pr.headRefName || pr.base?.ref !== this.base ||
       pr.head?.repo?.full_name?.toLowerCase() !== config.repo.toLowerCase() ||
       pr.base?.repo?.full_name?.toLowerCase() !== config.repo.toLowerCase() ||
-      !sha(pr.head?.sha) || !sha(pr.base?.sha) ||
-      (pr.head.sha !== expectedHead && pr.head.sha !== previousHead) || !sha(refs[1]) ||
-      refs[0] !== expectedHead || (this.liveBaseSha && refs[1] !== this.liveBaseSha))
+      !sha(pr.head?.sha) || !sha(pr.base?.sha) || !sha(refs[0]) || !sha(refs[1]) ||
+      (expectedHead !== observeUpdate && (refs[0] !== expectedHead ||
+        (pr.head.sha !== expectedHead && pr.head.sha !== previousHead))) ||
+      (this.liveBaseSha && refs[1] !== this.liveBaseSha))
       fail("PR head/base changed or unavailable");
     // A repair may change the branch tip, never the operator's review handoff.
     // GitHub normalizes line endings differently in the list and REST responses.
@@ -96,7 +98,7 @@ export class MaintenanceClaim {
       const present = issue.labels!.some(l => l.name === label);
       if ((last?.event === "labeled") !== present) fail("label/event revision is unavailable or inconsistent");
     }
-    return { issue, version, pr, comments, events, liveBaseSha: refs[1] };
+    return { issue, version, pr, comments, events, liveBaseSha: refs[1], liveHeadSha: refs[0] };
   }
 
   private verifyComment(comments: Comment[]) {
@@ -116,16 +118,21 @@ export class MaintenanceClaim {
     throw this.ownershipError;
   }
 
+  private async ownedSnapshot(expectedHead?: string | typeof observeUpdate, previousHead?: string) {
+    const s = await this.snapshot(expectedHead, previousHead);
+    this.verifyComment(s.comments);
+    if (!s.issue.labels!.some(l => l.name === config.claimLabel) || JSON.stringify(s.events) !== JSON.stringify(this.events))
+      fail("claim label event changed, removed/re-added or handed off");
+    return s;
+  }
+
   private async checkOwnership(expectedHead?: string, previousHead?: string, signal?: AbortSignal) {
     // The REST view of a just-pushed PR can trail the Git ref. Only that
     // exact previous SHA is transient. Require fresh ownership and both
     // live refs on each read, and never return until both views agree.
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
-      const s = await this.snapshot(expectedHead, previousHead);
-      this.verifyComment(s.comments);
-      if (!s.issue.labels!.some(l => l.name === config.claimLabel) || JSON.stringify(s.events) !== JSON.stringify(this.events))
-        fail("claim label event changed, removed/re-added or handed off");
+      const s = await this.ownedSnapshot(expectedHead, previousHead);
       signal?.throwIfAborted();
       if (!previousHead || s.pr.head.sha === expectedHead) return s.issue;
       if (attempt >= 2) fail("published PR head has not caught up to the verified Git ref");
@@ -277,14 +284,22 @@ export class MaintenanceClaim {
           signal.throwIfAborted();
           if (Date.now() >= deadline) fail("API update observation timed out; request outcome uncertain");
         };
+        // Git and the PR API can publish the accepted update in either order.
+        // Only one candidate may replace the old head. A split read never
+        // authorizes a write, an adoption or a release.
+        let candidate: string | undefined;
         for (let attempt = 0; attempt < 30; attempt++) {
           pendingGuard();
-          const pr = await api(`repos/${config.repo}/pulls/${this.pr.number}`);
-          const candidate = pr?.head?.sha;
-          if (!sha(candidate)) fail("API result head unavailable");
-          await this.checkOwnership(candidate); // all ordinary guards except the old head pin
+          const { pr, liveHeadSha } = await this.ownedSnapshot(observeUpdate);
           pendingGuard();
-          if (candidate !== oldHead) {
+          for (const observed of [pr.head.sha, liveHeadSha]) {
+            if (observed === oldHead) continue;
+            if (candidate && candidate !== observed) fail("API update observed multiple replacement heads");
+            candidate = observed;
+          }
+          if (candidate && liveHeadSha === oldHead && pr.head.sha === oldHead)
+            fail("API update reverted to the original head");
+          if (candidate && pr.head.sha === candidate && liveHeadSha === candidate) {
             const commit = await api(`repos/${config.repo}/commits/${candidate}`);
             if (commit?.sha !== candidate || !Array.isArray(commit.parents) || commit.parents.length !== 2 ||
               commit.parents[0]?.sha !== oldHead || commit.parents[1]?.sha !== base)

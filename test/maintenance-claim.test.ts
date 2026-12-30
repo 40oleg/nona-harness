@@ -263,6 +263,47 @@ test("BEHIND accepted response stays pending until a proven merge is observed", 
   await c.assertOwned();
 });
 
+for (const first of ["Git", "REST"]) {
+  test(`BEHIND observes the accepted merge on ${first} first and verifies both before release`, async () => {
+    let remote = head, waits = 0;
+    const c = new MaintenanceClaim(1, pr, "main", async () => current, async branch => branch === "main" ? base : remote);
+    await c.acquire();
+    update = async () => {
+      if (first === "Git") remote = commit.sha;
+      else pull.head.sha = commit.sha;
+    };
+    onWait = () => {
+      waits++;
+      assert.ok(labelsOf().includes("blocked"));
+      remote = pull.head.sha = commit.sha;
+    };
+    assert.deepEqual(await c.updateBranch(new AbortController().signal), { head: commit.sha, updated: true });
+    assert.equal(waits, 1);
+    await c.finish("done", "both heads verified");
+    await c.assertReleased();
+    assert.equal(requests.filter(r => r.includes("PUT")).length, 1);
+  });
+}
+
+for (const loss of ["different merge", "ownership", "revert"]) {
+  test(`BEHIND rejects split observations followed by ${loss} without cleanup`, async () => {
+    let remote = head;
+    const c = new MaintenanceClaim(1, pr, "main", async () => current, async branch => branch === "main" ? base : remote);
+    await c.acquire();
+    update = async () => { remote = commit.sha; };
+    onWait = () => {
+      if (loss === "different merge") commit.sha = "f".repeat(40);
+      if (loss === "ownership") events.push(event("unlabeled"), event("labeled"));
+      remote = pull.head.sha = loss === "revert" ? head : commit.sha;
+    };
+    await assert.rejects(c.updateBranch(new AbortController().signal));
+    await assert.rejects(c.finish("done", "unsafe"));
+    assert.ok(labelsOf().includes("blocked"));
+    assert.equal(requests.filter(r => r.includes("PUT")).length, 1);
+    assert.ok(!requests.some(r => r.includes("DELETE")));
+  });
+}
+
 test("BEHIND genuinely up-to-date history is a verified no-op with an accurate own release", async () => {
   const c = claim(); await c.acquire();
   compare = { base_commit: { sha: base }, merge_base_commit: { sha: base }, status: "ahead", ahead_by: 2, behind_by: 0 };
