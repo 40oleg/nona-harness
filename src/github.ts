@@ -836,6 +836,9 @@ export function integrationState(pr: Pick<PrInfo, "baseRefName" | "baseRefOid" |
   return current.every(c => !isPending(c) && c.conclusion === "SUCCESS") ? "verified" : "unverified";
 }
 
+/** Only a verified target ref can justify refreshing an otherwise green PR. */
+export class StaleIntegrationError extends Error {}
+
 export async function mergePR(pr: PrInfo, base?: string, beforeMerge?: () => Promise<void>, expectedVersion?: string): Promise<void> {
   const expectedBase = base ?? (config.baseBranch || await defaultBranch());
   await beforeMerge?.();
@@ -861,8 +864,12 @@ export async function mergePR(pr: PrInfo, base?: string, beforeMerge?: () => Pro
   if (isNonaTarget(config.repo)) {
     // baseRefOid is PR comparison metadata and can lag the actual target ref.
     const ref = await maintenanceAPI(`repos/${config.repo}/git/ref/heads/${expectedBase}`);
-    if (ref?.ref !== `refs/heads/${expectedBase}` || ref.object?.type !== "commit" || ref.object.sha !== live.baseRefOid)
-      throw new Error("Live base is unavailable or differs from the integrated commit");
+    const tip = ref?.object?.sha;
+    if (ref?.ref !== `refs/heads/${expectedBase}` || ref.object?.type !== "commit" ||
+        typeof tip !== "string" || !/^[a-f0-9]{40}$/.test(tip) || tip === "0".repeat(40))
+      throw new Error("Live base is unavailable");
+    if (tip !== live.baseRefOid)
+      throw new StaleIntegrationError(`Live base ${tip} differs from the integrated commit ${live.baseRefOid}`);
   }
   // Nona forbids trailers. GitHub otherwise derives co-authors from legacy branch commits.
   // Keep the PR description and its closing references intact on GitHub.

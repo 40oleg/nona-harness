@@ -124,7 +124,9 @@ const ilog = { info: (s: string) => logMessages.push(s), warn: (s: string) => lo
 
 // Mock only external boundaries. The real version selector, dispatcher, PR maintenance and
 // release finalizer run together, without gh, git, a model process or repository mutations.
+class StaleIntegrationError extends Error {}
 mock.module("../src/github.ts", { namedExports: {
+  StaleIntegrationError,
   verifyTargetRepository: async () => {},
   maintenanceAPI: async (...args: string[]) => {
     const comments = fixture.claimComments ??= [];
@@ -219,6 +221,7 @@ mock.module("../src/github.ts", { namedExports: {
   mergePR: async (pr: any, _base: string, guard: () => Promise<void>, version?: string) => {
     await guard();
     fixture.queries.push("merge-version:" + version);
+    if (pr.mergeFailure) throw pr.mergeFailure;
     fixture.actions.push(`merge:${pr.number}`);
   },
   updateStatus: action("status"), setLabels: action("labels"), commentPR: action("comment-pr"), finishPR: action("finish-pr"),
@@ -1153,6 +1156,24 @@ test("Nona coalesces sibling updates but keeps CI repair and existing holds", as
   } finally {
     config.repo = repo;
   }
+});
+
+test("Nona queues one owned refresh for a confirmed live base mismatch, never for a failed read", async () => {
+  const repo = config.repo;
+  try {
+    config.repo = "nona-friends/nona";
+    config.autoMerge = true;
+    fixture.release = null;
+    fixture.prs = [
+      { ...pr(311, "success"), mergeFailure: new Error("Live base is unavailable") },
+      { ...pr(317, "success"), mergeFailure: new StaleIntegrationError() },
+      { ...pr(315, "success"), mergeFailure: new StaleIntegrationError() },
+    ];
+    const jobs = await releases.maintainPRs(() => false, ctx);
+    assert.deepEqual(jobs.map(j => [j.issue, j.kind]), [[315, "update-branch"]]);
+    assert.deepEqual(fixture.actions, []);
+    assert.deepEqual(fixture.claimComments ?? [], []);
+  } finally { config.repo = repo; }
 });
 
 test("BEHIND selection queues an API maintenance job without any poll mutations", async () => {

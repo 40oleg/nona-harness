@@ -602,13 +602,19 @@ test("Nona rechecks the pinned base and integrated gate immediately before merge
       await assert.rejects(github.mergePR(pr, "main"), /integrated/);
       assert.ok(!requests.some(args => args[1] === "merge"));
     }
+    responses = [[], pr, inventory(gate), { ref: "refs/heads/main", object: { type: "commit", sha: "c".repeat(40) } }];
+    await assert.rejects(github.mergePR(pr, "main"), e => e instanceof github.StaleIntegrationError);
+    assert.ok(!requests.some(args => args[1] === "merge"));
     for (const ref of [
-      { ref: "refs/heads/main", object: { type: "commit", sha: "c".repeat(40) } },
+      { ref: "refs/heads/main", object: { type: "commit", sha: "invalid" } },
+      { ref: "refs/heads/main", object: { type: "commit", sha: "0".repeat(40) } },
+      { ref: "refs/heads/main", object: { type: "commit" } },
       { ref: "refs/heads/other", object: { type: "commit", sha: base } },
       { ref: "refs/heads/main", object: { type: "tag", sha: base } }, {},
     ]) {
       responses = [[], pr, inventory(gate), ref];
-      await assert.rejects(github.mergePR(pr, "main"), /live base/i);
+      await assert.rejects(github.mergePR(pr, "main"), e =>
+        e instanceof Error && /live base/i.test(e.message) && !(e instanceof github.StaleIntegrationError));
       assert.ok(!requests.some(args => args[1] === "merge"));
     }
     responses = [[], pr, inventory(gate), { ref: "refs/heads/main", object: { type: "commit", sha: base } }, ""];
