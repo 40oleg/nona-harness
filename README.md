@@ -139,6 +139,8 @@ permission. New PRs, code fixes, existing CI and other repositories are independ
 - A behind-branch update reads the complete PR file list, including the former paths of renamed files. The required CI labels must be visible on the pinned head before the update can trigger CI.
 - Verification tasks close when every successful step ends with its own `NONA_RESULT: no-changes-needed` line, any required review approves, and the clean source still matches the live base. The status comment records the verified commit and GitHub closure time. A no-change release uses that commit. If tagging was interrupted after creating the local annotated tag, a retry can publish it after verifying its target.
 
+For current Nona PRs awaiting final evidence review, a successful integration may still refer to an older `main`. The controller compares the tested base of green, mergeable, non-draft PRs with the live branch once per poll. A confirmed mismatch can schedule one owned branch update after ordinary updates. Drafts, incomplete checks and unavailable branch data do not qualify. The update preserves the evidence marker and the coordinator must review the new hosted results before merging.
+
 ## Per-repository settings
 
 `repos/<owner>__<name>.env` in this repo holds settings for one target repo (lowest priority; the environment and `.env` override them), e.g. for a repo whose AGENTS.md says to claim issues with a `blocked` label and to commit as the owner:

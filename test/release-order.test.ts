@@ -78,6 +78,7 @@ type Fixture = {
   retryPlan?: boolean;
   remoteHead?: string;
   remoteBase?: string;
+  mainReads?: number;
   remoteBaseError?: boolean;
   pullBase?: Record<string, unknown>;
   pullHead?: Record<string, unknown>;
@@ -304,6 +305,7 @@ mock.module("../src/git.ts", { namedExports: {
   mergeBaseInto: async () => { fixture.beforeMergeBase?.(); return !fixture.prs.some((pr) => pr.mergeable === "CONFLICTING"); }, remoteTagExists: async () => fixture.tags.includes("v0.34.0"),
   tagAndPush: async (tag: string, commit: string) => { fixture.taggedCommit = commit; fixture.actions.push(`tag:${tag}`); fixture.tags.push(tag); },
   baseHead: async (branch: string) => {
+    if (branch === "main") fixture.mainReads = (fixture.mainReads ?? 0) + 1;
     if (branch === "main" && fixture.remoteBaseError) throw new Error("live target read unavailable");
     return branch === "main" ? fixture.remoteBase ?? sha : fixture.remoteHead ?? fixture.prs.find(p => p.headRefName === branch)?.headRefOid ?? sha;
   },
@@ -1224,6 +1226,68 @@ function behindFixture(n = 323) {
     assert.ok(fixture.claimEvents!.some(e => e.event === "labeled" && e.actor.login === "owner"));
     fixture.prs[0].headRefOid = fixture.apiCommit.sha;
   };
+}
+
+function greenEvidence(t: TestContext) {
+  const { pull, metadata } = hostedRepair(t, false);
+  behindFixture(271);
+  const green = { ...pull, headRefOid: sha, baseRefName: "main", baseRefOid: "d".repeat(40),
+    statusCheckRollup: pr(271, "success").statusCheckRollup };
+  fixture.prs = [green];
+  return { green, metadata };
+}
+
+test("stale hosted evidence refreshes only through owned branch maintenance, preserving final review", async t => {
+  const { green, metadata } = greenEvidence(t);
+  const history = structuredClone(fixture.claimComments);
+  const body = green.body;
+  const states: string[] = [];
+  const jobs = await releases.maintainPRs(() => false, { ...ctx,
+    observePR: (_pr, _issue, state) => states.push(state),
+  });
+  assert.deepEqual(jobs.map(j => [j.issue, j.kind]), [[271, "update-branch"]]);
+  assert.ok(states.includes("queued") && !states.includes("ready"));
+  assert.deepEqual(fixture.actions, []);
+  await jobs[0].run();
+  assertApiOnly(history!);
+  assert.equal(green.headRefOid, fixture.apiCommit.sha);
+  assert.equal(green.body, body);
+  assert.equal(green.isDraft, false);
+  assert.deepEqual(metadata.labels.map(l => l.name), ["nona-agent", "nona-agent:done"]);
+});
+
+test("stale hosted evidence shares one live read and yields to ordinary updates", async t => {
+  const { green, metadata } = greenEvidence(t);
+  fixture.issueMetadata![272] = structuredClone(metadata);
+  fixture.prs.push({ ...green, number: 1272, headRefName: "nona/issue-272",
+    headRefOid: "9".repeat(40), body: green.body.replace("#271", "#272") });
+  const selected = async () => (await releases.maintainPRs(() => false, ctx)).map(j => [j.issue, j.kind]);
+  fixture.remoteBaseError = true;
+  assert.deepEqual(await selected(), []);
+  assert.equal(fixture.mainReads, 1);
+  fixture.remoteBaseError = false;
+  assert.equal((await selected()).length, 1);
+  assert.equal(fixture.mainReads, 2);
+  fixture.prs.push({ ...pr(321, "success"), mergeStateStatus: "BEHIND" });
+  assert.deepEqual(await selected(), [[321, "update-branch"]]);
+  assert.deepEqual(fixture.actions, []);
+});
+
+for (const hold of ["current", "unknown tip", "missing base", "draft", "blocked", "pending", "no success", "unverified", "incomplete"]) {
+  test(`stale hosted evidence respects ${hold} hold`, async t => {
+    const { green } = greenEvidence(t);
+    if (hold === "current") fixture.remoteBase = green.baseRefOid;
+    if (hold === "unknown tip") fixture.remoteBase = "0".repeat(40);
+    if (hold === "missing base") green.baseRefOid = "0".repeat(40);
+    if (hold === "draft") green.isDraft = true;
+    if (hold === "blocked") green.mergeStateStatus = "BLOCKED";
+    if (hold === "pending") green.statusCheckRollup[0].status = "in_progress";
+    if (hold === "no success") green.statusCheckRollup[0].conclusion = "skipped";
+    if (hold === "unverified") fixture.prs[0].integration = "unverified";
+    if (hold === "incomplete") fixture.prs[0].incompleteChecks = true;
+    assert.deepEqual(await releases.maintainPRs(() => false, ctx), []);
+    assert.deepEqual(fixture.actions, []);
+  });
 }
 
 function assertApiOnly(history: any[]) {

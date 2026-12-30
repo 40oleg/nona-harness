@@ -479,6 +479,7 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
   selection?: { current: string | undefined }): Promise<Job[]> {
   const jobs: Job[] = [];
   const eligible = new Map<number, RefreshCandidate>();
+  const evidence = new Map<number, gh.PrInfo>();
   let merged = false;
   const current = selection ? selection.current : await currentVersion();
   if (!current || ctx.signal.aborted) return [];
@@ -613,7 +614,15 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
     if (pr.evidencePending && !checks.some(gh.isFailed)) {
       if (!checks.length) observe("waiting", "Waiting for hosted evidence on this head");
       else if (checks.some(gh.isPending)) observe("waiting", "Collecting hosted evidence");
-      else observe("blocked", "Inspect hosted results and complete final evidence review");
+      else if (pr.isDraft === false && pr.mergeable === "MERGEABLE" && pr.baseRefName === "main" &&
+        pr.baseRefOid && pr.baseRefOid !== "0".repeat(40) &&
+        ["CLEAN", "HAS_HOOKS"].includes(pr.mergeStateStatus) && gh.checksSucceeded(checks) &&
+        gh.integrationState(pr) === "verified") {
+        // A green integration can agree with stale PR comparison metadata.
+        // Never send an evidence handoff through readiness or automatic merge.
+        evidence.set(n, pr);
+        observe("waiting", "Hosted evidence comparison waits for current branch updates");
+      } else observe("blocked", "Inspect hosted results and complete final evidence review");
       continue;
     }
     // A retargeted child can show cancelled or red checks for its previous
@@ -713,6 +722,22 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
     }
   }
   if (ctx.signal.aborted) return [];
+  // One live read per poll. A branch refresh invalidates hosted results, so
+  // defer to ordinary updates and use the same owned, paced API path.
+  if (evidence.size && !merged && !jobs.some(j => j.kind === "update-branch")) {
+    const tip = await baseHead(ctx.base).catch(() => undefined);
+    if (ctx.signal.aborted) return [];
+    for (const [n, pr] of evidence) {
+      if (!tip || !/^[a-f0-9]{40}$/.test(tip) || tip === "0".repeat(40)) {
+        ctx.observePR?.(pr, n, "waiting", "Live main unavailable; retrying evidence comparison next poll");
+      } else if (tip === pr.baseRefOid) {
+        ctx.observePR?.(pr, n, "blocked", "Inspect hosted results and complete final evidence review");
+      } else {
+        ctx.observePR?.(pr, n, "waiting", "Hosted evidence targets older main; waiting for branch refresh");
+        jobs.push(maintenanceJob(n, "update-branch", pr, ctx));
+      }
+    }
+  }
   if (jobs.length || pressure) ctx.onPressure?.();
   else if (future.length && !await gh.priorityBuildRunning().catch(() => true)) jobs.push(...future);
   if (jobs.length && !config.claimLabel) {
@@ -740,6 +765,10 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
     ? { ...job, run: () => refreshQueue.run(job.issue, job.run) }
     : job);
   selected.sort((a, b) => Number(urgent.has(b.issue)) - Number(urgent.has(a.issue)));
+  for (const job of selected) {
+    const pr = evidence.get(job.issue);
+    if (pr) ctx.observePR?.(pr, job.issue, "queued", "Hosted evidence targets older main; branch update queued");
+  }
   return selected.concat(ready.filter(job => job.ahead));
 }
 
