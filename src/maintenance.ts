@@ -279,7 +279,10 @@ export class MaintenanceClaim {
         signal.throwIfAborted();
         await updateBranch(this.pr.number, oldHead);
         // A 202 is not publication. Any error after dispatch (including timeout) latches a hold.
-        const deadline = Date.now() + 30_000;
+        // The two ownership snapshots and commit proof can take longer than
+        // 30s even on the first observation. Allow one GitHub request budget
+        // for the whole proof, while keeping the separate 30-poll bound.
+        const deadline = Date.now() + 180_000;
         const pendingGuard = () => {
           signal.throwIfAborted();
           if (Date.now() >= deadline) fail("API update observation timed out; request outcome uncertain");
