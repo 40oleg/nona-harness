@@ -416,12 +416,26 @@ test("BEHIND permits lagging/refreshing comparison metadata but pins the executi
   await c.finish("done", "waiting for CI");
 });
 
+test("BEHIND accepts a slow, fully proven update without repeating the write", async () => {
+  const c = claim(); await c.acquire();
+  let time = Date.now();
+  const clock = mock.method(Date, "now", () => time);
+  hook = args => { if (args.some(a => a.includes("/commits/"))) time += 65_000; };
+  try {
+    assert.deepEqual(await c.updateBranch(new AbortController().signal), { head: commit.sha, updated: true });
+    await c.finish("done", "verified update; waiting for CI");
+    await c.assertReleased();
+    assert.equal(requests.filter(r => r.includes("PUT")).length, 1);
+    assert.ok(!labelsOf().includes("blocked"));
+  } finally { clock.mock.restore(); }
+});
+
 test("BEHIND reconciliation has a wall-clock deadline as well as a bounded observation count", async () => {
   const c = claim(); await c.acquire();
   let time = Date.now(), waits = 0;
   const clock = mock.method(Date, "now", () => time);
   update = async () => {};
-  onWait = () => { waits++; time += 31_000; };
+  onWait = () => { waits++; time += 180_000; };
   try {
     await assert.rejects(c.updateBranch(new AbortController().signal), /timed out/);
     assert.equal(waits, 1, "do not keep polling beyond the observation deadline");
@@ -433,7 +447,7 @@ test("BEHIND cannot adopt a merge whose commit proof arrives after the observati
   const c = claim(); await c.acquire();
   let time = Date.now();
   const clock = mock.method(Date, "now", () => time);
-  hook = args => { if (args.some(a => a.includes("/commits/"))) time += 31_000; };
+  hook = args => { if (args.some(a => a.includes("/commits/"))) time += 180_000; };
   try {
     await assert.rejects(c.updateBranch(new AbortController().signal), /timed out/);
     await assert.rejects(c.assertOwned());
