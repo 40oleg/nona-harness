@@ -703,6 +703,11 @@ export async function maintainPRs(busy: (n: number) => boolean, ctx: JobCtx,
       observe("waiting", "Merged; awaiting GitHub inventory refresh");
       // Merge activity is recorded by GitHub; no worker comment is owned by this poll.
     } catch (e: any) {
+      if (isNonaTarget(config.repo) && ctx.base === "main" && e instanceof gh.StaleIntegrationError) {
+        observe("queued", "Live main changed since integration; branch update queued");
+        jobs.push(maintenanceJob(n, "update-branch", pr, ctx));
+        continue;
+      }
       observe("blocked", "Merge failed or eligibility changed; awaiting next poll");
       once(`merge-${pr.number}-${pr.headRefOid}`, () => log("warn", tag, `merge failed: ${e.message}`, n));
     }
